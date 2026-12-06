@@ -42,7 +42,7 @@ def _text(value: object) -> str | None:
 
 
 def tokens(runtime: str, usage: object, mapping: object, model: object = None) -> dict[str, int | None]:
-    """带上模型名：agy 协议没有缓存写一类，Gemini 模型据此记 0（normalize_usage 的规则），其余模型仍为未知。"""
+    """带上模型名交给 normalize_usage：agy 协议没有缓存写一类，写入量已含在 input_tokens 里，单列记 0。"""
     from pulse_compute_cost.receipt_sources import normalize_usage
     try:
         got = normalize_usage(runtime, usage, mapping=mapping if isinstance(mapping, str) else None,
@@ -190,7 +190,8 @@ def flush_counters(ctx, conn) -> None:
 
 
 class Extractor:
-    PARSER_VERSION = 5
+    # 6：agy 各模型的缓存写单列记 0（写入量含在 input_tokens 里），此前只有 Gemini 记 0、其余记未知
+    PARSER_VERSION = 6
 
     @classmethod
     def version(cls, shared: dict[str, Any]) -> int:

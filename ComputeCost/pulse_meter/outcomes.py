@@ -37,16 +37,27 @@ CREATE INDEX IF NOT EXISTS wi_outcomes_at ON wi_outcomes(at);
 CREATE TABLE IF NOT EXISTS wi_outcome_cursor(
   source TEXT PRIMARY KEY, sha256 TEXT NOT NULL, generated_at TEXT, coverage TEXT, synced_at TEXT NOT NULL);
 -- 会话写过哪个 WI（导出的 session_writes；session_key 是内核对原生会话号的哈希，见 holder_supplement）。
+-- request_id：该次写入的命令请求号，视图按它接上 hook 记录；submitted_via：内核记下的提交路径（relay_host 即
+-- Relay Host 提交，由内核按已认证的 Host 路径记，不看请求号文本）。两列新版导出才有，旧导出与旧行为 NULL。
 CREATE TABLE IF NOT EXISTS wi_session_writes(
   session_key TEXT NOT NULL, at TEXT NOT NULL, work_item_id TEXT NOT NULL, actor TEXT NOT NULL,
+  request_id TEXT, submitted_via TEXT,
   PRIMARY KEY(session_key, at, work_item_id));
 CREATE TABLE IF NOT EXISTS wi_export_identity(key TEXT PRIMARY KEY, value TEXT NOT NULL);  -- namespace、surfaces、actors
 -- WI 的 owner（导出 items[].owner）：v_event 在 Agent 认不出时按 WI 认领人归属。
 CREATE TABLE IF NOT EXISTS wi_owners(work_item_id TEXT PRIMARY KEY, owner TEXT NOT NULL);
+-- 内核 WI 清单：最近一份有效完整导出（覆盖证据与成员结构一致，见 item_ids）的成员，每读到一份就整表替换；
+-- 只有其中的编号才能作 WI 键发布（views.sql t_wi_known）。wi_outcomes 等历史事实不随之删除。
+CREATE TABLE IF NOT EXISTS wi_items(work_item_id TEXT PRIMARY KEY);
+-- 清单出处：checked_sha256 是按清单规则解析过的最近一份导出；complete_sha256 是清单取自的完整导出，
+-- 从未读到完整导出时为 NULL（清单不可用）。
+CREATE TABLE IF NOT EXISTS wi_items_basis(
+  source TEXT PRIMARY KEY, checked_sha256 TEXT NOT NULL, complete_sha256 TEXT, generated_at TEXT);
 """
 SCHEMA = 'harness.stats_facts/v1'
 SOURCE = 'harness_core'
-KINDS = {'lightweight': 'wi_completed', 'standard': 'work_accepted'}
+# exploratory 与 lightweight 一样，凭人类对记录的验收完成。
+KINDS = {'lightweight': 'wi_completed', 'exploratory': 'wi_completed', 'standard': 'work_accepted'}
 LEVELS = {'human': 'human', 'independent': 'independent', 'agent_review': 'self_with_controls'}
 # 导出超过这个年龄就不再算"已核验完整"（与 pull_request_outputs.MAX_EXPORT_AGE 相同）。
 MAX_EXPORT_AGE = timedelta(minutes=75)
@@ -54,14 +65,34 @@ _WI = re.compile(r'wi_\d{8}_\d{3}')
 _SHA = re.compile(r'[0-9a-f]{64}')
 
 
-TABLES = ('wi_outcomes', 'wi_outcome_cursor', 'wi_session_writes', 'wi_export_identity', 'wi_owners')
+# 后加的 wi_session_writes 列：旧库打开时补上（ensure）。
+ADDED_COLUMNS = ('request_id', 'submitted_via')
+TABLES = ('wi_outcomes', 'wi_outcome_cursor', 'wi_session_writes', 'wi_export_identity', 'wi_owners', 'wi_items',
+          'wi_items_basis')
 
 
 def ensure(conn: sqlite3.Connection) -> None:
-    """缺表才建：已建好时不跑 DDL（executescript 会先提交，会打断调用方的读事务）。"""
+    """缺表才建、缺列才补：已建好时不跑 DDL（executescript 会先提交，会打断调用方的读事务）。
+    旧库的 wi_session_writes 没有 request_id、submitted_via 列，第一次打开（publish.connect）时补上，旧行记 NULL。"""
     have = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if not set(TABLES) <= have:
         conn.executescript(DDL)
+
+    def missing() -> list[str]:
+        have = {r[1] for r in conn.execute('PRAGMA table_info(wi_session_writes)')}
+        return [c for c in ADDED_COLUMNS if c not in have]
+    if not missing():
+        return
+    # 检查与 ALTER 在同一写事务里（同 store.upgrade）：并发首次打开旧库的另一连接先迁移完时，
+    # 这里拿到写锁后重读表结构即见到新列。
+    conn.execute('BEGIN IMMEDIATE')
+    try:
+        for column in missing():
+            conn.execute(f'ALTER TABLE wi_session_writes ADD COLUMN {column} TEXT')
+        conn.execute('COMMIT')
+    except BaseException:
+        conn.execute('ROLLBACK')
+        raise
 
 
 def _utc(value: Any) -> str | None:
@@ -111,8 +142,9 @@ def rows(document: Mapping[str, Any]) -> list[tuple[str, str, str, str, str | No
     return result
 
 
-def session_writes(document: Mapping[str, Any]) -> tuple[list[tuple[str, str, str, str]], dict[str, str]]:
-    """导出里的 session_writes 行，以及重算会话键所需的 namespace、surfaces、actors。"""
+def session_writes(document: Mapping[str, Any]) -> tuple[list[tuple], dict[str, str]]:
+    """导出里的 session_writes 行（会话键、时刻、WI、actor、request_id、submitted_via；旧导出没有的记 None），
+    以及重算会话键所需的 namespace、surfaces、actors。"""
     result, actors = [], set()
     for item in document.get('items') or []:
         if not isinstance(item, Mapping) or not isinstance(item.get('id'), str) or not _WI.fullmatch(item['id']):
@@ -122,7 +154,9 @@ def session_writes(document: Mapping[str, Any]) -> tuple[list[tuple[str, str, st
             if (at is None or not isinstance(w.get('session'), str) or not _SHA.fullmatch(w['session'])
                     or not isinstance(w.get('actor'), str) or not re.fullmatch(r'[a-z][a-z0-9_-]{0,63}', w['actor'])):
                 continue
-            result.append((w['session'], at, item['id'], w['actor']))
+            request, via = (w.get(k) if isinstance(w.get(k), str) and w[k] else None
+                            for k in ('request_id', 'submitted_via'))
+            result.append((w['session'], at, item['id'], w['actor'], request, via))
             actors.add(w['actor'])
     surfaces = sorted(set(re.findall(r'surface_v1_[a-z0-9_]{1,40}', json.dumps(document, ensure_ascii=False))))
     identity = {'namespace': document.get('namespace') if isinstance(document.get('namespace'), str) else '',
@@ -140,6 +174,37 @@ def owners(document: Mapping[str, Any]) -> list[tuple[str, str]]:
     return result
 
 
+def item_ids(document: Mapping[str, Any], previous: set[str]) -> list[tuple[str]] | None:
+    """一份导出能给出的内核 WI 清单；返回 None 表示它证明不了成员关系，清单保持上一份。
+
+    只有覆盖证据与成员结构一致的完整导出才替换清单：coverage=complete，items 与 unavailable_items
+    都是列表，每个条目都带文字 id、每条读取失败都带文字 wi，且没有一个 WI 既列在 items 又列为读取失败。
+    读取失败的 WI（unavailable_items）内核没能读出，不算移除：上一份清单里有它就保留（previous）。
+    清单是 items 里规范写法的编号加上这些保留的编号。
+    """
+    items, unavailable = document.get('items'), document.get('unavailable_items')
+    if document.get('coverage') != 'complete' or not isinstance(items, list) or not isinstance(unavailable, list):
+        return None
+    if any(not isinstance(i, Mapping) or not isinstance(i.get('id'), str) for i in items):
+        return None
+    if any(not isinstance(u, Mapping) or not isinstance(u.get('wi'), str) for u in unavailable):
+        return None
+    listed = {i['id'] for i in items}
+    unreadable = {u['wi'] for u in unavailable}
+    if listed & unreadable:
+        return None
+    return sorted({(wi,) for wi in listed if _WI.fullmatch(wi)} | {(wi,) for wi in previous & unreadable})
+
+
+def inventory_state(conn: sqlite3.Connection) -> str:
+    """内核 WI 清单的状态：'unavailable' 从未读到有效完整导出；'empty' 最近一份完整导出没有 WI；
+    'listed' 有清单。"""
+    basis = conn.execute('SELECT complete_sha256 FROM wi_items_basis WHERE source=?', (SOURCE,)).fetchone()
+    if basis is None or basis[0] is None:
+        return 'unavailable'
+    return 'listed' if conn.execute('SELECT 1 FROM wi_items LIMIT 1').fetchone() else 'empty'
+
+
 def sync(conn: sqlite3.Connection, path: Path | None, *, now: datetime) -> dict[str, Any]:
     """读一次导出文件并入表；文件 sha256 与上次相同则不解析。"""
     ensure(conn)
@@ -154,7 +219,9 @@ def sync(conn: sqlite3.Connection, path: Path | None, *, now: datetime) -> dict[
         return {'status': 'unreadable', 'changed': 0}
     sha = hashlib.sha256(data).hexdigest()
     known = conn.execute('SELECT sha256 FROM wi_outcome_cursor WHERE source=?', (SOURCE,)).fetchone()
-    if known is not None and known[0] == sha:
+    checked = conn.execute('SELECT checked_sha256 FROM wi_items_basis WHERE source=?', (SOURCE,)).fetchone()
+    # 清单规则是后加的：游标已是这份导出、却还没按清单规则解析过时照样解析一次。
+    if known is not None and known[0] == sha and checked is not None and checked[0] == sha:
         return {'status': 'unchanged', 'changed': 0}
     try:
         document = json.loads(data)
@@ -174,8 +241,26 @@ def sync(conn: sqlite3.Connection, path: Path | None, *, now: datetime) -> dict[
             changed += cursor.rowcount
         conn.executemany('INSERT INTO wi_owners(work_item_id, owner) VALUES(?, ?) ON CONFLICT(work_item_id) '
                          'DO UPDATE SET owner=excluded.owner WHERE owner <> excluded.owner', owners(document))
-        conn.executemany('INSERT OR IGNORE INTO wi_session_writes(session_key, at, work_item_id, actor) '
-                         'VALUES(?,?,?,?)', writes)
+        previous = ({r[0] for r in conn.execute('SELECT work_item_id FROM wi_items')}
+                    if inventory_state(conn) != 'unavailable' else set())
+        members = item_ids(document, previous)
+        generated = document.get('generated_at') if isinstance(document.get('generated_at'), str) else None
+        if members is not None:
+            conn.execute('DELETE FROM wi_items')
+            conn.executemany('INSERT INTO wi_items(work_item_id) VALUES(?)', members)
+        conn.execute(
+            'INSERT INTO wi_items_basis(source, checked_sha256, complete_sha256, generated_at) VALUES(?,?,?,?) '
+            'ON CONFLICT(source) DO UPDATE SET checked_sha256=excluded.checked_sha256, '
+            'complete_sha256=coalesce(excluded.complete_sha256, complete_sha256), '
+            'generated_at=CASE WHEN excluded.complete_sha256 IS NULL THEN generated_at ELSE excluded.generated_at END',
+            (SOURCE, sha, sha if members is not None else None, generated if members is not None else None))
+        # 旧导出读进的行没有 request_id、submitted_via：新版导出读到同一次写入时补上。
+        conn.executemany('INSERT INTO wi_session_writes(session_key, at, work_item_id, actor, request_id, '
+                         'submitted_via) VALUES(?,?,?,?,?,?) ON CONFLICT(session_key, at, work_item_id) DO UPDATE '
+                         'SET request_id=COALESCE(request_id, excluded.request_id), '
+                         'submitted_via=COALESCE(submitted_via, excluded.submitted_via) '
+                         'WHERE (request_id IS NULL AND excluded.request_id IS NOT NULL) '
+                         'OR (submitted_via IS NULL AND excluded.submitted_via IS NOT NULL)', writes)
         conn.executemany('INSERT INTO wi_export_identity(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE '
                          'SET value=excluded.value', sorted(identity.items()))
         conn.execute(
@@ -238,39 +323,29 @@ def session_key(namespace: str, actor: str, native_id: str, surface: str) -> str
     return digest(['stats_session_write', 'session.' + digest([namespace, actor, native_id, surface])])
 
 
-def holder_claims(conn: sqlite3.Connection) -> list[tuple[str, str, str]]:
-    """会话写入补充（v_event 第 4 层）：(session_ref, turn_id 或 '*', wi)。
+def holder_claims(conn: sqlite3.Connection) -> list[tuple[str, str, str, str | None, str | None]]:
+    """本会话对内核的写入：(session_ref, wi, 写入时刻, request_id, submitted_via)，每次写入一行，作 v_event 的
+    WI 切换点（views.sql t_thread_writes 定它属于哪个线程）。旧导出没有后两项记 None。
 
-    一个原生会话只对上一个导出键时才用。整个会话只写过一个 WI：整会话归它（'*'）。
-    写过多个 WI：按回合切窗口，回合起点＝该回合最早一条用量，窗口到下一回合起点；
-    窗口内写过的 WI 各出一行（多于一个即该层冲突）；窗口内没写过的回合不补。
-    表须已建（publish.connect 建）：这里不跑 DDL，以便在调用方的读事务里执行。
+    会话号取原生用量自带的 session_id，以及只有 Host 用量的会话（agy）由节点登记的原生会话号（native_sessions）。
+    一个原生会话只对上一个导出键时才用。表须已建（publish.connect 建）：这里不跑 DDL，以便在调用方的读事务里执行。
     """
     identity = dict(conn.execute('SELECT key, value FROM wi_export_identity'))
-    writes: dict[str, list[tuple[str, str]]] = defaultdict(list)
-    for key, at, wi in conn.execute('SELECT session_key, at, work_item_id FROM wi_session_writes'):
-        writes[key].append((at, wi))
+    writes: dict[str, set[tuple[str, str, str | None, str | None]]] = defaultdict(set)
+    for key, at, wi, request, via in conn.execute(
+            'SELECT session_key, at, work_item_id, request_id, submitted_via FROM wi_session_writes'):
+        writes[key].add((wi, at, request, via))
     if not identity or not writes:
         return []
     namespace = identity.get('namespace', '')
     surfaces, actors = json.loads(identity.get('surfaces', '[]')), json.loads(identity.get('actors', '[]'))
-    turns: dict[tuple[str, str], list[tuple[str, str]]] = defaultdict(list)
-    for session_id, session_ref, turn_id, start in conn.execute(
-            "SELECT session_id, session_ref, turn_id, min(occurred_at) FROM usage_events "
-            "WHERE source = 'native' AND session_id <> '' GROUP BY session_id, session_ref, turn_id"):
-        turns[(session_id, session_ref)].append((start, turn_id))
     result = []
-    for (session_id, session_ref), found in turns.items():
+    for session_id, session_ref in conn.execute(
+            "SELECT session_id, session_ref FROM usage_events WHERE source = 'native' AND session_id <> ''"
+            " UNION SELECT session_id, session_ref FROM native_sessions ORDER BY 2, 1"):
         keys = {k for a in actors for s in surfaces if (k := session_key(namespace, a, session_id, s)) in writes}
         if len(keys) != 1:
             continue
-        held = sorted(writes[keys.pop()])
-        if len({wi for _, wi in held}) == 1:
-            result.append((session_ref, '*', held[0][1]))
-            continue
-        ordered = sorted((start, turn) for start, turn in found if turn)
-        for index, (start, turn) in enumerate(ordered):
-            end = ordered[index + 1][0] if index + 1 < len(ordered) else '￿'
-            for wi in sorted({wi for at, wi in held if start <= at < end}):
-                result.append((session_ref, turn, wi))
+        for wi, at, request, via in sorted(writes[keys.pop()], key=lambda w: (w[0], w[1], w[2] or '', w[3] or '')):
+            result.append((session_ref, wi, at, request, via))
     return result

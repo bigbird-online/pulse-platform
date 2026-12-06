@@ -84,7 +84,9 @@ async function relayProcess(stateFile: string, opts: { startup?: boolean; failSt
   const runtime = adapter();
   const manager = createConversationRuntimeManager({ barrier });
   manager.register(runtime);
-  await manager.spawn({ tenantId: 'owner:aki', runtime: 'pi', workspace: '/tmp/w', sessionId: 's' });
+  // Seed an existing fake native process. New public manager spawns correctly
+  // wait behind this fixture's already-held durable switch barrier.
+  await runtime.spawn({ tenantId: 'owner:aki', runtime: 'pi', workspace: '/tmp/w', sessionId: 's' });
   return { state, store, barrier, runtime, manager, startResume };
 }
 

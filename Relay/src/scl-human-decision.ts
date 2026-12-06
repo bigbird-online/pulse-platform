@@ -1,5 +1,5 @@
 import { bindHumanMessageProof, captureHumanParticipation } from './collaboration-capture.js';
-import type { StreamJsonMessage } from './types.js';
+import type { ConversationRuntimeId, StreamJsonMessage } from './types.js';
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -11,12 +11,16 @@ export interface HumanCommandSource {channel:'feishu'|'telegram';eventId:string;
 const inputBoundaries = new Map<string,string>();
 function boundaryKey(poolKey:string,env:NodeJS.ProcessEnv):string {return (env["SCL_HUMAN_DECISION_KEY_FILE"] ?? "host")+":"+poolKey;}
 
+function humanInputRef(source: Pick<HumanCommandSource,'channel'|'eventId'|'humanRef'>, poolKey: string): string {
+  return createHash('sha256').update(JSON.stringify([source.channel, source.eventId, source.humanRef, poolKey])).digest('hex');
+}
+
 /** Persist provenance, not permission. The session Agent interprets the human's
  * decision and supplies this reference to the native WorkItem core. */
 function persistHumanInput(source: HumanCommandSource, poolKey: string,
   env: NodeJS.ProcessEnv): {ref:string;observedAtMs:number} {
   if (!source.eventId || !source.humanRef || !source.message.trim()) throw new Error('Human input identity is required');
-  const ref = createHash('sha256').update(JSON.stringify([source.channel, source.eventId, source.humanRef, poolKey])).digest('hex');
+  const ref = humanInputRef(source, poolKey);
   const path = humanInputPath(ref, env);
   mkdirSync(dirname(path), {recursive:true, mode:0o700});
   let observedAtMs = Date.now();
@@ -36,22 +40,39 @@ export function recordHumanInput(source: HumanCommandSource, poolKey: string,
   env: NodeJS.ProcessEnv = process.env): string {
   return persistHumanInput(source,poolKey,env).ref;
 }
+const DEGRADED_PROVENANCE_NOTICE='\n\n[SCL_HOST_ADAPTER_DEGRADED: human input provenance was not saved; conversation remains available, no recovery receipt was issued.]';
+/** The human message, its proof bound out of band, and the provenance text
+ * Relay appends for the runtime to read: the reference, or the notice that it
+ * could not be saved; '' without a source. `message.content` is `content`.
+ */
+export function provenancedHumanMessage(content:string,source:HumanCommandSource|undefined,poolKey:string,
+  env:NodeJS.ProcessEnv=process.env):{message:StreamJsonMessage;annotation:string} {
+  invalidateHumanInput(poolKey,env);
+  const message:StreamJsonMessage={type:'human',content};
+  if(!source)return {message,annotation:''};
+  try {
+    const proof=persistHumanInput(source,poolKey,env);
+    bindHumanMessageProof(message,proof);
+    return {message,annotation:humanInputContext(proof.ref)};
+  } catch {
+    return {message,annotation:DEGRADED_PROVENANCE_NOTICE};
+  }
+}
 /** Retain the proof out of band until the real manager fixes this dispatch's WI.
  * The legacy string helper remains for consumers that do not dispatch a turn.
  */
 export function annotatedHumanMessage(content:string,source:HumanCommandSource|undefined,poolKey:string,
   env:NodeJS.ProcessEnv=process.env):StreamJsonMessage {
-  invalidateHumanInput(poolKey,env);
-  const message:StreamJsonMessage={type:'human',content};
-  if(!source)return message;
-  try {
-    const proof=persistHumanInput(source,poolKey,env);
-    message.content=content+humanInputContext(proof.ref);
-    bindHumanMessageProof(message,proof);
-  } catch {
-    message.content=content+'\n\n[SCL_HOST_ADAPTER_DEGRADED: human input provenance was not saved; conversation remains available, no recovery receipt was issued.]';
-  }
+  const {message,annotation}=provenancedHumanMessage(content,source,poolKey,env);
+  message.content=content+annotation;
   return message;
+}
+/** A CC runtime (`cc`, `cc-sdk`) runs a human message opening with `/compact`
+ * as its own command, the rest as the command's argument. Relay appends no
+ * text to it, neither provenance nor reminders; its proof stays bound to the
+ * message object. Judged on the human's own text. */
+export function isCcCompact(runtime:ConversationRuntimeId|undefined,humanText:string):boolean {
+  return (runtime==='cc'||runtime==='cc-sdk')&&/^\/compact(?:\s|$)/.test(humanText);
 }
 /** A photo, voice, audio or file message carries the same provenance as text.
  * The person's own words close the message, then the reference, so the
@@ -63,7 +84,7 @@ export function annotatedMediaMessage(message:StreamJsonMessage,words:string,sou
   let suffix='';
   if(source){
     try { proof=persistHumanInput(source,poolKey,env); suffix=humanInputContext(proof.ref); }
-    catch { suffix='\n\n[SCL_HOST_ADAPTER_DEGRADED: human input provenance was not saved; conversation remains available, no recovery receipt was issued.]'; }
+    catch { suffix=DEGRADED_PROVENANCE_NOTICE; }
   }
   let result:StreamJsonMessage;
   if(Array.isArray(message.content)){
@@ -94,6 +115,19 @@ export function humanInputsDir(env: NodeJS.ProcessEnv = process.env): string {
   const keyPath = env['SCL_HUMAN_DECISION_KEY_FILE'] || join(userInfo().homedir, '.local/state/agent-harness/scl-host/human-decision.key');
   return join(dirname(keyPath), 'human-inputs');
 }
+/** A proof carried by a persisted turn, bound again only if Host custody still
+ * holds that input for this conversation, observed at the same moment and
+ * addressed by its own identity; otherwise none. */
+export function verifiedHumanInputProof(proof:{ref:string;observedAtMs:number},poolKey:string,
+  env:NodeJS.ProcessEnv=process.env):{ref:string;observedAtMs:number}|undefined{
+  try{
+    const record=JSON.parse(readFileSync(humanInputPath(proof.ref,env),'utf8'));
+    const source=record?.source;
+    if(record.poolKey!==poolKey||record.observedAtMs!==proof.observedAtMs||!source?.eventId||!source?.humanRef
+      ||humanInputRef(source,poolKey)!==proof.ref)return undefined;
+    return {ref:proof.ref,observedAtMs:proof.observedAtMs};
+  }catch{return undefined;}
+}
 export function readHumanInput(ref: string, poolKey: string, channel: HumanCommandSource['channel'],
   humanRef: string, env: NodeJS.ProcessEnv = process.env): HumanCommandSource {
   const record = JSON.parse(readFileSync(humanInputPath(ref, env), 'utf8'));
@@ -117,5 +151,5 @@ export function restoreHumanInputBoundary(ref:string,poolKey:string,channel:Huma
  * withdraws the Agent's authority to decide matters within its own role. Readers
  * match only the `[Host human input reference: <ref>.` prefix. */
 export function humanInputContext(ref: string): string {
-  return `\n\n[Host human input reference: ${ref}. This records message provenance.]`;
+  return `\n\n[Host human input reference: ${ref}.]`;
 }

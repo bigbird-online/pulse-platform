@@ -77,6 +77,40 @@ def _root_move_only(previous: object, proposed: object) -> bool:
     return True
 
 
+def oracle_oikos_rows(account: Path) -> Json:
+    """Canonical registered Oracle binding, shared by deployment and admission."""
+    source = account / 'Coevolution/Bigbird/Oikos'
+    common = source / '.git'
+    managed = account / '.local/share/pulse/tools/scl-core/workspaces/bigbird-online/Oikos'
+    remote = 'https://github.com/bigbird-online/Oikos.git'
+    return {
+        'repositories': {'repo_id': 'oikos', 'source': str(source), 'common_dir': str(common),
+                         'managed_root': str(managed), 'remote_url': remote},
+        'publication_targets': {'target_id': 'oikos-main', 'repo_id': 'oikos',
+                                'remote_url': remote, 'ref': 'refs/heads/main'},
+        'source_consumers': {'consumer_id': 'oikos-oracle-node-1-source', 'repo_id': 'oikos',
+                             'path': str(source), 'common_dir': str(common),
+                             'remote_url': remote, 'branch': 'main'},
+    }
+
+
+def _oracle_oikos_addition(previous: Json, proposed: Json, release: Path) -> bool:
+    """Admit only the registered Oracle Oikos source, preserving every old row."""
+    if previous.get('surface') != 'surface_v1_cloud_linux_c' or previous.get('namespace') != 'pulse-production':
+        return False
+    additions = oracle_oikos_rows(release.parent.parent)
+    for key, row in additions.items():
+        before = previous.get(key, [])
+        after = proposed.get(key, [])
+        if not isinstance(before, list) or not isinstance(after, list):
+            return False
+        if any(isinstance(item, dict) and item.get('repo_id') == 'oikos' for item in before):
+            return False
+        if after != [*before, row]:
+            return False
+    return True
+
+
 # The kernel merges reviewed PRs only in these repositories (human decision, WI422, 2026-10-26).
 GATE_REPOSITORIES = frozenset(
     {"bigbird-online/PULSE", "bigbird-online/CollaborateWithAI", "bigbird-online/Oikos"}
@@ -102,6 +136,21 @@ def _gate_follows_release(gate: object, release: Path) -> bool:
     )
 
 
+def _verifier_narrows(previous: Json, proposed: Json) -> None:
+    """A reviewed release may retune the verifier's model and thinking only."""
+    from .policy import verification_compute
+
+    try:
+        old = verification_compute(previous)
+        new = verification_compute(proposed)
+    except ValueError as error:
+        _require(False, f"verifier computation is invalid: {error}")
+    _require(new["provider"] == old["provider"],
+             "verifier computation must keep the admitted provider")
+    _require(set(new["tools"]) <= set(old["tools"]),
+             "verifier computation must not widen the admitted tools")
+
+
 def inspect(previous: Json, proposed: Json, release: Path) -> Json:
     """No writes, process actions, business identity or permission inference."""
     changed = {
@@ -115,16 +164,20 @@ def inspect(previous: Json, proposed: Json, release: Path) -> Json:
                  and proposed.get("historical_kernel_root") == str(expected)
                  and expected.is_absolute() and expected.resolve() == expected and expected.is_dir(),
                  "original execution source must be the existing account kernel")
-    if "repositories" in changed:
+    oracle_oikos = _oracle_oikos_addition(previous, proposed, release)
+    if "repositories" in changed and not oracle_oikos:
         _require(
             _root_move_only(previous.get("repositories"), proposed.get("repositories")),
             "repository change exceeds a managed root move",
         )
+    if "verification_compute" in changed:
+        _verifier_narrows(previous, proposed)
     _require(
         # External entries open with the platform bot; the policy shape and the
         # core still require owner confirmation for every binding (AH-084).
         changed <= {"relay_entry", "producer_node", "historical_kernel_root", "profiles",
-                    "external_entries", "repositories", "pull_request_gate", "pi_codex_oauth"},
+                    "external_entries", "repositories", "pull_request_gate", "pi_codex_oauth",
+                    "verification_compute"} | ({"publication_targets", "source_consumers"} if oracle_oikos else set()),
         "policy change exceeds the Relay entry and existing canonical Node",
     )
     if "pull_request_gate" in changed:
@@ -164,6 +217,9 @@ def inspect(previous: Json, proposed: Json, release: Path) -> Json:
     _bytes(old_entry)
     prepared = pulse / f".local/state/muse-cd/integration-{sha}.json"
     managed = release / ".pulse-release-manifest.json"
+    if oracle_oikos:
+        _require(managed.is_file() and not prepared.exists(),
+                 "Oracle Oikos admission requires a managed release")
     if "pi_codex_oauth" in changed:
         _require(
             managed.is_file() and not prepared.exists()
@@ -221,7 +277,7 @@ def inspect(previous: Json, proposed: Json, release: Path) -> Json:
                  and manifest.get("source_sha") == sha
                  and manifest.get("relay_cli_sha256") == _sha(_bytes(entry)),
                  "managed writer release bytes differ")
-        if changed & {"profiles", "pi_codex_oauth"}:
+        if changed & {"profiles", "pi_codex_oauth"} or oracle_oikos:
             from .model import digest
             admission_path = Path(str(previous["views_root"])).parent / "consumer-admissions" / (sha + ".json")
             _require(admission_path.exists(), "missing exact native consumer preparation")

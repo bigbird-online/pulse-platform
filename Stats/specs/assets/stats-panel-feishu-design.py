@@ -281,7 +281,7 @@ def draw_feishu():
 
 
 import os
-out = "/Users/owner/Coevolution/Bigbird/PULSE/vultr-pulse-space/.relay/outbox"
+out = "/Users/owner/Coevolution/Bigbird/PULSE/local-pulse-space/.relay/outbox"
 os.makedirs(out, exist_ok=True)
 for name, fn in [("stats-1-menubar", draw_menubar),
                  ("stats-2-panel", draw_panel),

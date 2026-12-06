@@ -981,7 +981,60 @@ def test_an_old_child_transfer_is_withdrawn_by_the_current_holder(tmp_path, monk
     assert (owed["role"], owed["contract_id"], owed["options"], owed["offered_by"]) == (
         "requester", contract, ["withdraw"], "producer")
     # Held by the recipient itself (this inbox read names no surface).
-    assert owed["target"] == {"work_item_id": child, "holder": "recipient_elsewhere"}
+    assert owed["target"] == {"work_item_id": child, "holder": "recipient_elsewhere",
+                              "status": "active"}
     original(send(rig, child, "withdraw_collaboration",
                   {"contract_id": contract, "reason": "A child cannot be transferred"}))
     assert inbox(rig, "third") == []
+
+
+def test_a_child_keeps_no_former_holders_so_a_predecessor_head_registers_on_the_parent(tmp_path):
+    # The successor of a rolled-over parent registers its predecessor's head on the
+    # parent; the child follows the parent's holder but not its former holders.
+    from tests_rewrite.test_pull_requests import AUTHOR, HEAD, compute, made_by, opened
+
+    rig, child = gate(tmp_path)
+    predecessor = rig.contexts["owner"].session
+    successor = replace(rig.contexts["owner"], session="next-session")
+    transfer = original(rig.send("rollover", {"target": successor.principal(), "summary": "Resume"}))
+    rig.contexts["next"] = successor
+    original(rig.send("accept_transfer", {"transfer_id": transfer["transfer_id"]}, handle="next"))
+    registrant = replace(AUTHOR, session="next-session", generation=view(rig, rig.wi)["generation"],
+                         session_compute=compute("cc", "claude-opus-5-5", "high"))
+    observed = opened(HEAD, authors=[made_by(predecessor, wis=[rig.wi])])
+    refused = register(rig, child, registrant, observed)
+    assert error(refused) == "source_unavailable", refused
+    assert "a session that held this WI before it" in refused["error"]["reason"]
+    assert register(rig, rig.wi, registrant, observed)["status"] == "local_committed"
+
+
+def test_continue_here_moves_the_parent_and_the_child_follows_it(tmp_path):
+    rig = light(tmp_path)
+    child = original(spawn(rig))["work_item_id"]
+    data = {"reason": "The human asked to continue here"}
+
+    def asked(wi):
+        return replace(FULL, session="sibling-session", source=SourceInput(
+            "h-" + wi, "native_human", b"continue here", "continue_here",
+            digest({"intent": "continue_here", "work_item_id": wi, "input": data})))
+    # The refusal on the child names the parent as where execution moves.
+    from harness_rewrite import children
+    from harness_rewrite.domain import denial
+    from harness_rewrite.kernel import Kernel
+
+    with rig.kernel._connection(write=False, collection="list") as conn:
+        parent_state = Kernel._replay(conn, BASE.namespace, rig.wi)[0]
+        child_state = children.follow(Kernel._replay(conn, BASE.namespace, child)[0], parent_state)
+    reason = denial(child_state, asked(child), "allocate_workspaces", ["repo/child"], wi=child)
+    assert f"/wi continue {rig.wi}, or" in reason
+    assert f"continue_here on {rig.wi} with" in reason
+    rig.contexts["sibling-child"] = asked(child)
+    refused = send(rig, child, "continue_here", data, "sibling-child")
+    assert error(refused) == "domain_conflict"
+    assert "A child follows its parent's holder" in refused["error"]["reason"]
+    rig.contexts["sibling-parent"] = asked(rig.wi)
+    assert send(rig, rig.wi, "continue_here", data, "sibling-parent")["status"] == "local_committed"
+    rig.contexts["sibling"] = replace(FULL, session="sibling-session",
+                                      generation=view(rig, rig.wi)["generation"])
+    work = next(c for c in rig.kernel.resume(child, "sibling")["capabilities"] if c["name"] == "local_work")
+    assert work["reason"] == "current_grant"

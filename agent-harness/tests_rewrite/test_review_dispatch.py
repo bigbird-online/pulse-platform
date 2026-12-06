@@ -439,15 +439,18 @@ def test_a_stale_or_unreadable_index_is_replayed_again(tmp_path):
     assert quiet_run.opened == 4
 
 
-def test_a_gate_that_cannot_take_the_shared_lock_reads_alone(tmp_path):
+def test_a_gate_that_cannot_take_the_shared_lock_skips_without_reading(tmp_path):
     rig, _ = rig_with_pr(tmp_path)
     shared, runs = fleet(rig, tmp_path, wait=0)
     other = shared.hold()  # Another gate is inside its shared read.
     assert other is not None
     mine = next(r for r in runs if r.actor == REVIEWER.actor and r.runtime == "codex")
-    assert len(mine(START)) == 1 and mine.heads == 1
+    assert mine(START) == [] and mine.heads == 0 and mine.opened == 0
     assert not shared.head_path.exists() and not shared.index_path.exists()
+    assert request(rig)["attempts"] == []
     other.close()
+    # Once the lock is free, the next run reads and starts the review.
+    assert len(mine(START + timedelta(minutes=1))) == 1 and mine.opened == 1
 
 
 def test_the_shared_head_expires_within_one_schedule_minute(tmp_path):
@@ -672,3 +675,258 @@ def test_the_batch_carries_the_exact_reviewer_commands(tmp_path):
     scored = json.loads(commands["review"].split("\n")[1])
     assert scored["intent"] == "record_pull_request_review"
     assert set(scored["input"]) == {"candidate_id", "score", "reason"}
+
+
+def scored(rig, candidate, score, reason):
+    rig.contexts["candidate-reviewer"] = declared(REVIEWER, [rig.wi])
+    return rig.send("record_pull_request_review",
+                    {"candidate_id": candidate, "score": score, "reason": reason},
+                    handle="candidate-reviewer")
+
+
+def test_the_first_round_carries_the_rubric_and_reviews_the_whole_change(tmp_path):
+    from harness_rewrite.pull_requests import PASS_SCORE
+
+    rig, _ = rig_with_pr(tmp_path)
+    item = gate(rig, START)[0]
+    assert item["review_round"] == 1
+    rubric = item["review_rubric"]
+    # The rubric names the levels and the arithmetic that keeps the score in line with 85.
+    for text in ("P1", "P2", "P3", f"{PASS_SCORE} 分及以上为审核通过", "全部检查通过才合并", "每条 P2 扣 3 分",
+                 f"P2 合计最多扣 {100 - PASS_SCORE} 分", "一条记 75 分", f"有 P1 一定 <{PASS_SCORE}",
+                 f"没有 P1 一定 ≥{PASS_SCORE}", "数据丢失", "后续待办", "例："):
+        assert text in rubric
+    assert "第 1 轮" in item["review_scope"]
+    assert "共享检出里只读本地已有的对象" in item["review_scope"]
+    for absent in ("previous_reviews", "previous_head_sha", "changed_since_previous"):
+        assert absent not in item
+
+
+def test_later_rounds_carry_earlier_reviews_and_the_range_since_the_last_head(tmp_path):
+    import json
+
+    rig, first = rig_with_pr(tmp_path)
+    original(scored(rig, first, 75, "P1: the new field is not persisted"))
+    second = original(submit(rig, NEXT))["candidate_id"]
+    item = gate(rig, START)[0]
+    assert item["candidate_id"] == second and item["review_round"] == 2
+    assert item["previous_reviews"] == [{"round": 1, "head_sha": "a" * 40, "score": 75,
+                                         "passed": False,
+                                         "reason": "P1: the new field is not persisted"}]
+    assert item["previous_head_sha"] == "a" * 40
+    changed = item["changed_since_previous"]
+    assert (changed["previous_head_sha"], changed["head_sha"]) == ("a" * 40, NEXT)
+    scope = item["review_scope"]
+    assert "第 2 轮" in scope and "用 diff 审新改动" in scope and "只来自 main 的改动不审" in scope
+    assert f"{'a' * 40}..{NEXT}" not in json.dumps(item)  # Never the raw two-head diff.
+    assert "后续待办" in scope and "数据丢失或安全问题" in scope
+    assert "共享检出里只读本地已有的对象" in scope
+    assert "review_rubric" in item
+
+    original(receive(rig, item))
+    original(scored(rig, second, 80, "P2 only, scored against the old prompt"))
+    third_head = "c" * 40
+    original(submit(rig, third_head))
+    last = gate(rig, START + timedelta(minutes=5))[0]
+    assert last["review_round"] == 3
+    assert [(r["round"], r["head_sha"], r["score"]) for r in last["previous_reviews"]] == [
+        (1, "a" * 40, 75), (2, NEXT, 80)]
+    assert (last["changed_since_previous"]["previous_head_sha"],
+            last["changed_since_previous"]["head_sha"]) == (NEXT, third_head)
+
+
+def test_an_unreviewed_superseded_head_is_not_a_round(tmp_path):
+    rig, first = rig_with_pr(tmp_path)
+    original(scored(rig, first, 70, "P1"))
+    original(submit(rig, NEXT))  # Superseded before any review.
+    original(submit(rig, "c" * 40))
+    item = gate(rig, START)[0]
+    assert item["review_round"] == 2
+    assert item["changed_since_previous"]["previous_head_sha"] == "a" * 40
+    assert item["changed_since_previous"]["head_sha"] == "c" * 40
+
+
+def test_a_head_rebased_onto_a_newer_main_shows_only_the_pr_change(tmp_path):
+    # Codex repro: after main moves and the author rebases, the two heads' tree diff
+    # also lists main's new file; the batch commands must show only the PR's own change.
+    import os
+    import subprocess
+
+    from harness_rewrite.review_dispatch import changed_since
+
+    repo = tmp_path / "r"
+    env = {"PATH": "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin", "HOME": str(tmp_path),
+           "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+           "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+
+    def git(*args):
+        return subprocess.run(["git", "-C", str(repo), *args], env=env, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def write(name, text):
+        (repo / name).write_text(text)
+        git("add", name)
+
+    os.makedirs(repo)
+    git("init", "-q", "-b", "main")
+    write("base.txt", "base\n")
+    git("commit", "-qm", "base")
+    git("switch", "-qc", "pr")
+    write("pr.txt", "first\n")
+    git("commit", "-qm", "pr round 1")
+    previous = git("rev-parse", "HEAD")
+    git("switch", "-q", "main")
+    write("upstream.txt", "upstream\n")
+    git("commit", "-qm", "main moves")
+    git("switch", "-q", "pr")
+    git("rebase", "-q", "main")
+    write("pr.txt", "fixed\n")
+    git("commit", "-qm", "pr round 2")
+    head = git("rev-parse", "HEAD")
+    assert "upstream.txt" in git("diff", "--name-only", f"{previous}..{head}")
+
+    changed = changed_since(previous, head)
+
+    def shell(command):
+        return subprocess.run(["/bin/sh", "-c", command], cwd=repo,
+                              env={**env, "M": git("rev-parse", "main")},
+                              check=True, capture_output=True, text=True).stdout
+
+    assert shell(changed["files"]).split() == ["pr.txt"]
+    assert shell(changed["replay"]).splitlines()[-1] == "merge-tree exit 0"
+    assert shell(changed["conflicts"]) == ""
+    diff = shell(changed["diff"])
+    assert "-first" in diff and "+fixed" in diff
+    assert "upstream" not in diff and "base.txt" not in diff
+    range_diff = shell(changed["range_diff"])
+    assert "pr round 1" in range_diff and "pr round 2" in range_diff
+    assert "main moves" not in range_diff
+
+
+def test_a_conflict_resolved_in_a_merge_commit_is_shown_on_its_path(tmp_path):
+    # Codex repro: round 1 changes a line, main changes the same line, round 2 merges
+    # main and writes a new value in the merge commit. range-diff skips the merge
+    # commit; the batch must keep the replay conflict and show the path's change.
+    import os
+    import subprocess
+
+    from harness_rewrite.review_dispatch import changed_since
+
+    repo = tmp_path / "r"
+    env = {"PATH": "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin", "HOME": str(tmp_path),
+           "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+           "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+
+    def git(*args, check=True):
+        return subprocess.run(["git", "-C", str(repo), *args], env=env, check=check,
+                              capture_output=True, text=True).stdout.strip()
+
+    def write(name, text):
+        (repo / name).write_text(text)
+        git("add", name)
+
+    os.makedirs(repo)
+    git("init", "-q", "-b", "main")
+    write("config.txt", "v=0\n")
+    write("other.txt", "same\n")
+    git("commit", "-qm", "base")
+    git("switch", "-qc", "pr")
+    write("config.txt", "v=1\n")
+    git("commit", "-qm", "pr round 1")
+    previous = git("rev-parse", "HEAD")
+    git("switch", "-q", "main")
+    write("config.txt", "v=2\n")
+    git("commit", "-qm", "main moves")
+    git("switch", "-q", "pr")
+    git("merge", "-q", "main", check=False)  # Conflicts on config.txt.
+    write("config.txt", "v=3\n")
+    git("commit", "-qm", "merge main")
+    head = git("rev-parse", "HEAD")
+
+    changed = changed_since(previous, head)
+
+    def shell(command):
+        return subprocess.run(["/bin/sh", "-c", command], cwd=repo,
+                              env={**env, "M": git("rev-parse", "main")},
+                              check=True, capture_output=True, text=True).stdout
+
+    replay = shell(changed["replay"]).splitlines()
+    assert replay[-1] == "merge-tree exit 1" and replay[1:-1] == ["config.txt"]
+    conflicts = shell(changed["conflicts"])
+    assert "-v=2" in conflicts and "+v=3" in conflicts and "other.txt" not in conflicts
+    assert "<<<<<<<" in shell(changed["diff"])  # The replayed diff alone is not usable.
+    assert "v=3" not in shell(changed["range_diff"])  # Why range-diff is only a hint.
+    assert shell(changed["files"]).split() == ["config.txt"]
+
+
+def test_conflicted_paths_are_read_raw_whatever_their_names(tmp_path):
+    # Codex repro: Git quotes non-ASCII paths in its display; reading that text as a
+    # path silently missed 配置.txt. Paths come raw from merge-tree -z.
+    import os
+    import subprocess
+
+    from harness_rewrite.review_dispatch import changed_since
+
+    repo = tmp_path / "r"
+    env = {"PATH": "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin", "HOME": str(tmp_path),
+           "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+           "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t", "LC_ALL": "C"}
+    names = ("plain.txt", "配置.txt", "a b.txt")
+
+    def git(*args, check=True):
+        return subprocess.run(["git", "-C", str(repo), *args], env=env, check=check,
+                              capture_output=True, text=True).stdout.strip()
+
+    def write_all(text):
+        for name in names:
+            (repo / name).write_text(text)
+            git("add", "--", name)
+
+    os.makedirs(repo)
+    git("init", "-q", "-b", "main")
+    write_all("v=0\n")
+    git("commit", "-qm", "base")
+    git("switch", "-qc", "pr")
+    write_all("v=1\n")
+    git("commit", "-qm", "pr round 1")
+    previous = git("rev-parse", "HEAD")
+    git("switch", "-q", "main")
+    write_all("v=2\n")
+    git("commit", "-qm", "main moves")
+    git("switch", "-q", "pr")
+    git("merge", "-q", "main", check=False)
+    write_all("v=3\n")
+    git("commit", "-qm", "merge main")
+    head = git("rev-parse", "HEAD")
+    assert '"\\351' in git("diff", "--name-only", f"{head}^1", head)  # Git quotes it.
+
+    def shell(command, check=True):
+        return subprocess.run(["/bin/sh", "-c", command], cwd=repo,
+                              env={**env, "M": git("rev-parse", "main")},
+                              check=check, capture_output=True, text=True).stdout
+
+    changed = changed_since(previous, head)
+    assert shell(changed["replay"]).splitlines()[-1] == "merge-tree exit 1"
+    conflicts = shell(changed["conflicts"])
+    assert conflicts.count("+v=3") == 3 and conflicts.count("-v=2") == 3
+    assert "whole change" not in conflicts
+
+    # A replay that cannot run says so and falls back to the round's whole change.
+    broken = changed_since("f" * 40, head)
+    fallback = shell(broken["conflicts"], check=False)
+    assert "replay failed" in fallback and fallback.count("+v=3") == 3
+
+
+def test_failed_head_discovery_remains_under_shared_lock(tmp_path, monkeypatch):
+    import harness_rewrite.review_dispatch as module
+    from harness_rewrite.model import Rejected
+    shared = module.Shared(tmp_path, "installation", wait=0)
+    def pending_locked(*args):
+        assert shared.hold() is None
+        return []
+    monkeypatch.setattr(module, "pending", pending_locked)
+    def failed_head():
+        raise Rejected("ledger_unavailable", "failed")
+    assert module.gate(lambda: object(), lambda _: "worker", "team", "pulse", "codex",
+                       COOLDOWN, RECEIPT, (), state=tmp_path / "state", head=failed_head,
+                       fingerprint="installation", shared=shared, clock=lambda: START) == []

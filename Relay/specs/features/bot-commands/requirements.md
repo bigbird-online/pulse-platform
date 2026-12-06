@@ -1,11 +1,14 @@
 ---
 feature_name: "bot-commands"
-version: "0.2.1"
+version: "0.2.2"
 created: "2026-04-07T13:20:00+0800"
-modified: "2026-09-28T19:30:00+0800"
+modified: "2026-12-02T12:00:00+0800"
 upstream_dependency: ["project-vision.md", "project-architecture.md"]
 tags: [requirements, l2-spec, bot-commands, multi-agent, relay-m5]
 changelog:
+  - version: "0.2.2"
+    date: "2026-12-02"
+    note: "人类 /compact 交给 CC 系 runtime 时是原话：不附 Relay 内容、飞书回复不拼引用、交互模式折成一行"
   - version: "0.2.1"
     date: "2026-09-28"
     note: "Telegram /wrap 从当前 Host 已登记工作区定位真实 Skill；缺失时拒绝并不记收口请求"
@@ -295,6 +298,15 @@ changelog:
 - **描述**：CC（Claude Code）内置斜杠命令（如 `/compact`、`/context`）不是 Relay 命令，应直接透传给 CC 进程处理。飞书侧在 `handleCommand` 拦截前过滤这些命令，使其落入正常 CC 消息流。Telegram 侧因 grammy 只注册已知命令，未知 `/xxx` 自然透传，无需额外处理
 - **实现**：`src/channels/feishu.ts` text/post 消息处理中，`handleCommand` 调用前检查 `cmd === 'compact' || cmd === 'context'` 时跳过拦截
 - **适用渠道**：飞书（TG 天然支持透传）
+- **人类原话**：飞书“回复”消息里的 `/compact`、`/context` 不拼引用正文；先认命令再看妙记，命令参数里的妙记链接不展开成转写。发往 CC 系 runtime 的 `/compact`，Relay 不往正文附来源引用或其他提醒，见 `relay-main-chain.md` 对应条目；Telegram 的 `/compact` 由命令处理器只取参数发送，本来就不带引用和附注。飞书富文本里发给 CC 系的 `/compact` 只取文字，内联图片不下载、不附。交互模式（PTY）里斜杠命令只写文字（不附图片和图片说明），换行折成空格，整行写入一次、回车一次。
+  `@anchor test Relay/tests/feishu-channel.test.ts :: "a text /compact sent as a reply reaches CC as the human wrote it: no quote, nothing appended, its proof bound"`
+  `@anchor test Relay/tests/feishu-channel.test.ts :: "a post /compact sent as a reply reaches CC as the human wrote it: no quote, nothing appended, its proof bound"`
+  `@anchor test Relay/tests/feishu-channel.test.ts :: "a /compact whose argument holds a Minutes link reaches CC as written, the Minutes not fetched"`
+  `@anchor test Relay/tests/telegram.test.ts :: "keeps /compact on the CC passthrough path while reserving native RPC handling for Pi"`
+  `@anchor test Relay/tests/feishu-channel.test.ts :: "a rich-text /compact with an inline image reaches CC as its words only, the image not fetched"`
+  `@anchor test Relay/tests/pool.test.ts :: "writes an interactive /compact that arrives with an image as its words only, no image note"`
+  `@anchor symbol interactiveCommandLine`
+  `@anchor test Relay/tests/pool.test.ts :: "writes a multi-line interactive /compact to the PTY as one line, submitted once"`
 
 **FR-P2-007：五 Runtime 统一命令控制面** [x]
 - **描述**：Relay 是 `/命令` 的统一控制面，不能把 `/model`、`/stop` 等命令定义成某个 runtime 的附属功能。命令先解析当前 live/persisted/configured runtime，再按能力执行 Relay 生命周期操作、runtime-native RPC 或原生命令透传。
@@ -306,7 +318,7 @@ changelog:
 - **通用生命周期**：`/new`、`/stop`、`/kill`、`/restart` 面向当前 runtime；`/stop` 只中断 active turn 并保留 session，`/new` 生成新 session，`/restart` 恢复 exact persisted binding。
 - **推理档位**：`/think` 在五个 runtime 都可用，档位存在会话状态，下一轮生效，`/new` 后回到默认：cc、cc-sdk 映射为 effort（空闲进程重启续接同一 session），codex 映射为 reasoning effort，agy 映射为同一模型族的变体（该族没有的档位明确拒绝），Pi 用原生档位。
 - **Runtime 专属能力**：`/yolo` 仅 Codex；`/compact`、`/context` 对 CC 系走原生命令透传、对 Pi 走原生 RPC。
-- **agy 的 /wi**：agy 会话可执行 `/wi continue`、`/wi switch`、`/wi rollover`；Relay 以 agy 的 conversation_id 向内核指认会话（空闲时靠 Relay 的保留记录），WI 交给会话后以 runtime usage binding 把之后每轮用量记到该 WI；绑定只对内核认出的那个 agy 对话有效，agy 换了对话即撤下，之后的用量记为未关联，直到再用 /wi 命令绑定。agy 没有内核工具，接手提示如实说明不能调用 pulse_work_item。
+- **agy 的 /wi**：agy 会话可执行 `/wi continue`、`/wi switch`、`/wi rollover`；Relay 以 agy 的 conversation_id 向内核指认会话（空闲时靠 Relay 的保留记录），WI 交给会话后以 runtime usage binding 把之后每轮用量记到该 WI；绑定只对内核认出的那个 agy 对话有效，agy 换了对话即撤下，之后的用量记为未关联，直到再用 /wi 命令绑定。agy 没有内核 MCP 工具，接手提示写明内核操作在终端用 `harness-native`（读检查点、记检查点、提交 PR 登记），换会话与切换 WI 由人类发 /wi 命令；rollover 接续提示内嵌 prepare 回包里的最新检查点。
 
 ---
 

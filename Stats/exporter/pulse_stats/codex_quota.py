@@ -21,6 +21,7 @@ from typing import Any, Sequence
 SCHEMA = "pulse.stats.codex_quota/v1"
 MAX_BYTES = 1024 * 1024
 WEEK_MINUTES = 7 * 24 * 60
+FIVE_HOUR_MINUTES = 5 * 60
 
 
 class QuotaError(ValueError):
@@ -212,6 +213,20 @@ def _read_account(command: Sequence[str], *, codex_home: Path,
                 pass
             proc.wait(timeout=3)
         proc.stdout.close()
+
+
+def five_hour(document: dict[str, Any], now: datetime) -> tuple[float | None, str | None]:
+    """Current five-hour percentage of an already validated document, or the reason it has none."""
+    windows = [w for w in document["windows"] if w.get("window_minutes") == FIVE_HOUR_MINUTES]
+    if len(windows) != 1:
+        return None, "five_hour_window_unavailable"
+    window = windows[0]
+    at = datetime.fromisoformat(document["observed_at"].replace("Z", "+00:00"))
+    if window["resets_at"] <= now.timestamp():
+        return None, "quota_window_elapsed"
+    if at.timestamp() <= window["resets_at"] - FIVE_HOUR_MINUTES * 60:
+        return None, "quota_outside_current_window"
+    return window["used_percent"], None
 
 
 def load_quota(path: Path, now: datetime) -> tuple[dict[str, Any] | None, str | None]:

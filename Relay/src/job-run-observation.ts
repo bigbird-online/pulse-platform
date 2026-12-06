@@ -1,12 +1,14 @@
-import type { JobResult, JobRunObservation, ScheduledJob } from './types.js';
+import type { JobResult, JobRunObservation, JobTriggerSource, ScheduledJob } from './types.js';
 
 const MAX_UNRESOLVED = 32;
 const PROCESS_STARTED_AT = Date.now() - process.uptime() * 1000;
 
-export function startObservation(job: ScheduledJob, scheduledFor?: Date, now = new Date()): JobRunObservation {
+export function startObservation(job: ScheduledJob, scheduledFor?: Date, trigger?: JobTriggerSource,
+  now = new Date()): JobRunObservation {
   return {
     definitionHash: job._state?.definitionHash, phase: 'queued',
     startedAt: now.toISOString(), scheduledFor: scheduledFor?.toISOString(),
+    ...(trigger ? { trigger } : {}),
     schedulerPid: process.pid, schedulerStartedAt: PROCESS_STARTED_AT,
   };
 }
@@ -25,7 +27,11 @@ export function finishObservation(job: ScheduledJob, result: JobResult,
     artifactVerified: job.agent.expectArtifact ? result.executionStatus === 'ok' : undefined,
     // The verify command's own receipt, never inferred from the exit status.
     verifyStatus: job.agent.verify ? result.verifyStatus : undefined,
+    // The Feishu template caption's own receipt, beside the delivery's.
+    ...(result.captionStatus ? { captionStatus: result.captionStatus } : {}),
     skipped, deferred: result.deferred === true,
+    // The producer's own code (wake_delivered, wake_not_delivered, wake_unknown, automatic_paused, gate_skip).
+    ...(result.reasonCode ? { reasonCode: result.reasonCode } : {}),
     // Why a gate skipped (its first output), so readers can tell "nothing to do" from "already reported".
     ...(skipped && result.reasonCode === 'gate_skip' && result.output
       ? { skipSummary: result.output.slice(0, 500) } : {}),

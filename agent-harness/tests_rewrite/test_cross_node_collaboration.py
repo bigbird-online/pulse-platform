@@ -7,7 +7,7 @@ import json
 import pytest
 
 from harness_rewrite import Command, Kernel, Query, collaboration
-from tests_rewrite.test_collaboration import rig as collaboration_rig, respond
+from tests_rewrite.test_collaboration import rig as collaboration_rig, respond, rolled_over
 from tests_rewrite.test_review import PROOF
 from tests_rewrite.test_workflow import DEFINITION, graph, node, original, error
 
@@ -304,3 +304,210 @@ def test_contracts_offered_before_main_only_read_as_unattended(cross):
     del state["collaborations"][c]["main_only"]
     assert collaboration.awaiting(state, "hestia")[0]["main_only"] is False
     assert collaboration.public_contracts(state)[0]["main_only"] is False
+
+
+OWNER = {"actor": "producer"}
+
+
+def escalate(r, *, handle="cron", recipients=None, kind="request", main_only=True):
+    return r.send(
+        "offer_collaboration",
+        {
+            "kind": kind,
+            "recipients": recipients
+            if recipients is not None
+            else [{"principal": OWNER, "resources": ["repo"], "target_work_item_id": r.wi}],
+            "purpose": "The patrol needs a decision only the main session can make",
+            "required": True,
+            "main_only": main_only,
+        },
+        handle=handle,
+    )
+
+
+@pytest.fixture
+def scheduled(cross):
+    cross.adopt(graph(cross))
+    owner = cross.contexts["owner"]
+    cross.contexts["cron"] = replace(owner, session="producer-cron", entry="scheduler")
+    cross.contexts["owner-proof"] = replace(owner, artifacts=(PROOF,))
+    return cross
+
+
+def test_scheduler_run_escalates_to_its_own_main_session(scheduled):
+    r = scheduled
+    c = original(escalate(r))["contract_id"]
+    state, _ = journal(r)
+    assert state["collaborations"][c]["escalation"] is True
+    # The holder, normally on the requesting side, now owes the contract.
+    assert r.state()["next_action"] == {
+        "intent": "respond_collaboration",
+        "reason": "collaboration_pending",
+        "contract_id": c,
+        "main_only": True,
+        "agent_action": "主身合同：在与人类的会话中处理",
+    }
+    listed = r.kernel.inspect(Query(view="list"), "owner")["result"]["items"]
+    assert [(o["contract_id"], o["escalation"], o["target_work_item_id"])
+            for o in listed[0]["awaiting_response"]] == [(c, True, r.wi)]
+    # The offering run and other scheduler runs never answer it.
+    assert error(respond(r, c, "accept", handle="cron")) == "authority_denied"
+    r.contexts["cron-2"] = replace(r.contexts["cron"], session="producer-cron-2")
+    assert error(respond(r, c, "accept", handle="cron-2")) == "authority_denied"
+    original(respond(r, c, "accept", handle="owner"))
+    original(respond(r, c, "complete", handle="owner-proof", evidence=[PROOF.reference()]))
+    assert r.state()["next_action"]["intent"] == "settle_collaboration"
+    # Only the holder settles; the scheduler run cannot withdraw.
+    assert error(r.send("withdraw_collaboration", {"contract_id": c, "reason": "Adopted"},
+                        handle="cron")) == "authority_denied"
+    original(r.send("withdraw_collaboration", {"contract_id": c, "reason": "Adopted"}))
+    state, responded = journal(r)
+    assert [e["decision"] for e in responded] == ["accept", "complete"]
+    assert state["collaborations"][c]["withdrawn"] is True
+    assert r.state()["next_action"].get("intent") not in {
+        "respond_collaboration", "settle_collaboration"}
+
+
+@pytest.mark.parametrize("case", [
+    "other_agent", "main_only_false", "delegate", "two_recipients",
+    "exact_session", "other_target", "no_target", "beyond_resources",
+])
+def test_scheduler_run_escalation_is_bounded(scheduled, case):
+    r = scheduled
+    own = {"principal": OWNER, "resources": ["repo"], "target_work_item_id": r.wi}
+    variants = {
+        "other_agent": dict(recipients=[{**own, "principal": AGENT}]),
+        "main_only_false": dict(main_only=False,
+                                recipients=[{"principal": OWNER, "resources": ["repo"]}]),
+        "delegate": dict(kind="delegate"),
+        "two_recipients": dict(recipients=[own, {"principal": AGENT, "resources": ["repo"],
+                                                 "target_work_item_id": "wi_20261001_001"}]),
+        "exact_session": dict(recipients=[{"principal": r.contexts["owner"].principal(),
+                                           "resources": ["repo"]}]),
+        "other_target": dict(recipients=[{**own, "target_work_item_id": "wi_20261001_001"}]),
+        "no_target": dict(recipients=[{"principal": OWNER, "resources": ["repo"]}]),
+        "beyond_resources": dict(recipients=[{**own, "resources": ["other"]}]),
+    }
+    denied = escalate(r, **variants[case])
+    assert error(denied) == "authority_denied", denied
+    if case != "beyond_resources":
+        assert "Current responsible owner/holder is required" in denied["error"]["reason"]
+        assert "target_work_item_id this WI" in denied["error"]["reason"]
+    assert contract_view(r) == []
+
+
+def test_escalation_needs_a_scheduler_run_of_the_owner(scheduled):
+    r = scheduled
+    # Another session of the owner Agent that is not a scheduler run.
+    r.contexts["idle"] = replace(r.contexts["owner"], session="producer-idle")
+    denied = escalate(r, handle="idle")
+    assert error(denied) == "authority_denied"
+    assert denied["error"]["reason"] == "Current responsible owner/holder is required"
+    # A scheduler run of an Agent that does not own the WI.
+    r.contexts["helper-cron"] = replace(r.contexts["helper"], entry="scheduler")
+    denied = escalate(r, handle="helper-cron", recipients=[
+        {"principal": {"actor": "helper"}, "resources": ["repo"], "target_work_item_id": r.wi}])
+    assert denied["error"]["reason"] == "Current responsible owner/holder is required"
+    # The holder itself still cannot target the offering WI.
+    assert error(escalate(r, handle="owner")) == "invalid_input"
+    assert contract_view(r) == []
+
+
+def listed_owed(r, handle):
+    """What `list` and `inspect` show a session as owed on the WI."""
+    items = r.kernel.inspect(Query(view="list"), handle)["result"]["items"]
+    owed = [o["contract_id"] for i in items for o in i["awaiting_response"]]
+    return owed, r.state(handle=handle)["next_action"].get("intent")
+
+
+def test_only_the_session_holding_the_wi_answers_an_escalation(scheduled):
+    r = scheduled
+    c = original(escalate(r))["contract_id"]
+    # Another attended session of the owner Agent: not shown it, and refused every decision.
+    r.contexts["idle"] = replace(r.contexts["owner"], session="producer-idle")
+    r.contexts["idle-proof"] = replace(r.contexts["idle"], artifacts=(PROOF,))
+    owed, intent = listed_owed(r, "idle")
+    assert owed == [] and intent != "respond_collaboration"
+    for decision in ("accept", "reject"):
+        denied = respond(r, c, decision, handle="idle")
+        assert error(denied) == "authority_denied"
+        assert "session holding this WI" in denied["error"]["reason"]
+    # The Agent's inbox still lists it, routed to the holder through its target WI.
+    state, _ = journal(r)
+    assert [o["contract_id"] for o in collaboration.awaiting(state, "producer")] == [c]
+    original(respond(r, c, "accept", handle="owner"))
+    assert error(respond(r, c, "return", handle="idle")) == "authority_denied"
+    assert error(respond(r, c, "complete", handle="idle-proof",
+                         evidence=[PROOF.reference()])) == "authority_denied"
+    # After a rollover the successor answers it, and the session that held it before does not.
+    before = r.contexts["owner"]
+    rolled_over(r)
+    # It reads the current generation, so only the holder rule refuses it.
+    r.contexts["before"] = replace(before, generation=r.contexts["owner"].generation)
+    assert error(respond(r, c, "return", handle="before")) == "authority_denied"
+    assert listed_owed(r, "before")[0] == []
+    assert listed_owed(r, "owner") == ([c], "respond_collaboration")
+    r.contexts["owner-proof"] = replace(r.contexts["owner"], artifacts=(PROOF,))
+    original(respond(r, c, "complete", handle="owner-proof", evidence=[PROOF.reference()]))
+    _, responded = journal(r)
+    assert [(e["decision"], e["principal"]["session"]) for e in responded] == [
+        ("accept", before.session), ("complete", "producer-successor")]
+
+
+def test_a_returned_escalation_settles_without_resend(scheduled):
+    r = scheduled
+    c = original(escalate(r))["contract_id"]
+    original(respond(r, c, "accept", handle="owner"))
+    original(respond(r, c, "return", handle="owner"))
+    settle = r.state()["next_action"]
+    assert (settle["intent"], settle["contract_id"]) == ("settle_collaboration", c)
+    assert settle["options"] == ["reassign", "withdraw", "adopt_partial"]
+    state, _ = journal(r)
+    assert collaboration.awaiting_settlement(state, "producer") == [{
+        "contract_id": c, "kind": "request", "status": "returned", "answered_by": ["producer"],
+        "options": ["reassign", "withdraw", "adopt_partial"], "escalation": True}]
+    # Sending it back to the holder's own Agent on this WI is no option.
+    resent = r.send("reassign_collaboration", {"contract_id": c, "reason": "Again", "recipients": [
+        {"principal": OWNER, "resources": ["repo"], "target_work_item_id": r.wi}]})
+    assert error(resent) == "invalid_input"
+    # Each listed option is carried out by the holder.
+    moved = original(r.send("reassign_collaboration", {"contract_id": c, "reason": "Hestia decides",
+        "recipients": [{"principal": AGENT, "resources": ["repo"],
+                        "target_work_item_id": "wi_20261001_001"}]}))
+    state, _ = journal(r)
+    assert state["collaborations"][c]["withdrawn"] is True
+    successor = state["collaborations"][moved["contract_id"]]
+    assert "escalation" not in successor and successor["offered_by"] == r.contexts["owner"].principal()
+    second = original(escalate(r, handle="cron"))["contract_id"]
+    original(respond(r, second, "accept", handle="owner"))
+    original(respond(r, second, "return", handle="owner"))
+    original(r.send("withdraw_collaboration", {"contract_id": second, "reason": "Adopted the patrol notes"}))
+    assert r.state()["next_action"].get("intent") != "settle_collaboration"
+
+
+@pytest.fixture
+def drafted(cross):
+    """A draft WI: nobody holds it yet."""
+    owner = cross.contexts["owner"]
+    cross.contexts["cron"] = replace(owner, session="producer-cron", entry="scheduler")
+    return cross
+
+
+def test_on_a_draft_a_scheduler_run_keeps_the_owner_rights_and_escalates_nothing(drafted):
+    r = drafted
+    assert r.state()["work_item"]["business_progress"] == "draft"
+    # The owner's rights on a draft, unchanged: an ordinary offer, withdrawn again.
+    plain = original(r.send("offer_collaboration", {
+        "kind": "request", "recipients": [{"principal": AGENT, "resources": ["repo"]}],
+        "purpose": "Read the living-room temperature", "required": False, "main_only": False},
+        handle="cron"))["contract_id"]
+    state, _ = journal(r)
+    assert "escalation" not in state["collaborations"][plain]
+    original(r.send("withdraw_collaboration", {"contract_id": plain, "reason": "Not needed"}, handle="cron"))
+    # No escalation on a draft: its own Agent cannot be targeted at this WI.
+    assert error(escalate(r)) == "invalid_input"
+    # A scheduler run of another Agent has no owner rights here.
+    r.contexts["helper-cron"] = replace(r.contexts["helper"], entry="scheduler")
+    denied = escalate(r, handle="helper-cron", recipients=[{"principal": AGENT, "resources": ["repo"]}],
+                      main_only=False)
+    assert denied["error"]["reason"] == "Current responsible owner/holder is required"

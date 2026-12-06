@@ -25,7 +25,7 @@ enum CostTableColumn: String, CaseIterable, Identifiable {
         case .wi: return 176
         case .entrypoint: return 116
         case .amount: return 72
-        case .outcome: return 64
+        case .outcome: return 110
         case .node: return 96
         case .runtime: return 90
         case .model: return 158
@@ -42,34 +42,70 @@ enum CostTableColumn: String, CaseIterable, Identifiable {
         if self == .tenant { return row.tenantText }
         if self == .outcome { return row.outputText }
         if self == .amount {
-            if row.usage?.eventCount == 0 { return "未提供" }
+            // No usage this period (a WI with only outcomes or PRs): no amount to show.
+            if (row.usage?.eventCount ?? 0) == 0 { return "—" }
             return row.cost.amount.map { StatsFormat.usdDecimal($0) }
                 ?? (row.cost.reasons.contains("join_conflict") ? "冲突" : "未计价")
         }
+        if self == .entrypoint { return entrypointText(row) + (row.subcallLabel.map { " · " + $0 } ?? "") }
+        if CostQueryGroup.splitColumns.contains(self), row.parts != nil { return Self.summary(row.usageParts.map(text)) }
         let value = row.key[rawValue] ?? "unassigned"
         if value == "not_applicable" { return "—" }
         if self == .wi {
-            if let job = row.scheduledJobText { return job }
-            switch value {
-            case "cron": return "cron"
-            case "none": return "无"
-            case "unassigned": return "未关联"
-            case "undeclared": return "未声明 WI"
-            case "ambiguous": return "待核验"
-            default: return row.workItem?.parent == nil ? value : "↳ " + value
-            }
+            if row.scheduledJobID != nil { return "定时任务" }
+            return CostQueryGroup.workItemLabel(row.currentWorkItemKey) ?? StatsFormat.workItem(value, parent: row.workItem?.parent)
         }
-        let text = CostQueryGroup(key: [rawValue: value], cost: row.cost).title
-        return self == .entrypoint ? text + (row.subcallLabel.map { " · " + $0 } ?? "") : text
+        return CostQueryGroup(key: [rawValue: value], cost: row.cost).title
+    }
+    /// A scheduler job reads from its start, so it is cut at the tail; IDs keep both ends.
+    func truncatesAtTail(_ row: CostQueryGroup) -> Bool { self == .wi && row.scheduledJobID != nil }
+    /// The entry without the subcall mark; a merged row names its largest part and how many kinds.
+    func entrypointText(_ row: CostQueryGroup) -> String {
+        if row.parts != nil { return Self.summary(row.usageParts.map(entrypointText)) }
+        let value = row.key["entrypoint"] ?? "unassigned"
+        return value == "not_applicable" ? "—" : CostQueryGroup(key: ["entrypoint": value], cost: row.cost).title
+    }
+    /// One value, or the first (largest) value and how many kinds there are.
+    private static func summary(_ values: [String]) -> String {
+        var texts: [String] = []
+        for value in values where !texts.contains(value) { texts.append(value) }
+        guard let first = texts.first else { return "—" }
+        return texts.count == 1 ? first : first + " 等 \(texts.count) 种"
     }
 }
 
 /// Local sorting/filtering only. Does not reprice or reconstruct the summary.
 struct CostTableSelection: Equatable {
+    /// One exact line of the card: rows whose published keys equal these values (`tenant`,
+    /// `agent`), never a substring of what a cell shows. `label` names it in the filter line.
+    struct Exact: Equatable {
+        let keys: [String: String]
+        let label: String
+    }
+    /// Typed filters: text a cell contains, or a numeric condition.
     var filters: [CostTableColumn: String] = [:]
+    /// Set by a click on a card line; cleared with the typed filters.
+    var exact: Exact?
     var sortColumn: CostTableColumn = .amount
     var ascending = false
-    var isFiltered: Bool { filters.values.contains { !$0.trimmingCharacters(in: .whitespaces).isEmpty } }
+    var isFiltered: Bool { exact != nil || filters.values.contains { !$0.trimmingCharacters(in: .whitespaces).isEmpty } }
+    /// "租户 owner · Agent Pulse · Agent 含“pulse” · 金额 >=1"; nil without a filter.
+    var filterText: String? {
+        let parts = CostTableColumn.allCases.compactMap { column -> String? in
+            guard let text = filters[column]?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
+            return column == .amount || column == .outcome ? column.title + " " + text : column.title + " 含“" + text + "”"
+        }
+        let all = [exact?.label].compactMap { $0 } + parts
+        return all.isEmpty ? nil : all.joined(separator: " · ")
+    }
+    /// No typed filter and no card line.
+    mutating func clearFilters() { filters.removeAll(); exact = nil }
+    /// A click on a column header: the sorted column flips its direction; another column starts
+    /// descending for 金额 and 产出, ascending for text, as the full table's headers do.
+    mutating func sort(by column: CostTableColumn) {
+        if sortColumn == column { ascending.toggle() }
+        else { sortColumn = column; ascending = column != .amount && column != .outcome }
+    }
     /// This selection without filters or sorting on columns the view does not carry.
     func limited(to columns: [CostTableColumn]) -> CostTableSelection {
         var result = self
@@ -78,26 +114,31 @@ struct CostTableSelection: Equatable {
         return result
     }
 
+    /// One row per Agent × WI. Filters on entry, node, Runtime and model pick the published
+    /// rows that are merged; the other filters, sorting and the count apply to merged rows.
     func rows(_ source: [CostQueryGroup]) -> [CostQueryGroup] {
-        source.filter { row in
-            row.hasActivity && filters.allSatisfy { column, value in
-                let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !text.isEmpty else { return true }
+        let active = filters.compactMapValues { value -> String? in
+            let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            return text.isEmpty ? nil : text
+        }
+        let parts = source.flatMap { $0.parts ?? [$0] }.filter { part in
+            active.allSatisfy { column, text in
+                !CostQueryGroup.splitColumns.contains(column) || Self.textMatches(part, column, text)
+            }
+        }
+        return CostQueryGroup.workItemRows(parts).filter { row in
+            row.hasActivity && (exact?.keys.allSatisfy { row.key[$0.key] == $0.value } ?? true)
+                && active.allSatisfy { column, text in
+                if CostQueryGroup.splitColumns.contains(column) { return true }
                 if column == .amount { return amountMatches(row, text: text) }
-                if column == .outcome {
-                    let number = text.replacingOccurrences(of: "个", with: "").replacingOccurrences(of: "PR", with: "")
-                        .trimmingCharacters(in: .whitespaces)
-                    if let n = row.outputCount { return numericMatches(Decimal(n), text: number) }
-                    return row.outputText.localizedCaseInsensitiveContains(text)
-                }
-                return column.text(row).localizedCaseInsensitiveContains(text)
-                    || (row.key[column.rawValue]?.localizedCaseInsensitiveContains(text) ?? false)
+                if column == .outcome { return outputMatches(row, text: text) }
+                return Self.textMatches(row, column, text)
             }
         }.sorted { a, b in
             let comparison: ComparisonResult
             if sortColumn == .amount || sortColumn == .outcome {
-                let lhs = sortColumn == .amount ? a.cost.amount : a.outputCount.map { Decimal($0) }
-                let rhs = sortColumn == .amount ? b.cost.amount : b.outputCount.map { Decimal($0) }
+                let lhs = sortColumn == .amount ? a.cost.amount : a.outputSortValue.map { Decimal($0) }
+                let rhs = sortColumn == .amount ? b.cost.amount : b.outputSortValue.map { Decimal($0) }
                 // Unpriced is not zero and always follows known amounts.
                 if (lhs == nil) != (rhs == nil) { return lhs != nil }
                 comparison = lhs == rhs ? .orderedSame : (lhs! < rhs! ? .orderedAscending : .orderedDescending)
@@ -109,6 +150,75 @@ struct CostTableSelection: Equatable {
         }
     }
 
+    private static func textMatches(_ row: CostQueryGroup, _ column: CostTableColumn, _ text: String) -> Bool {
+        column.text(row).localizedCaseInsensitiveContains(text)
+            || (row.key[column.rawValue]?.localizedCaseInsensitiveContains(text) ?? false)
+    }
+
+    /// The output column's filter, in the words the cell shows. "成果 >=1" or "1 项成果" compares
+    /// the accepted outcomes, "PR >=2" or "2 个 PR" the merged PRs, a bare number or comparison
+    /// the sum the column sorts by; an unknown part never matches a number, and a lower bound
+    /// matches only ">=" or ">" conditions it already meets. Other text
+    /// ("未提供", "—") matches the cell's text.
+    func outputMatches(_ row: CostQueryGroup, text: String) -> Bool {
+        let outcomes = text.contains("成果"), prs = text.range(of: "PR", options: .caseInsensitive) != nil
+        var number = text.replacingOccurrences(of: "PR", with: "", options: .caseInsensitive)
+        for word in ["成果", "项", "个"] { number = number.replacingOccurrences(of: word, with: "") }
+        number = number.trimmingCharacters(in: .whitespaces)
+        // Both units, or words without a number: match what the cell shows.
+        guard !(outcomes && prs), Self.isNumericCondition(number) else {
+            return row.outputText.localizedCaseInsensitiveContains(text)
+        }
+        let value = outcomes ? row.outcomeKnownCount : prs ? row.outputCount : row.outputSortValue
+        let exact = outcomes ? row.outcomeCount != nil : prs || (row.outputCount != nil && row.outcomeCount != nil)
+        guard let value else { return false }
+        return exact ? numericMatches(Decimal(value), text: number) : lowerBoundMatches(Decimal(value), text: number)
+    }
+
+    /// A lower bound ("≥1 项成果") satisfies only what every larger value satisfies: ">=" and ">".
+    private func lowerBoundMatches(_ bound: Decimal, text: String) -> Bool {
+        switch Self.numericCondition(text) {
+        case .compare(">=", let boundary): return bound >= boundary
+        case .compare(">", let boundary): return bound > boundary
+        default: return false
+        }
+    }
+
+    /// A numeric filter, parsed once for every column and coverage state.
+    enum NumericCondition: Equatable {
+        case compare(String, Decimal), range(Decimal, Decimal), equal(Decimal)
+        func holds(_ value: Decimal) -> Bool {
+            switch self {
+            case .compare(">=", let b): return value >= b
+            case .compare("<=", let b): return value <= b
+            case .compare(">", let b): return value > b
+            case .compare("<", let b): return value < b
+            case .compare(_, let b): return value == b
+            case .range(let low, let high): return low <= high && low <= value && value <= high
+            case .equal(let b): return value == b
+            }
+        }
+    }
+
+    /// "2", ">=2", "< 1", "1..3", "$1,000": spaces, "$" and thousands separators are dropped first.
+    static func numericCondition(_ text: String) -> NumericCondition? {
+        let value = text.replacingOccurrences(of: "$", with: "").replacingOccurrences(of: ",", with: "")
+            .trimmingCharacters(in: .whitespaces)
+        for operation in [">=", "<=", ">", "<", "="] where value.hasPrefix(operation) {
+            return CostText.decimal(String(value.dropFirst(operation.count)).trimmingCharacters(in: .whitespaces))
+                .map { .compare(operation, $0) }
+        }
+        let range = value.components(separatedBy: "..")
+        if range.count == 2 {
+            guard let low = CostText.decimal(range[0].trimmingCharacters(in: .whitespaces)),
+                  let high = CostText.decimal(range[1].trimmingCharacters(in: .whitespaces)) else { return nil }
+            return .range(low, high)
+        }
+        return CostText.decimal(value).map { .equal($0) }
+    }
+
+    static func isNumericCondition(_ text: String) -> Bool { numericCondition(text) != nil }
+
     private func amountMatches(_ row: CostQueryGroup, text: String) -> Bool {
         if ["未知", "未计价", "unknown", "unpriced"].contains(text.lowercased()) { return row.cost.amount == nil }
         guard let amount = row.cost.amount else { return false }
@@ -116,29 +226,39 @@ struct CostTableSelection: Equatable {
     }
 
     private func numericMatches(_ amount: Decimal, text: String) -> Bool {
-        let value = text.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "$", with: "").replacingOccurrences(of: ",", with: "")
-        for operation in [">=", "<=", ">", "<", "="] where value.hasPrefix(operation) {
-            guard let boundary = CostText.decimal(String(value.dropFirst(operation.count)).trimmingCharacters(in: .whitespaces)) else { return false }
-            switch operation {
-            case ">=": return amount >= boundary
-            case "<=": return amount <= boundary
-            case ">": return amount > boundary
-            case "<": return amount < boundary
-            default: return amount == boundary
-            }
-        }
-        let range = value.components(separatedBy: "..")
-        if range.count == 2, let low = CostText.decimal(range[0]), let high = CostText.decimal(range[1]) {
-            return low <= high && low <= amount && amount <= high
-        }
-        if let exact = CostText.decimal(value) { return amount == exact }
-        return false
+        Self.numericCondition(text)?.holds(amount) ?? false
     }
 }
 
 /// Colors that tie a table mark to its explanation in the record detail.
 enum CostMarks {
     static let holderSupplement = NSColor.systemPurple
+    /// The full table's footer hint; its legend's ● has the same color as the mark in the WI cells.
+    static func tableHint(filtered: Bool, showsLegend: Bool) -> NSAttributedString {
+        let paragraph = NSMutableParagraphStyle(); paragraph.lineBreakMode = .byTruncatingTail
+        let plain: [NSAttributedString.Key: Any] = [.foregroundColor: NSColor.secondaryLabelColor, .font: NSFont.systemFont(ofSize: 10),
+                                                    .paragraphStyle: paragraph]
+        let text = NSMutableAttributedString(string: filtered ? "上方合计不随筛选改变" : "点行展开 · 横向查看更多列", attributes: plain)
+        guard showsLegend else { return text }
+        text.append(NSAttributedString(string: " · ", attributes: plain))
+        var mark = plain; mark[.foregroundColor] = holderSupplement
+        text.append(NSAttributedString(string: "●", attributes: mark))
+        text.append(NSAttributedString(string: " 部分用量按会话写入内核的 WI 归入", attributes: plain))
+        return text
+    }
+}
+
+/// What a click on a cell of the cost table, in the card or the full window, does.
+/// The WI cell opens that WI's kernel project page; every other cell, and a WI cell of a
+/// row without such a page (scheduled jobs, non-WI, undeclared, unattributed), expands the row.
+enum CostCellClick: Equatable {
+    case openProjectPage(URL)
+    case expand
+    static func on(_ column: CostTableColumn, _ row: CostQueryGroup) -> CostCellClick {
+        guard column == .wi, let item = row.workItem, row.key["wi"] == item.id,
+              let page = item.projectPageURL else { return .expand }
+        return .openProjectPage(page)
+    }
 }
 
 /// Native resizable columns and synchronized header filters, even when scrolled.
@@ -215,7 +335,7 @@ struct CostActivityTable: NSViewRepresentable {
         }
         func update(_ rows: [CostQueryGroup], scope: String, querySelection: CostTableSelection? = nil) {
             if self.scope != scope {
-                selection.filters.removeAll()
+                selection.clearFilters()
                 if querySelection == nil { selectedID = nil }
                 self.scope = scope
             }
@@ -223,7 +343,7 @@ struct CostActivityTable: NSViewRepresentable {
             source = rows
             refresh()
         }
-        @objc func clearFilters() { selection.filters.removeAll(); onQueryChange?(selection); refresh() }
+        @objc func clearFilters() { selection.clearFilters(); onQueryChange?(selection); refresh() }
         func refresh() {
             guard let view else { return }
             configuring = true
@@ -262,20 +382,20 @@ struct CostActivityTable: NSViewRepresentable {
                 let callback = onSelection
                 DispatchQueue.main.async { callback?(nil) }
             }
-            let count = source.filter(\.hasActivity).count
+            let count = CostTableSelection().rows(source).count
             view.status.stringValue = visible.isEmpty
                 ? (selection.isFiltered ? "没有匹配项 · 清除筛选以查看全部" : "本期暂无已记录成果或用量")
                 : (selection.isFiltered ? "筛选 \(visible.count) / \(count) 行" : "\(count) 行")
-            view.hint.stringValue = selection.isFiltered ? "上方合计不随筛选改变" : "点行展开 · 横向查看更多列"
+            view.hint.attributedStringValue = CostMarks.tableHint(filtered: selection.isFiltered,
+                                                                  showsLegend: visible.contains(where: \.hasHolderSupplement))
             view.clear.isHidden = !selection.isFiltered
         }
         @objc func selectClickedRow() {
             guard let table = view?.table, visible.indices.contains(table.clickedRow) else { return }
             let row = visible[table.clickedRow]
-            if table.tableColumns.indices.contains(table.clickedColumn),
-               table.tableColumns[table.clickedColumn].identifier.rawValue == CostTableColumn.wi.rawValue,
-               let page = row.workItem?.projectPageURL {
-                // The WI cell opens the kernel project page; the rest of the row expands details.
+            let column = table.tableColumns.indices.contains(table.clickedColumn)
+                ? CostTableColumn(rawValue: table.tableColumns[table.clickedColumn].identifier.rawValue) : nil
+            if let column, case .openProjectPage(let page) = CostCellClick.on(column, row) {
                 NSWorkspace.shared.open(page)
                 return
             }
@@ -312,7 +432,7 @@ struct CostActivityTable: NSViewRepresentable {
             if column == .entrypoint {
                 let cell = (tableView.makeView(withIdentifier: identifier, owner: nil) as? CostEntrypointCell) ?? CostEntrypointCell()
                 cell.identifier = identifier
-                cell.label.stringValue = CostQueryGroup(key: ["entrypoint": record.key["entrypoint"] ?? "unassigned"], cost: record.cost).title
+                cell.label.stringValue = CostTableColumn.entrypoint.entrypointText(record)
                 cell.badge.stringValue = record.subcallLabel ?? ""
                 cell.badge.isHidden = record.subcallLabel == nil
                 cell.toolTip = column.text(record)
@@ -326,8 +446,8 @@ struct CostActivityTable: NSViewRepresentable {
             cell.label.font = (column == .amount || column == .outcome)
                 ? .monospacedDigitSystemFont(ofSize: 12, weight: .medium) : .systemFont(ofSize: 12)
             cell.label.alignment = (column == .amount || column == .outcome) ? .right : .left
-            cell.label.textColor = column == .amount && record.cost.hasAnomaly ? .systemOrange : .labelColor
-            cell.label.lineBreakMode = .byTruncatingMiddle
+            cell.label.textColor = column == .amount && record.amountNeedsAttention ? .systemOrange : .labelColor
+            cell.label.lineBreakMode = column.truncatesAtTail(record) ? .byTruncatingTail : .byTruncatingMiddle
             if column == .wi && record.hasHolderSupplement {
                 // The same mark opens the holder-supplement line in the detail.
                 let text = NSMutableAttributedString(string: "● ", attributes: [.foregroundColor: CostMarks.holderSupplement, .font: NSFont.systemFont(ofSize: 12)])
@@ -335,17 +455,21 @@ struct CostActivityTable: NSViewRepresentable {
                 cell.label.attributedStringValue = text
             }
             cell.toolTip = column == .amount
-                ? ([record.cost.exactAmount.map { "USD \($0) · \(record.usage?.eventCount ?? 0) 条用量" },
+                ? ([record.usage.map { "\($0.eventCount) 条用量" },
                     record.cost.note.isEmpty ? nil : "需处理：" + record.cost.note,
                     record.cost.proofGapNote.isEmpty ? nil : "完整性未证明：" + record.cost.proofGapNote]
                     .compactMap { $0 }.joined(separator: "\n"))
                 : column == .wi
                 ? ([[column.text(record), record.workItem?.title].compactMap { $0 }.joined(separator: " · "), record.workItem?.summary,
-                    record.hasHolderSupplement ? "● 部分请求未申报，按会话写入的 WI 归入" : nil,
-                    record.workItem?.projectPageURL == nil ? nil : "点击打开项目页"].compactMap { $0 }.joined(separator: "\n"))
+                    record.hasHolderSupplement ? "● 部分用量按会话写入内核的 WI 归入" : nil,
+                    CostCellClick.on(.wi, record) == .expand ? nil : "点击打开项目页"].compactMap { $0 }.joined(separator: "\n"))
+                : column == .runtime ? column.text(record)
                 : (record.key[column.rawValue] ?? "未识别")
             cell.label.setAccessibilityLabel(column.title + "：" + cell.label.stringValue)
-            if column == .outcome { cell.toolTip = record.outputText + " · 本 WI 内核合并的 PR，跨行不可相加；点击行看 PR 与验收成果" }
+            if column == .outcome {
+                cell.toolTip = record.outputText + (record.outputShownOn.map { " · 本 WI 的 PR 与成果计在 \($0) 那一行" } ?? "")
+                    + " · 内核合并的 PR 与已验收成果；点击行看明细"
+            }
             cell.needsLayout = true
             return cell
         }

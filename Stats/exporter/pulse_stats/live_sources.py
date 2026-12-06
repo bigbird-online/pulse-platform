@@ -14,6 +14,7 @@ from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .live_contract import (
     ACK_ARGV,
+    ALERT_DETAIL_CHARS,
     ALERT_MESSAGE_CHARS,
     ALERT_TEMPLATES,
     ACK_TIMEOUT_SECONDS,
@@ -59,7 +60,7 @@ from .reducer import (
     IncidentEvent,
     IncidentProjection,
 )
-from . import billing, managed_cost_shadow, usage_sources, wi_facts, work_board
+from . import billing, managed_cost_shadow, pipeline, usage_sources, wi_facts, work_board
 from .global_authority import GlobalAuthorityCarrierError, load_workflow_profiles
 from .producer import authority_revision_for_git
 
@@ -132,6 +133,55 @@ def _alert_message_excerpt(message: Optional[str]) -> str:
     return collapsed
 
 
+_WORK_ITEM_ID_RE = re.compile(r"wi_\d{8}_\d{3}")
+# Structured escalation fields that explain the request, in reading order.
+_ALERT_DETAIL_FIELDS = (("what_happened", "经过"), ("impact", "影响"), ("suggested_action", "建议"))
+
+
+def _alert_detail(raw: Optional[Mapping[str, object]]) -> Optional[str]:
+    """Bounded multi-line original of one escalation record.
+
+    Unlike ``_alert_message_excerpt`` this keeps every line of ``message`` (the
+    decision itself is often on line two) plus the structured explanation
+    fields.  Over ``ALERT_DETAIL_CHARS`` it is cut and says so.
+    """
+    if not raw:
+        return None
+    parts: List[str] = []
+    message = raw.get("message")
+    if isinstance(message, str) and message.strip():
+        parts.append(message)
+    for key, label in _ALERT_DETAIL_FIELDS:
+        value = raw.get(key)
+        if isinstance(value, str) and value.strip():
+            parts.append(f"{label}：{value}")
+    lines = [line.rstrip() for line in "\n".join(parts).replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+    text = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+    if not text:
+        return None
+    if len(text) > ALERT_DETAIL_CHARS:
+        return text[:ALERT_DETAIL_CHARS].rstrip() + f"\n…（原文已截断，原长 {len(text)} 字）"
+    return text
+
+
+def _alert_work_item_id(raw: Optional[Mapping[str, object]]) -> Optional[str]:
+    """WI the record itself names in a structured field; never guessed from prose.
+
+    An explicit ``work_item_id`` wins; otherwise ``ref_ids`` must name exactly
+    one distinct WI.  None means the relation is unknown.
+    """
+    if not raw:
+        return None
+    explicit = raw.get("work_item_id")
+    if isinstance(explicit, str) and _WORK_ITEM_ID_RE.fullmatch(explicit):
+        return explicit
+    refs = raw.get("ref_ids")
+    if not isinstance(refs, list):
+        return None
+    found = {ref for ref in refs if isinstance(ref, str) and _WORK_ITEM_ID_RE.fullmatch(ref)}
+    return found.pop() if len(found) == 1 else None
+
+
 @dataclass
 class _AlertGroup:
     """One real-world thing: every event sharing a (match_label, subject)."""
@@ -147,6 +197,8 @@ class _AlertGroup:
     occurrence_count: int
     requires_human: bool = False
     human_decision_kind: Optional[str] = None
+    # Newest raw record: source of the act detail and the structured WI relation.
+    latest: Optional[Mapping[str, object]] = None
 
     def observe(
         self,
@@ -155,6 +207,7 @@ class _AlertGroup:
         message: object,
         requires_human: bool = False,
         human_decision_kind: Optional[str] = None,
+        raw: Optional[Mapping[str, object]] = None,
     ) -> None:
         if occurred < self.first_seen:
             self.first_seen = occurred
@@ -166,6 +219,8 @@ class _AlertGroup:
                 self.message = message
             self.requires_human = requires_human
             self.human_decision_kind = human_decision_kind
+            if raw is not None:
+                self.latest = raw
         if _SEVERITY_RANK.get(severity, 0) > _SEVERITY_RANK.get(self.severity, 0):
             self.severity = severity
         self.occurrence_count += 1
@@ -1239,6 +1294,7 @@ class LiveCollector:
                     human_decision_kind=(
                         str(decision_kind) if requires_owner else None
                     ),
+                    latest=raw,
                 )
             else:
                 group.observe(
@@ -1249,6 +1305,7 @@ class LiveCollector:
                     human_decision_kind=(
                         str(decision_kind) if requires_owner else None
                     ),
+                    raw=raw,
                 )
 
         heartbeats = self._recovery_heartbeats()
@@ -1315,6 +1372,10 @@ class LiveCollector:
                 normalized_scope_key=_short_hash(event_id), severity=group.severity,
                 title=group.title, occurred_at=group.last_seen, reason=group.reason(),
                 tier=tier,
+                # Owner actions carry what to decide and the WI the record names;
+                # watch/done keep the one-line reason only.
+                work_item_id=_alert_work_item_id(group.latest) if tier == TIER_ACT else None,
+                detail=_alert_detail(group.latest) if tier == TIER_ACT else None,
             ))
 
         # 「要你出手」的真源：main_only 未闭环的 handoff（大鸟 2026-07-28
@@ -1458,7 +1519,7 @@ class LiveCollector:
         ))
 
         if self.paths.codex_quota is not None:
-            from .codex_quota import load_quota
+            from .codex_quota import five_hour, load_quota
             quota, error = load_quota(self.paths.codex_quota, self.now)
             weekly = quota['weekly'] if quota else {}
             observed = _parse_date(quota['observed_at']) if quota else None
@@ -1470,6 +1531,16 @@ class LiveCollector:
                     value=weekly.get(key),unit=unit,observed_at=observed,
                     scope='Codex account; codex bucket; 10080-minute window',
                     reason=error,window='provider_week'))
+            five, five_error = five_hour(quota, self.now) if quota else (None, error)
+            # The reset time travels with the reading, so readers stop showing it once the window resets.
+            five_resets = next(w['resets_at'] for w in quota['windows']
+                               if w.get('window_minutes') == 300) if five is not None else None
+            scope = 'Codex account; codex bucket; 300-minute window'
+            for metric_id, value, unit in (('relay.codex.5h_used_percent', five, 'percent'),
+                                           ('relay.codex.5h_resets_at', five_resets, 'unix_seconds')):
+                collection.metrics.append(_metric(metric_id, 's1.request_trace_capture',
+                    value=value, unit=unit, observed_at=observed if five is not None else None,
+                    scope=scope, reason=five_error, window='5h'))
         else:
             try:
                 remote_stdout = codex_remote_future.result()
@@ -1520,16 +1591,22 @@ class LiveCollector:
         """agy account quota groups as last read by the cost publisher.
 
         One row per bucket whose window has not reset: group, window
-        (``weekly`` / ``5h``), remaining fraction and reset time. An
+        (``weekly`` / ``5h``), remaining fraction and reset time (none for an
+        unused bucket, which is full); then one
+        ``withheld`` weekly row per other known group, so a reset or unreadable
+        group is never mistaken for absent. No current bucket is
+        ``quota_window_elapsed`` only when a reset truly passed. An
         unavailable fact leaves the value unknown with its reason and keeps the
         time of the failed read; a stale reading has neither value nor time.
         Not per-agent cost and never part of a cost total.
         """
-        from .agy_quota import current_buckets, load_quota, observed_at
+        from .agy_quota import current_buckets, flat_rows, load_quota, observed_at, published_rows, withheld_reason
         quota, error = load_quota(self.paths.agy_quota, self.now)
         rows = current_buckets(quota, self.now) if quota and error is None else None
         if rows == []:
-            rows, error = None, 'quota_window_elapsed'
+            rows, error = None, withheld_reason(flat_rows(quota), self.now)
+        elif rows:
+            rows = published_rows(flat_rows(quota), self.now, [group["name"] for group in quota["groups"]])
         collection.metrics.append(_metric('relay.agy.quota', 's1.request_trace_capture',
             value=rows, unit='buckets', observed_at=observed_at(quota) if quota else None,
             scope='agy account quota groups; not per-agent cost', reason=error,
@@ -1579,9 +1656,12 @@ class LiveCollector:
                 value=weekly.get(key), unit=unit, observed_at=observed,
                 scope='CC subscription; seven_day window', reason=error, window='provider_week'))
         five, five_error = five_hour(quota, self.now) if quota else (None, error)
-        collection.metrics.append(_metric('relay.cc.5h_used_percent', 's1.request_trace_capture',
-            value=five, unit='percent', observed_at=observed if five is not None else None,
-            scope='CC subscription; five_hour window', reason=five_error, window='5h'))
+        five_resets = quota['five_hour']['resets_at'] if five is not None else None
+        for metric_id, value, unit in (('relay.cc.5h_used_percent', five, 'percent'),
+                                       ('relay.cc.5h_resets_at', five_resets, 'unix_seconds')):
+            collection.metrics.append(_metric(metric_id, 's1.request_trace_capture',
+                value=value, unit=unit, observed_at=observed if five is not None else None,
+                scope='CC subscription; five_hour window', reason=five_error, window='5h'))
 
     def _append_cc_quota_metrics(self, collection: Collection, cc_quota_future) -> None:
         """CC subscription quota, read from API rate-limit response headers.
@@ -1933,6 +2013,14 @@ class LiveCollector:
             sample_count=len(board) if board is not None else None,
             scope="in-flight native work items and collaboration contracts, grouped by who moves next",
             reason=None if board is not None else missing,
+        ))
+        # 产线 reads the same facts; its first row states whether they are current,
+        # partial, stale or missing, so an unknown count never becomes zero.
+        lines = pipeline.collect(self.paths.wi_facts, facts, reason, self.now)
+        collection.metrics.append(_metric(
+            pipeline.METRIC_ID, "s2.ledger_invariants", value=lines, unit="list",
+            observed_at=self.now, window="current", quality=quality, sample_count=len(lines),
+            scope="kernel-registered pull requests not yet merged or withdrawn, plus kernel merges of the last 24 hours",
         ))
         unreadable = harness["unreadable_work_items"] if harness is not None else 0
         if unreadable:

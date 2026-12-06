@@ -66,12 +66,16 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timedelta, timezone
 import json
+import os
+import time
 from pathlib import Path
 from typing import Any
 
 from . import children, collaboration, pull_requests
+from .inbox_schema import validate
 from .kernel import Kernel
 from .model import Json, Rejected, digest, identity
+from .review_dispatch import hold_lock, installation_fingerprint, recall, remember
 
 SCHEMA = "harness.collaboration_inbox/v1"
 OPEN = frozenset({"draft", "active"})
@@ -160,24 +164,40 @@ def settled(item: Json) -> bool:
     )
 
 
+# What a recipient may answer, by its response, on an open offering WI.
+OPEN_ACTIONS = {"pending": ["accept", "reject"], "accepted": ["complete", "return"]}
+
+
 def next_step(state: Json, key: str, item: Json) -> Json | None:
-    """Who acts next on an open WorkItem: owing recipients first, then the requester."""
-    if state["status"] not in OPEN or item["withdrawn"]:
+    """Who acts next: owing recipients first, then the requester on an open
+    WorkItem. On an offering WI no longer open only closing answers remain.
+
+    Recipients whose answers differ (one pending, one accepted) are listed as
+    `groups`, each with its own actions; top-level `actors` and `actions` are
+    then the first group, for readers that predate `groups`."""
+    if item["withdrawn"]:
         return None
     owing = {
-        actor: owed["status"]
+        actor: owed.get("actions") or OPEN_ACTIONS[owed["status"]]
         for actor in item["responses"]
         for owed in collaboration.awaiting(state, actor)
         if owed["contract_id"] == key
     }
     if owing:
-        return {
-            "role": "recipient",
-            "actors": sorted(owing),
-            "actions": ["accept", "reject"]
-            if "pending" in owing.values()
-            else ["complete", "return"],
-        }
+        groups: dict[tuple[str, ...], list[str]] = {}
+        for actor in sorted(owing):
+            groups.setdefault(tuple(owing[actor]), []).append(actor)
+        step: Json = {"role": "recipient", "actors": sorted(owing)}
+        if len(groups) == 1:
+            return {**step, "actions": list(next(iter(groups)))}
+        listed = [{"actors": actors, "actions": list(actions)}
+                  for actions, actors in groups.items()]
+        # Readers that predate `groups` (an older Stats) read top-level
+        # `actors` and `actions`: the first group, so every action shown is one
+        # its recipients may give.
+        return {**step, **listed[0], "groups": listed}
+    if state["status"] not in OPEN:
+        return None
     settler = collaboration.settler(state, item)
     settle = [
         owed
@@ -239,17 +259,11 @@ def board(wi: str, title: str, state: Json, history: list[Json], now: str) -> li
 
 # Pull request results the registering Agent should hear of, each within PR_WINDOW.
 PR_RESULTS = frozenset({"merged", "changes_requested", "checks_failed", "merge_failed",
-                        "merge_blocked", "human_confirmation_required"})
+                        "merged_outside_kernel", "merge_blocked", "human_confirmation_required"})
 PR_WINDOW = timedelta(hours=24)
 PR_NEXT = {
-    "changes_requested": ("submit_pull_request",
-                          "Revise the pull request per the review and register the new head"),
     "merge_failed": ("submit_pull_request",
                      "Read the merge observation, repair its cause and register a new head"),
-    "human_confirmation_required": (
-        "confirm_pull_request_merge",
-        "Tell the human the review outcome; only their decision in the holding session "
-        "confirms the merge"),
 }
 
 
@@ -286,13 +300,15 @@ def pull_request_results(
         if pr.get("withdrawn") or item["author"]["actor"] != actor:
             continue
         value = pull_requests.status(state, pr)
-        block = pull_requests.merge_block(state, item)
+        low = pull_requests.closing_review(pr) if value == "changes_requested" else None
+        # A PR closed for a low score answers with its closing, not a later round's merge.
+        block = None if low is not None else pull_requests.merge_block(state, item)
         if value == "merge_pending" and block is not None:
             value = "merge_blocked"
         if value not in PR_RESULTS:
             continue
-        review = item["review"]
-        if item["merge_effect"] is not None and value != "human_confirmation_required":
+        review = low or item["review"]
+        if item["merge_effect"] is not None and low is None and value != "human_confirmation_required":
             at = observed_at(history, item["merge_effect"])
         else:
             at = review["at"] if review is not None else item["submitted_at"]
@@ -300,6 +316,8 @@ def pull_request_results(
             continue
         if block is not None:
             intent, action = block["recovery"], block["agent_action"]
+        elif step := pull_requests.holder_step(pr, item, value):
+            intent, action = step["intent"], step["agent_action"]
         else:
             intent, action = PR_NEXT.get(value, (None, None))
         rows.append({
@@ -334,18 +352,24 @@ def holder_key(session_ref: str) -> str:
 
 
 def target(work_item_id: str, actor: str, surface: str | None,
-           holders: dict[str, Json | None], unreadable: set[str]) -> Json:
+           holders: dict[str, Json | None], unreadable: set[str],
+           statuses: dict[str, str] | None = None) -> Json:
+    """Who holds the target WI and its status: `unknown` when the read did not
+    replay it (unreadable or not in the ledger); `ended` once it is completed or
+    terminated."""
+    found = (statuses or {}).get(work_item_id, "unknown")
+    state: Json = {"status": found, **({"ended": True} if found in TERMINAL else {})}
     if work_item_id in unreadable:
-        return {"work_item_id": work_item_id, "holder": "unavailable"}
+        return {"work_item_id": work_item_id, "holder": "unavailable", **state}
     holder = holders.get(work_item_id)
     if holder is None:
-        return {"work_item_id": work_item_id, "holder": "absent"}
+        return {"work_item_id": work_item_id, "holder": "absent", **state}
     if holder["actor"] != actor:
-        return {"work_item_id": work_item_id, "holder": "other"}
+        return {"work_item_id": work_item_id, "holder": "other", **state}
     if surface is None or holder["surface"] != surface:
-        return {"work_item_id": work_item_id, "holder": "recipient_elsewhere"}
+        return {"work_item_id": work_item_id, "holder": "recipient_elsewhere", **state}
     return {"work_item_id": work_item_id, "holder": "recipient_here",
-            "holder_key": holder_key(holder["session"])}
+            "holder_key": holder_key(holder["session"]), **state}
 
 
 def handoffs(history: list[Json]) -> Json:
@@ -409,19 +433,91 @@ def parent_state(conn: Any, namespace: str, wi: str) -> Json:
     return state
 
 
-def inbox(storage: Any, namespace: str, actor: str, surface: str | None = None,
-          now: str | None = None) -> Json:
-    """One consistent read: contracts awaiting `actor` on every Draft or active WI,
-    as recipient and as requester, and its recent pull request results there."""
-    identity(actor)
-    now = now or datetime.now(timezone.utc).isoformat()
-    items: list[Json] = []
-    results: list[Json] = []
+def concerned(state: Json) -> set[str]:
+    """Every Agent a WI can owe an inbox row: a contract's recipients
+    (`awaiting`), its settler (`awaiting_settlement`) and the registering Agent
+    of each pull request's latest round (`pull_request_results`)."""
+    found: set[str] = set()
+    for item in state.get("collaborations", {}).values():
+        found.update(item["responses"])
+        settler = collaboration.settler(state, item)
+        if settler:
+            found.add(settler)
+    found.update(pr["rounds"][-1]["author"]["actor"] for pr in pull_requests.records(state).values())
+    return found
+
+
+def read(storage: Any, namespace: str, actors: list[str] | None, surface: str | None,
+         now: str) -> Json:
+    """One consistent read: for each named Agent (with None, every Agent the
+    ledger names), the contracts awaiting it on every Draft or active WI, as
+    recipient and as requester, its recent pull request results there and the
+    WIs it holds. `select` turns it into one Agent's inbox."""
+    for actor in actors or []:
+        identity(actor)
+    lanes: dict[str, Json] = {actor: {"items": [], "pull_requests": []} for actor in actors or []}
     holders: dict[str, Json | None] = {}
+    statuses: dict[str, str] = {}
     index: dict[str, Json] = {}
     parents: dict[str, str | None] = {}
     unavailable: list[Json] = []
     with storage.connection(write=False, collection="list") as conn:
+        # A parent first seen through a child keeps its replay until its main
+        # turn. Processed WIs retain only the authority fields children.follow
+        # needs; no completed main turn keeps a history or full state alive.
+        replays: dict[str, tuple[Json | None, int, str, list[Json]]] = {}
+        parent_states: dict[str, Json | None] = {}
+        errors: dict[str, tuple[str, str]] = {}
+
+        def replay(wi: str) -> tuple[Json | None, int, str, list[Json]]:
+            if wi in errors:
+                raise Rejected(*errors[wi])
+            if wi not in replays:
+                try:
+                    replays[wi] = Kernel._replay(conn, namespace, wi)
+                except Rejected as exc:
+                    # Exception tracebacks would retain the replay's full locals.
+                    errors[wi] = (exc.code, exc.reason)
+                    raise
+            return replays[wi]
+
+        def parent(wi: str) -> Json:
+            state = parent_states[wi] if wi in parent_states else replay(wi)[0]
+            if state is None:
+                raise Rejected("journal_invalid", "Parent has no original facts")
+            return state
+
+        def process(wi: str) -> None:
+            try:
+                state, _, _, history = replay(wi)
+                if state is None:
+                    parent_states[wi] = None
+                    raise Rejected("journal_invalid", "Collection entry has no original facts")
+                parent_states[wi] = {key: state[key] for key in
+                                     ("status", "holder", "generation", "successions")
+                                     if key in state}
+                statuses[wi] = str(state["status"])
+                # A child follows its parent's current holder, when active.
+                state = children.followed(state, parent)
+                holders[wi] = state.get("holder") if state["status"] == "active" else None
+                index[wi], parents[wi] = handoffs(history), state.get("parent")
+                if state["status"] not in OPEN:
+                    # Recipients may still close what they owe on a WI no longer open.
+                    for actor in actors if actors is not None else sorted(
+                            {a for item in state.get("collaborations", {}).values()
+                             for a in item["responses"]}):
+                        owed = owed_items(wi, state, history, actor)
+                        if owed:
+                            lanes.setdefault(actor, {"items": [], "pull_requests": []})[
+                                "items"] += owed
+                    return
+                for actor in actors if actors is not None else sorted(concerned(state)):
+                    lane = lanes.setdefault(actor, {"items": [], "pull_requests": []})
+                    lane["pull_requests"] += pull_request_results(wi, state, history, actor, now)
+                    lane["items"] += owed_items(wi, state, history, actor)
+            finally:
+                replays.pop(wi, None)
+
         if conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='collection_errors'"
         ).fetchone():
@@ -435,89 +531,178 @@ def inbox(storage: Any, namespace: str, actor: str, surface: str | None = None,
         for head in heads:
             wi = head["wi"]
             try:
-                state, _, _, history = Kernel._replay(conn, namespace, wi)
-                if state is None:
-                    raise Rejected("journal_invalid", "Collection entry has no original facts")
+                process(wi)
             except Rejected as exc:
                 unavailable.append({"wi": wi, "code": exc.code})
-                continue
-            # A child is held by its parent's current holder; while the parent is
-            # not active (stopped, transferring, ended, unreadable) nobody holds it.
-            state = children.followed(state, lambda parent: parent_state(conn, namespace, parent))
-            holders[wi] = state.get("holder") if state["status"] == "active" else None
-            index[wi], parents[wi] = handoffs(history), state.get("parent")
-            if state["status"] not in OPEN:
-                continue
-            results += pull_request_results(wi, state, history, actor, now)
-            for owed in collaboration.awaiting(state, actor):
-                item = state["collaborations"][owed["contract_id"]]
-                items.append(
-                    {
-                        "role": "recipient",
-                        "work_item_id": wi,
-                        "contract_id": owed["contract_id"],
-                        "kind": owed["kind"],
-                        "status": owed["status"],
-                        "main_only": owed["main_only"],
-                        "offered_by": item["offered_by"]["actor"],
-                        "offered_at": offered_at(history, owed["contract_id"]),
-                        **({"deadline": owed["deadline"]} if "deadline" in owed else {}),
-                        **({"target_work_item_id": owed["target_work_item_id"]}
-                           if owed["main_only"] and "target_work_item_id" in owed else {}),
-                    }
-                )
-            for owed in collaboration.awaiting_settlement(state, actor):
-                item = state["collaborations"][owed["contract_id"]]
-                items.append(
-                    {
-                        "role": "requester",
-                        "work_item_id": wi,
-                        "contract_id": owed["contract_id"],
-                        "kind": owed["kind"],
-                        "status": owed["status"],
-                        "main_only": collaboration.main_only(item),
-                        "offered_by": item["offered_by"]["actor"],
-                        "offered_at": offered_at(history, owed["contract_id"]),
-                        **({"deadline": item["deadline"]} if "deadline" in item else {}),
-                        "answered_by": owed["answered_by"],
-                        "options": owed["options"],
-                        # Only the holder of the offering WI settles (SETTLE_ACTION).
-                        "target_work_item_id": wi,
-                    }
-                )
     unreadable = {row["wi"] for row in unavailable}
-    for item in items + results:
-        if "target_work_item_id" in item:
-            item["target"] = target(item.pop("target_work_item_id"), actor, surface,
-                                    holders, unreadable)
-    for row in results:
-        # The round's registering session made its head: it alone receives the
-        # result until the journal shows it ended; then the WI holder does. A
-        # scheduler run's result goes to no session.
-        author, since, entry = row.pop("author_session"), row.pop("submitted_at"), row.pop("author_entry")
-        if entry == collaboration.UNATTENDED_ENTRY:
-            row["author_unattended"], row["author_ended"] = True, False
-            continue
-        lineage = [row["work_item_id"], *([parents[row["work_item_id"]]]
-                                         if parents.get(row["work_item_id"]) else [])]
-        row["author_ended"] = session_ended(index, lineage, author, since, entry,
-                                            holders.get(row["work_item_id"]))
-        if not row["author_ended"] and surface is not None and author.get("surface") == surface:
-            row["author_key"] = holder_key(author["session"])
-    # The WIs this Agent's sessions hold, for scheduled wakes of a held session.
-    held = [target(wi, actor, surface, holders, unreadable)
-            for wi, holder in sorted(holders.items()) if holder is not None and holder["actor"] == actor]
+    for actor in actors if actors is not None else sorted(
+            set(lanes) | {h["actor"] for h in holders.values() if h is not None}):
+        lane = lanes.setdefault(actor, {"items": [], "pull_requests": []})
+        for item in lane["items"] + lane["pull_requests"]:
+            if "target_work_item_id" in item:
+                item["target"] = target(item.pop("target_work_item_id"), actor, surface,
+                                        holders, unreadable, statuses)
+        for row in lane["pull_requests"]:
+            # The round's registering session made its head: it alone receives the
+            # result until the journal shows it ended; then the WI holder does. A
+            # scheduler run's result goes to no session.
+            author, since = row.pop("author_session"), row.pop("submitted_at")
+            entry = row.pop("author_entry")
+            if entry == collaboration.UNATTENDED_ENTRY:
+                row["author_unattended"], row["author_ended"] = True, False
+                continue
+            lineage = [row["work_item_id"], *([parents[row["work_item_id"]]]
+                                             if parents.get(row["work_item_id"]) else [])]
+            row["author_ended"] = session_ended(index, lineage, author, since, entry,
+                                                holders.get(row["work_item_id"]))
+            if not row["author_ended"] and surface is not None and author.get("surface") == surface:
+                row["author_key"] = holder_key(author["session"])
+        # The WIs this Agent's sessions hold, for scheduled wakes of a held session.
+        lane["held"] = [target(wi, actor, surface, holders, unreadable, statuses)
+                        for wi, holder in sorted(holders.items())
+                        if holder is not None and holder["actor"] == actor]
+    found = {
+        "inboxes": lanes,
+        "unavailable_items": unavailable,
+        "coverage": "partial" if unavailable else "complete",
+        "read_at": now,
+    }
+    validate(found)
+    return found
+
+
+def owed_items(wi: str, state: Json, history: list[Json], actor: str) -> list[Json]:
+    """The contracts `actor` owes on one open WI: as recipient, then as requester."""
+    items = []
+    for owed in collaboration.awaiting(state, actor):
+        item = state["collaborations"][owed["contract_id"]]
+        items.append(
+            {
+                "role": "recipient",
+                "work_item_id": wi,
+                "contract_id": owed["contract_id"],
+                "kind": owed["kind"],
+                "status": owed["status"],
+                "main_only": owed["main_only"],
+                "offered_by": item["offered_by"]["actor"],
+                "offered_at": offered_at(history, owed["contract_id"]),
+                **({"deadline": owed["deadline"]} if "deadline" in owed else {}),
+                **({"target_work_item_id": owed["target_work_item_id"]}
+                   if owed["main_only"] and "target_work_item_id" in owed else {}),
+                **({key: owed[key] for key in ("origin_status", "actions")}
+                   if "origin_status" in owed else {}),
+            }
+        )
+    for owed in collaboration.awaiting_settlement(state, actor):
+        item = state["collaborations"][owed["contract_id"]]
+        items.append(
+            {
+                "role": "requester",
+                "work_item_id": wi,
+                "contract_id": owed["contract_id"],
+                "kind": owed["kind"],
+                "status": owed["status"],
+                "main_only": collaboration.main_only(item),
+                "offered_by": item["offered_by"]["actor"],
+                "offered_at": offered_at(history, owed["contract_id"]),
+                **({"deadline": item["deadline"]} if "deadline" in item else {}),
+                "answered_by": owed["answered_by"],
+                "options": owed["options"],
+                # Only the holder of the offering WI settles (SETTLE_ACTION).
+                "target_work_item_id": wi,
+            }
+        )
+    return items
+
+
+def select(found: Json, actor: str, now: str) -> Json:
+    """One Agent's inbox from a `read`, at `now` (not before the read): a pull
+    request result older than PR_WINDOW by now is dropped. An Agent the read
+    did not name is owed nothing and holds nothing."""
+    identity(actor)
+    lane = found["inboxes"].get(actor, {"items": [], "pull_requests": [], "held": []})
     return {
         "schema": SCHEMA,
         "status": "read_only",
         "actor": actor,
-        "items": items,
-        "pull_requests": results,
-        "held": held,
-        "unavailable_items": unavailable,
-        "coverage": "partial" if unavailable else "complete",
+        "items": lane["items"],
+        "pull_requests": [row for row in lane["pull_requests"]
+                          if instant(now) - instant(row["at"]) <= PR_WINDOW],
+        "held": lane["held"],
+        "unavailable_items": found["unavailable_items"],
+        "coverage": found["coverage"],
         "source": "journal",
     }
+
+
+def inbox(storage: Any, namespace: str, actor: str, surface: str | None = None,
+          now: str | None = None) -> Json:
+    """One Agent's inbox from its own read of the ledger."""
+    identity(actor)
+    now = now or datetime.now(timezone.utc).isoformat()
+    return select(read(storage, namespace, [actor], surface, now), actor, now)
+
+
+INDEX_SCHEMA = "harness.collaboration_inbox_index/v1"
+# A bound on inputs outside the ledger head and installation (a transient read error).
+INDEX_MAX_AGE = timedelta(minutes=10)
+INDEX_LIMIT = 64 << 20
+# Under the gate's 100-second inbox timeout; a gate that waits longer skips.
+INDEX_WAIT_SECONDS = 75.0
+
+
+def shared(storage: Any, namespace: str, actor: str, surface: str | None, root: Path,
+           fingerprint: str, wait: float = INDEX_WAIT_SECONDS,
+           clock: Any = lambda: datetime.now(timezone.utc)) -> Json:
+    """One Agent's inbox from the installation's shared index of every Agent.
+
+    The index is one `read` for all Agents, bound to the production head it
+    read and to this installation, and used while that head is still the
+    current one and it is younger than INDEX_MAX_AGE. Otherwise one reader,
+    under the shared lock, reads the ledger once and writes the index; the
+    others wait for it and use its index. A reader that cannot take the lock
+    within `wait` is refused with `inbox_busy` and reads nothing itself."""
+    identity(actor)
+    path = root / ".collaboration-inbox.index.json"
+
+    deadline = time.monotonic() + max(0.0, wait)
+    held = hold_lock(root / ".collaboration-inbox.lock", max(0.0, deadline - time.monotonic()))
+    if held is None:
+        raise Rejected("inbox_busy", "Another reader is reading the shared inbox index")
+    with held:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 and wait > 0:
+            raise Rejected("inbox_busy", "Inbox read budget exhausted")
+        try:
+            head: str | None = storage.remote_head(timeout=max(0.001, min(60.0, remaining)))
+        except Rejected:
+            if time.monotonic() >= deadline and wait > 0:
+                raise Rejected("inbox_busy", "Inbox read budget exhausted") from None
+            head = None
+        if time.monotonic() >= deadline and wait > 0:
+            raise Rejected("inbox_busy", "Inbox read budget exhausted")
+        record = recall(path, INDEX_SCHEMA, INDEX_LIMIT)
+        valid = (head is not None and record is not None and record.get("head") == head
+                 and record.get("fingerprint") == fingerprint)
+        if valid and record is not None:
+            try:
+                read_at = instant(record["read_at"])
+                # Check integrity first, then the same complete schema used by read().
+                valid = (record["inboxes_sha256"] == digest(record["inboxes"])
+                         and read_at <= clock() < read_at + INDEX_MAX_AGE)
+                if valid:
+                    validate({key: record[key] for key in
+                              ("inboxes", "unavailable_items", "coverage", "read_at")})
+            except (KeyError, TypeError, ValueError, AttributeError, Rejected):
+                valid = False
+        if not valid:
+            record = read(storage, namespace, None, surface, clock().isoformat())
+            validate(record)
+            record.update(schema=INDEX_SCHEMA, fingerprint=fingerprint, head=storage.last_revision,
+                          inboxes_sha256=digest(record["inboxes"]))
+            remember(path, record)
+        assert record is not None
+    return select(record, actor, clock().isoformat())
 
 
 def main(entry: Path, argv: list[str]) -> int:
@@ -532,7 +717,11 @@ def main(entry: Path, argv: list[str]) -> int:
 
         host = ServiceHost(entry)
         ledger = ProductionLedger(host.policy["production_ledger"], host.policy["namespace"])
-        response = inbox(ledger, host.policy["namespace"], args.actor, host.policy["surface"])
+        response = shared(ledger, host.policy["namespace"], args.actor, host.policy["surface"],
+                          Path(host.policy["views_root"]),
+                          installation_fingerprint(entry, host.policy),
+                          wait=min(INDEX_WAIT_SECONDS, max(0.001,
+                              float(os.environ.get("PULSE_INBOX_BUDGET", INDEX_WAIT_SECONDS)))))
         # The installation that read the ledger must still be the active one.
         host.authenticate(host.handle)
         response["ledger"] = {

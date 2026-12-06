@@ -39,13 +39,13 @@ afterEach(async () => {
 describe('Relay HTTP — /internal/collab-deliver', () => {
   it('requires the internal token and a valid request, then returns the delivery status', async () => {
     process.env['RELAY_INTERNAL_TOKEN'] = 'secret';
-    const deliverCollaboration = vi.fn(async () => 'started' as const);
+    const deliverCollaboration = vi.fn(async () => 'accepted' as const);
     const url = await start({ deliverCollaboration });
     expect((await post(url, body)).status).toBe(401);
     const bad = await post(url, { ...body, schema: 'x' }, 'secret');
     expect([bad.status, (await bad.json()).error]).toEqual([400, 'invalid_schema']);
     const ok = await post(url, body, 'secret');
-    expect(await ok.json()).toEqual({ ok: true, status: 'started' });
+    expect(await ok.json()).toEqual({ ok: true, status: 'accepted' });
     expect(deliverCollaboration).toHaveBeenCalledWith(expect.objectContaining({ contract_id: 'op_1' }));
     const merged = { ...body, role: 'submitter', contract_id: 'op_r1', kind: 'pull_request', status: 'merged',
       repository: 'bigbird-online/PULSE', number: 1617, head_sha: 'c'.repeat(40) };

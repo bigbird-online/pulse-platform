@@ -14,6 +14,7 @@ import re
 from .events import parse_timestamp
 from .native_request_purpose import WI
 from .receipts import Receipt, ReceiptError, current_receipts, digest, reference
+from . import wi_evidence
 
 TOOL = "declare_session_wi"
 SERVER = "pulse-request-purpose"
@@ -27,18 +28,33 @@ POLICY = "session_wi_declaration.v1"
 # Chat, read-only queries and explanations declare "none": ordinary non-WI work.
 NO_WI = "none"
 NO_WI_POLICY = "non_wi_activity.v1"
-DESCRIPTION = "登记当前 session 的归属，调用一次即可。要改文件、提 PR 或动生产时登记所属 WI；闲聊、只读查询、解释说明登记 none，不要为此新建 WI。"
+# Codex attributes cost per request (pulse_meter/views.sql carries a declaration over in CC sessions only), so
+# it keeps per-request declaration, as work-item-lifecycle SKILL.md section 2 says for Codex and Pi.
+DESCRIPTION = "登记当前请求的归属：每条新的人类请求或独立任务各自登记一次，不跨请求沿用（只有 Claude Code 会话沿用）；同一请求里换 WI 或改 none 时再调用。要改文件、提 PR 或动生产时登记所属 WI；闲聊、只读查询、解释说明登记 none，不要为此新建 WI。"
 # CC shows MCP server instructions in every session's context: the CC rule lives
 # there once. The tool description only says what to pass and points to it.
+# The rule itself is work-item-lifecycle SKILL.md section 2 (shared SSOT); this is its summary.
 CC_RULE = (
-    "登记当前原生请求的归属。要改文件、提 PR 或动生产时声明所属 WI；闲聊、只读查询、解释说明声明 none，不要为此新建 WI。"
-    "每个新的人类请求或独立任务各自声明；复用会话不继承前一请求的归属。当前请求的子任务保留原始请求归属。"
-    "子代理不需要声明：首行无标记的继承原请求的 WI；首行为 [WI: 子WI] 的为该子 WI 工作，其提交与成本归该子 WI；"
+    "登记本会话此后工作的归属，在 Claude Code 会话里沿用到下一次声明。要改文件、提 PR 或动生产时声明所属 WI；闲聊、只读查询、解释说明声明 none，不要为此新建 WI。"
+    "见到 Relay 的声明提醒、写操作被拦、要换 WI 或改 none、派首行 [WI: 子WI] 的子代理前，就声明；派带标记子代理的那条请求须自带声明（父 WI、所派子 WI 或同父另一子 WI）。"
+    "Relay 投递的续接、PR 结果、合同等消息会点名所属 WI，照它声明。"
+    "子代理不需要声明：首行无标记的随主会话的声明；首行为 [WI: 子WI] 的为该子 WI 工作，其提交与成本归该子 WI；"
     "一个请求可派多个带标记的子代理，并行推进多个子 WI。"
     "一个会话只为一个 WI 谱系（一个 WI 及其子 WI）写代码、提 PR：声明过谱系外 WI 的会话，其提交登记会被拒；"
-    "谱系外 WI 的写工作请人类 /new 后在新会话声明。本请求已声明 none 后不再改声明，写操作留到下一条请求。"
+    "谱系外 WI 的写工作不在本会话做，换会话见 pulse_work_item 说明的“换会话”。细则见 work-item-lifecycle Skill 第 2 节。"
 )
-CC_DESCRIPTION = "登记当前请求的归属：wi 填所属 WI 编号，非写工作填 none。何时声明见 pulse-request-purpose 的服务器说明。"
+CC_DESCRIPTION = "登记本会话此后工作的归属：wi 填所属 WI 编号，非写工作填 none。何时声明见 pulse-request-purpose 的服务器说明。"
+# Relay's CC print sessions only (--request-compact): the Agent asks Relay to
+# write `/compact <note>` once its turn ends. Relay reads the call and this
+# result from the stream; the ack says nothing more than that it was accepted.
+COMPACT_TOOL = "request_compact"
+CC_COMPACT_TOOL = f"mcp__{SERVER}__{COMPACT_TOOL}"
+COMPACT_NOTE_MAX = 2000
+COMPACT_ACK = "已受理"
+COMPACT_DESCRIPTION = (
+    "请 Relay 在本回合正常结束后压缩本会话的上下文。note 可省，填一行，至多 2000 字，"
+    "原样作为 /compact 的摘要要求；不能换行。回合出错、被中断或会话已换，请求作废。"
+)
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
 
 
@@ -88,6 +104,19 @@ def host_binding(metadata, observed_at):
     ):
         _fail("host_request_identity_conflict")
     return {"native_scope_ref": reference("native_session", ["codex", thread])}
+
+
+def codex_evidence(wi, metadata, observed):
+    """The accepted call as a switch point: session is the root thread, and a
+    spawned thread (thread_id differs from session_id) is a sub-agent, so its
+    declaration never switches the root session."""
+    turn = metadata["x-codex-turn-metadata"]
+    root, thread = (_uuid(turn.get(k)) for k in ("session_id", "thread_id"))
+    return wi_evidence.record(
+        runtime="codex", session_id=root, agent_id="" if thread == root else thread,
+        call_id=metadata.get("callId"), tool="declare", wi=wi,
+        started_at=observed, ended_at=observed, ok=True,
+    )
 
 
 def purpose(arguments):
@@ -653,6 +682,34 @@ def session_attributions(facts, usages, bindings, observed):
     return output
 
 
+COMPACT_INPUT_SCHEMA = {
+    "type": "object",
+    "properties": {"note": {"type": "string", "maxLength": COMPACT_NOTE_MAX}},
+    "additionalProperties": False,
+}
+
+
+def compact_note(arguments):
+    """One line of at most COMPACT_NOTE_MAX characters; no control or line-separator characters."""
+    if not isinstance(arguments, dict) or not set(arguments) <= {"note"}:
+        _fail("note_only_arguments_required")
+    note = arguments.get("note", "")
+    if not isinstance(note, str) or len(note) > COMPACT_NOTE_MAX:
+        _fail("compact_note_invalid")
+    if any(ord(c) < 32 or 127 <= ord(c) < 160 or c in "\u2028\u2029" for c in note):
+        _fail("compact_note_not_one_line")
+    return note
+
+
+def _refused(reason):
+    diagnostic = {"status": "refused", "reason": reason}
+    return {
+        "content": [{"type": "text", "text": json.dumps(diagnostic, sort_keys=True)}],
+        "structuredContent": diagnostic,
+        "isError": True,
+    }
+
+
 INPUT_SCHEMA = {
     "type": "object",
     "properties": {"wi": {"type": "string", "pattern": f"^(?:{WI.pattern}|{NO_WI})$"}},
@@ -661,8 +718,14 @@ INPUT_SCHEMA = {
 }
 
 
-def handle(message, *, clock, host="codex"):
-    """Fixed stdio MCP tool; no shell, transcript, lifecycle or accounting write."""
+def handle(message, *, clock, host="codex", compact=False, evidence=None):
+    """Fixed stdio MCP tool; no shell, transcript, lifecycle or ledger write.
+
+    `evidence` (the serving process passes `wi_evidence.append`) receives one
+    `pulse_wi_evidence/v1` record per accepted Codex declaration. CC requests
+    carry no thread identity, so CC records come from its PostToolUse hook.
+    Whatever the write does, the ack is unchanged.
+    """
     params = message.get("params", {})
     if not isinstance(params, dict):
         _fail("invalid_mcp_parameters")
@@ -690,8 +753,27 @@ def handle(message, *, clock, host="codex"):
                         "openWorldHint": False,
                     },
                 }
-            ]
+            ] + ([{
+                "name": COMPACT_TOOL,
+                "description": COMPACT_DESCRIPTION,
+                "inputSchema": COMPACT_INPUT_SCHEMA,
+                "annotations": {
+                    "readOnlyHint": True,
+                    "destructiveHint": False,
+                    "idempotentHint": True,
+                    "openWorldHint": False,
+                },
+            }] if compact else [])
         }
+    if method == "tools/call" and params.get("name") == COMPACT_TOOL:
+        if not compact:
+            return _refused("compact_entry_unavailable")
+        try:
+            # Omitted arguments are the empty object; an explicit value of another type is refused.
+            compact_note(params.get("arguments", {}))
+        except PurposeBindingError as exc:
+            return _refused(exc.code)
+        return {"content": [{"type": "text", "text": COMPACT_ACK}], "isError": False}
     if method == "tools/call":
         try:
             if params.get("name") != TOOL:
@@ -704,6 +786,11 @@ def handle(message, *, clock, host="codex"):
                 declared_at=observed,
                 host=host,
             )
+            if evidence is not None and host == "codex":
+                try:
+                    evidence(codex_evidence(declaration["wi"], params["_meta"], observed))
+                except Exception:
+                    pass
             return {
                 "content": [
                     {"type": "text", "text": json.dumps(declaration, sort_keys=True)}
@@ -742,7 +829,7 @@ def handle(message, *, clock, host="codex"):
     _fail("method_not_found")
 
 
-def serve(input_stream, output_stream, *, host="codex"):
+def serve(input_stream, output_stream, *, host="codex", compact=False):
     from .native_request_purpose import utc_now
 
     while True:
@@ -760,7 +847,8 @@ def serve(input_stream, output_stream, *, host="codex"):
             response = {
                 "jsonrpc": "2.0",
                 "id": message["id"],
-                "result": handle(message, clock=utc_now, host=host),
+                "result": handle(message, clock=utc_now, host=host, compact=compact,
+                                 evidence=wi_evidence.append),
             }
         except PurposeBindingError as exc:
             response = {
@@ -778,5 +866,10 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", choices=HOSTS, default="codex")
-    serve(sys.stdin.buffer, sys.stdout, host=parser.parse_args().host)
+    # Relay passes this only to the CC print sessions that honour the request.
+    parser.add_argument("--request-compact", action="store_true")
+    args = parser.parse_args()
+    if args.request_compact and args.host != "cc":
+        parser.error("--request-compact needs --host cc")
+    serve(sys.stdin.buffer, sys.stdout, host=args.host, compact=args.request_compact)
     return 0

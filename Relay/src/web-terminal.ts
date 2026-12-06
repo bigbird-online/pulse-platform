@@ -10,6 +10,8 @@
  */
 
 import { relayChildEnv, stripRelaySecrets } from './relay-secrets.js';
+import { CC_CHILD_ENV, CC_CHILD_SETTINGS } from './cc-session-settings.js';
+import { mergeCcSettingsArg } from './session-wi-guard.js';
 import { spawn, type IPty } from '@homebridge/node-pty-prebuilt-multiarch';
 import { execSync } from 'node:child_process';
 import { WebSocket } from 'ws';
@@ -96,10 +98,11 @@ export class TerminalManager {
           globalAuthEnv[key] = value;
         }
       }
-      // Agent-specific env takes precedence over globals
-      const mergedEnv = { ...globalAuthEnv, ...(session.ccEnv ?? {}) };
+      // Agent-specific env takes precedence over globals; Relay's CC child settings over both.
+      const mergedEnv = { ...globalAuthEnv, ...(session.ccEnv ?? {}), ...CC_CHILD_ENV };
       const envArgs = Object.entries(mergedEnv).map(([k, v]) => `${k}=${v}`);
-      const ccArgs = session.ccArgs ?? [];
+      const ccArgs = [...(session.ccArgs ?? [])];
+      mergeCcSettingsArg(ccArgs, CC_CHILD_SETTINGS);
 
       if (isLinux && session.linuxUser) {
         // Server: sudo -u <linuxUser> env KEY=VAL ... claude --resume <sid> [ccArgs]

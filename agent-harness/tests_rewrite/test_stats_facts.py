@@ -142,8 +142,11 @@ def test_session_writes_export_only_a_domain_separated_session_key():
 
     ref = native_session_ref("ns", "pulse", "native-uuid", "surface_v1_x")
     history = [
-        {"at": "2026-10-01T00:00:00+00:00", "semantics": {"principal": {
+        {"at": "2026-10-01T00:00:00+00:00", "request_id": "tool.abc", "semantics": {"principal": {
             "actor": "pulse", "session": ref, "surface": "surface_v1_x"}}, "events": [{"kind": "WorkRecorded"}]},
+        {"at": "2026-10-01T01:00:00+00:00", "request_id": "channel.abc", "semantics": {"principal": {
+            "actor": "pulse", "session": ref, "surface": "surface_v1_x"}, "submitted_via": "relay_host"},
+         "events": [{"kind": "WorkRecorded"}]},
         # A read-only replay commit, the delivery service and a principal-less import are not session writes.
         {"at": "2026-10-02T00:00:00+00:00", "semantics": {"principal": {
             "actor": "pulse", "session": ref, "surface": "surface_v1_x"}}, "events": []},
@@ -153,8 +156,11 @@ def test_session_writes_export_only_a_domain_separated_session_key():
         {"at": "2026-10-04T00:00:00+00:00", "semantics": {"intent": "x"}, "events": [{"kind": "X"}]},
     ]
     writes = stats.session_writes(history)
-    assert writes == [{"session": digest(["stats_session_write", ref]), "actor": "pulse",
-                       "at": "2026-10-01T00:00:00+00:00"}]
+    key = digest(["stats_session_write", ref])
+    assert writes == [{"session": key, "actor": "pulse", "at": "2026-10-01T00:00:00+00:00",
+                       "request_id": "tool.abc", "submitted_via": None},
+                      {"session": key, "actor": "pulse", "at": "2026-10-01T01:00:00+00:00",
+                       "request_id": "channel.abc", "submitted_via": "relay_host"}]
     # The core's principal reference, native ID and surface do not leave the core.
     assert ref not in str(writes) and "native-uuid" not in str(writes) and "surface_v1_x" not in str(writes)
 
@@ -167,6 +173,8 @@ def test_facts_carry_the_holding_session_write(rig):
     [item] = [r for r in stats.facts(storage, original.policy["namespace"], "t")["items"] if r["id"] == wi]
     assert digest(["stats_session_write", original.base.session]) in {w["session"] for w in item["session_writes"]}
     assert {w["actor"] for w in item["session_writes"]} == {original.base.actor}
+    # Each write carries the request_id the command was sent with.
+    assert all(isinstance(w["request_id"], str) and w["request_id"] for w in item["session_writes"])
 
 
 
@@ -239,3 +247,106 @@ def test_facts_carry_the_rollovers_of_each_work_item(rig):
     storage = SimpleNamespace(connection=kernel._connection)
     [item] = [r for r in stats.facts(storage, original.policy["namespace"], "t")["items"] if r["id"] == wi]
     assert item["rollovers"] == []
+
+
+def test_pipeline_exports_each_open_pull_request_at_its_current_round_only(tmp_path):
+    from harness_rewrite.kernel import Kernel
+    from tests_rewrite.test_pull_requests import (
+        HEAD, NEXT, FakeGitHub, advance, drain, error, opened, review, rig_with_pr, submit)
+    from tests_rewrite.test_workflow import BASE, original as committed
+
+    def pipeline(rig):
+        with rig.kernel._connection(write=False) as conn:
+            state, revision, _, history = Kernel._replay(conn, BASE.namespace, rig.wi)
+        return stats.row(rig.wi, state, revision, history)["pull_request_pipeline"]
+
+    rig, candidate = rig_with_pr(tmp_path)
+    # A refused registration never reaches the journal.
+    assert error(submit(rig, NEXT, observed=opened(HEAD))) == "domain_conflict"
+    [row] = pipeline(rig)
+    assert (row["repository"], row["number"], row["status"], row["round"]) == ("bigbird-online/PULSE", 7,
+                                                                              "awaiting_review", 1)
+    assert row["head_sha"] == HEAD and row["review"] is None and row["merge"] is None
+    assert [s["step"] for s in row["timeline"]][:1] == ["registered"]
+    committed(review(rig, candidate, 60))
+    [row] = pipeline(rig)
+    assert row["status"] == "changes_requested" and row["review"]["passed"] is False
+    [last] = [s for s in row["timeline"] if s["step"] == "reviewed"]
+    assert (last["passed"], last["score"]) == (False, 60)
+    # A new head is a new round; the old round and its events leave the row.
+    candidate = committed(submit(rig, NEXT))["candidate_id"]
+    [row] = pipeline(rig)
+    assert (row["round"], row["head_sha"], row["review"]) == (2, NEXT, None)
+    assert [s["step"] for s in row["timeline"]].count("registered") == 1
+    assert "reviewed" not in [s["step"] for s in row["timeline"]]
+    committed(review(rig, candidate, 92))
+    advance(rig)
+    drain(rig, FakeGitHub(head=NEXT, runs=[("harness", "in_progress", None)]))
+    [row] = pipeline(rig)
+    assert row["status"] == "merge_pending" and row["review"]["passed"] is True
+    assert row["merge"]["status"] == "observed_absence" and row["merge"]["reason"] == "checks_pending"
+    assert row["checks"]["pending"] == 1 and row["checks"]["pending_names"] == ["Harness CI (attempt 1)"]
+    steps = [s["step"] for s in row["timeline"]]
+    assert steps.index("merge_requested") < steps.index("merge_started") < steps.index("merge_observed")
+    assert row["timeline"][-1]["reason"] == "checks_pending"
+    assert "session" not in str(row)
+    advance(rig)
+    drain(rig, FakeGitHub(head=NEXT))
+    assert pipeline(rig) == []  # Merged leaves the pipeline for merged_pull_requests.
+
+
+def test_pipeline_check_counts_include_the_names_the_core_omitted():
+    from harness_rewrite.github_merge import CHECK_NAMES, check_summary
+
+    runs = [{"name": f"job {i:02d}", "status": "completed", "conclusion": "failure"} for i in range(51)]
+    runs.append({"name": "lint", "status": "completed", "conclusion": "success"})
+    summary = check_summary(runs, [])
+    assert summary["omitted"]["failed"] == 51 - CHECK_NAMES
+    checks = stats._checks(summary)
+    assert (checks["failed"], checks["passed"], checks["pending"]) == (51, 1, 0)
+    assert checks["total"] == 52 and len(checks["failed_names"]) == stats.PIPELINE_NAMES_LIMIT
+
+
+def test_pipeline_retry_says_whether_it_lifted_a_spent_merge_budget(tmp_path):
+    from dataclasses import replace
+    from harness_rewrite.kernel import Kernel
+    from tests_rewrite.test_pull_requests import GATE, FakeGitHub, advance, drain, review, rig_with_pr
+    from tests_rewrite.test_workflow import BASE, original as committed
+
+    def pipeline(rig):
+        with rig.kernel._connection(write=False) as conn:
+            state, revision, _, history = Kernel._replay(conn, BASE.namespace, rig.wi)
+        return stats.row(rig.wi, state, revision, history)["pull_request_pipeline"]
+
+    def retry(rig, effect_id):
+        rig.contexts["repair"] = replace(GATE, allowed_intents=GATE.allowed_intents | {"retry_effect"})
+        committed(rig.send("retry_effect", {"effect_id": effect_id, "reason": "CI repaired"}, handle="repair"))
+
+    pending = FakeGitHub(runs=[("harness", "in_progress", None)])
+    for name in ("early", "late"):
+        (tmp_path / name).mkdir()
+    # A retry while attempts remain lifts nothing.
+    early, candidate = rig_with_pr(tmp_path / "early")
+    effect_id = committed(review(early, candidate, 92))["merge_effect_id"]
+    drain(early, pending)
+    [row] = pipeline(early)
+    assert row["merge"]["blocked"] is None
+    retry(early, effect_id)
+    [row] = pipeline(early)
+    [step] = [s for s in row["timeline"] if s["step"] == "merge_retry_requested"]
+    assert step["budget_exhausted"] is False
+    # A retry after the budget is spent lifts the block; a later spent budget is counted from it.
+    late, candidate = rig_with_pr(tmp_path / "late")
+    effect_id = committed(review(late, candidate, 92))["merge_effect_id"]
+    for _ in range(8):
+        advance(late)
+        drain(late, pending)
+    [row] = pipeline(late)
+    assert row["merge"]["blocked"] == "merge_retry_exhausted"
+    retry(late, effect_id)
+    advance(late)
+    drain(late, pending)
+    retry(late, effect_id)
+    [row] = pipeline(late)
+    steps = [s for s in row["timeline"] if s["step"] == "merge_retry_requested"]
+    assert [s["budget_exhausted"] for s in steps] == [True, False]

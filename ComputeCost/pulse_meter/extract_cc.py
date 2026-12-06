@@ -8,7 +8,8 @@ from typing import Any
 from pulse_compute_cost.receipts import reference
 
 from . import turns
-from .store import utc_text
+from .extract_subcalls import Subcalls
+from .store import claim_wi, utc_text
 
 DECLARE_TOOL = "mcp__pulse-request-purpose__declare_session_wi"
 MARKER = re.compile(r"\[WI: (wi_\d{8}_\d{3})\]")
@@ -35,10 +36,13 @@ def first_text(content: object) -> str | None:
 
 
 class Extractor:
-    PARSER_VERSION = 3
+    # 4：重读转写，补齐工具结果里的子会话证据
+    # 7：重读转写，补认 CC 大结果包装与 codex 的 stdin 提示行中的子会话证据
+    PARSER_VERSION = 7
 
     def __init__(self, ctx, state: dict[str, Any]):
         self.ctx = ctx
+        self.subcalls = Subcalls(ctx, state.get("subcalls", {}))
         parts = ctx.path.parts
         self.subagent_file = len(parts) >= 3 and parts[-2] == "subagents"
         self.path_session = parts[-3] if self.subagent_file else ctx.path.stem
@@ -49,11 +53,13 @@ class Extractor:
         self.entrypoints: list[str] = state.get("entrypoints", [])
 
     def state(self) -> dict[str, Any]:
-        return {"turn": self.turn, "pending": self.pending, "started": self.started, "entrypoints": self.entrypoints}
+        return {"turn": self.turn, "pending": self.pending, "started": self.started, "entrypoints": self.entrypoints,
+                "subcalls": self.subcalls.pending}
 
     def wants(self, line: bytes) -> bool:
         return (not self.started or b'"usage"' in line or b'"promptId"' in line or self._new_entrypoint(line)
-                or b"declare_session_wi" in line or (bool(self.pending) and b"tool_use_id" in line))
+                or b"declare_session_wi" in line or (b'"Bash"' in line and b"codex" in line)
+                or ((self.pending or self.subcalls.pending) and b"tool_use_id" in line))
 
     def _new_entrypoint(self, line: bytes) -> bool:
         """预筛：行里任一处 entrypoint 值本文件还没见过就解析；是否算数由 feed 只看顶层字段决定。"""
@@ -75,6 +81,8 @@ class Extractor:
         scope = reference("native_session", ["cc", session])
         message = row.get("message") if isinstance(row.get("message"), dict) else {}
         kind = row.get("type")
+        if kind in ("assistant", "user"):
+            out.extend(self.subcalls.cc(row, message, session))
         native = row.get("entrypoint")
         if isinstance(native, str) and native and native not in self.entrypoints:
             # CC 记录自带入口：cli＝终端里交互；sdk-cli 等＝程序化启动（Relay 经 SDK），渠道另由启动记录判
@@ -115,7 +123,7 @@ class Extractor:
                     wi = (block.get("input") or {}).get("wi") if isinstance(block.get("input"), dict) else None
                     claim = {"node": self.ctx.node, "runtime": "cc", "claim_id": block["id"], "scope": "turn",
                              "session_ref": scope, "turn_id": self.turn, "agent_id": agent,
-                             "wi": wi if isinstance(wi, str) and wi else "invalid", "status": "pending",
+                             "wi": claim_wi(wi), "status": "pending",
                              "occurred_at": utc_text(row.get("timestamp")) or "1970-01-01T00:00:00.000Z"}
                     self.pending[block["id"]] = dict(claim)
                     out.append(("wi_claims", claim))

@@ -11,10 +11,17 @@ human authority or the current execution mode.
 
 An optional verification_compute object is closed and complete: provider, model,
 thinking and tools. No business command, candidate, artifact or suggestion may
-supply or override it. Absence preserves the current openai-codex / gpt-6.1-sol /
+supply or override it. Absence preserves the current openai-codex / gpt-6.2-sol /
 high configuration and the existing read,bash,edit,write tool set. The dispatcher
 must pass an explicit tool allowlist even for this default, so a runtime's later
 default additions cannot silently widen tools.
+
+Production deployment writes the exact model and thinking that the Relay review
+profile resolves to at a source revision's first preparation, after the target
+Pi runtime constructed exactly that selection (see "Independent verifier
+computation" in rewrite-native-operations.md). Each new revision follows the
+latest review flagship, one revision installs one value, and dispatch keeps
+reading one installed exact value.
 
 Provider and model are bounded identifiers, not shell text, glob patterns or
 thinking suffixes. thinking uses an explicitly supported Pi level. tools is a
@@ -96,8 +103,10 @@ skill, prompt-template and context-file discovery, as in the current CLI launch.
 The producer keeps its original Relay/Pi process and conversation.
 
 The runner is a fixed resource of the verified Harness bundle. It is copied
-without replacement into the original dispatch directory, with its content hash
-and the selected configuration in the immutable launch record. The existing
+into the original dispatch directory; its content hash and the selected
+configuration are in the launch manifest the journal records with the first
+begin_effect, which every later attempt of that assignment launches unchanged
+(see rewrite-native-operations.md). The existing
 child-owned spawn proof is persisted before exec, and the SDK creates a real Pi
 session with the assigned session ID in that same dispatch. A distinct runner
 process title must not borrow ordinary CLI admission: NativeHost verifies the

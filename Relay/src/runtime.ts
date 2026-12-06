@@ -17,6 +17,11 @@ import { stripInheritedProviderRoutingEnv } from './provider-routing-env.js';
 import { CC_OAUTH_ENV_FILE, readCcSubscriptionToken, assertNoCcTokenCopies, applyCcSubscriptionAuth, ccSubscriptionSettings } from './cc-subscription-auth.js';
 import { addCcWriteBoundarySettings, ccPiStateRoot, ccWriteRoots, type CcRepoAccess, type PiAgentLease } from './cc-write-boundary.js';
 import { ccHostMcp, type CcSessionWiMcp } from './cc-session-wi-mcp.js';
+import { CC_CHILD_ENV, CC_CHILD_SETTINGS, CC_DISALLOWED_TOOL_ARGS, CC_GIT_RULES, ccAgentWorktreeGuardSettings, type CcPromptOptions } from './cc-session-settings.js';
+import { addCcHostHookSettings, mergeCcSettingsArg } from './session-wi-guard.js';
+import { nativeErrorText, redactRuntimeDiagnostic } from './public-runtime-failure.js';
+import { QUOTA_RETRY_MARGIN_MS, subscriptionResetAt } from './quota-retry.js';
+import { subscriptionLimitMatch } from './subscription-limit.js';
 
 const DEFAULT_RUNTIME_COOLDOWN_MS = 5 * 60 * 1000;
 const SIGKILL_DELAY_MS = 5_000;
@@ -36,6 +41,8 @@ export interface BatchRunInput {
   ccWriteBoundary?: boolean;
   /** The owner Agent's `commitRepos` and `allowedDomains`, applied inside its `ccWriteBoundary`. */
   ccRepoAccess?: CcRepoAccess;
+  /** The owner Agent's `ccPrompt`: a CC run applies `gitStatus` (ccBatchLaunch); `systemPrompt` is a conversation choice. */
+  ccPrompt?: CcPromptOptions;
   codexYolo?: boolean;
   /** Whether the owner Agent runs as the Relay host account; absent is unknown. A host-account-only runtime runs only for 'host'. */
   ownerIsolation?: import('./agent-isolation.js').OwnerIsolation;
@@ -77,6 +84,13 @@ export interface BatchRunResult {
    * `stdout` joins; undefined when the runtime does not separate it.
    */
   finalText?: string;
+  /**
+   * What the runtime itself reported as a failure (a stream-json CC run: its
+   * own failure events and non-JSON output; a cc-interactive run: its session's
+   * synthetic and error entries; a Codex run: nothing beyond stderr), classified instead of `stdout`,
+   * which joins the model's and subagents' text.
+   */
+  failureText?: string;
 }
 
 export interface RuntimeFailure {
@@ -137,12 +151,15 @@ function buildCleanEnv(): NodeJS.ProcessEnv {
  * A declared Relay subscription credential applies to scheduled CC runs the
  * same way it applies to conversation sessions; an explicit caller route wins.
  * The run gets the conversation's Host MCP servers as well, so a scheduled
- * session can declare its WI and use `pulse_work_item`.
+ * session can declare its WI and use `pulse_work_item`. The owner's
+ * `ccPrompt.gitStatus: false` joins the same single `--settings` value and
+ * appends `CC_GIT_RULES`, as in a conversation; every run is a new session, so
+ * nothing is recorded for a resume (cc-prompt-record.ts).
  */
 function ccBatchLaunch(input: BatchRunInput, options: CcBatchOptions): {
-  env: NodeJS.ProcessEnv; settingsArgs: string[]; mcpArgs: string[]; piAgentLease?: PiAgentLease;
+  env: NodeJS.ProcessEnv; settingsArgs: string[]; promptArgs: string[]; mcpArgs: string[]; piAgentLease?: PiAgentLease;
 } {
-  const env = { ...buildCleanEnv(), ...input.env };
+  const env = { ...buildCleanEnv(), ...input.env, ...CC_CHILD_ENV };
   const oauthEnvFile = process.env[CC_OAUTH_ENV_FILE];
   const settingsArgs: string[] = [];
   if (oauthEnvFile !== undefined && input.env?.['ANTHROPIC_BASE_URL'] === undefined) {
@@ -151,13 +168,18 @@ function ccBatchLaunch(input: BatchRunInput, options: CcBatchOptions): {
     applyCcSubscriptionAuth(env, token);
     settingsArgs.push('--settings', ccSubscriptionSettings());
   }
+  const noGitStatus = input.ccPrompt?.gitStatus === false;
+  if (noGitStatus) mergeCcSettingsArg(settingsArgs, { includeGitInstructions: false });
+  mergeCcSettingsArg(settingsArgs, { ...CC_CHILD_SETTINGS, ...ccAgentWorktreeGuardSettings() });
+  addCcHostHookSettings(settingsArgs, { evidence: options.sessionWiMcp?.evidenceHook });
+  const promptArgs = [...(noGitStatus ? ['--append-system-prompt', CC_GIT_RULES] : []), ...CC_DISALLOWED_TOOL_ARGS];
   let piAgentLease: PiAgentLease | undefined;
   if (input.ccWriteBoundary) {
     piAgentLease = addCcWriteBoundarySettings(settingsArgs, ccWriteRoots({ workspace: input.workspace }),
       { home: env['HOME'], workspace: input.workspace, repoAccess: input.ccRepoAccess, piStateRoot: ccPiStateRoot() });
   }
   try {
-    return { env, settingsArgs, mcpArgs: ccHostMcp(options.sessionWiMcp, { scheduled: true }).args, piAgentLease };
+    return { env, settingsArgs, promptArgs, mcpArgs: ccHostMcp(options.sessionWiMcp, { scheduled: true }).args, piAgentLease };
   } catch (error) {
     releasePiAgentLease(piAgentLease);
     throw error;
@@ -214,50 +236,85 @@ export function scheduledSessionProof(run: ScheduledNativeSession | undefined, r
   };
 }
 
+const CONTEXT_WINDOW_FAILURE_PATTERNS = [
+  'context window limit',
+  'exceeds the context window',
+  'context-window-limit',
+  'model_context_window_exceeded',
+  'context_length_exceeded',
+  'maximum context length',
+  'max_output_tokens',
+];
+
 function isContextWindowFailureText(text: string): boolean {
-  return (
-    text.includes('context window limit') ||
-    text.includes('exceeds the context window') ||
-    text.includes('context-window-limit') ||
-    text.includes('model_context_window_exceeded') ||
-    text.includes('context_length_exceeded') ||
-    text.includes('maximum context length') ||
-    text.includes('max_output_tokens')
-  );
+  return CONTEXT_WINDOW_FAILURE_PATTERNS.some((pattern) => text.includes(pattern));
+}
+
+function providerRejectionMatch(text: string): string | undefined {
+  if (text.includes('potentially unsafe or sensitive content')) return 'potentially unsafe or sensitive content';
+  if (text.includes('api error: 400') && text.includes('sensitive content')) return 'api error: 400 + sensitive content';
+  return undefined;
 }
 
 function isProviderRejectionFailureText(text: string): boolean {
-  return (
-    text.includes('system detected potentially unsafe or sensitive content') ||
-    text.includes('potentially unsafe or sensitive content') ||
-    (text.includes('api error: 400') && text.includes('sensitive content'))
-  );
+  return providerRejectionMatch(text) !== undefined;
 }
 
 // Auth/quota exhaustion arrives as a *synthetic* assistant turn: CC emits one
-// short text message with stop_reason `stop_sequence` and exits 0. That shape is
-// indistinguishable from a real one-line answer by exit code alone, so the only
-// available signal is the text itself. Observed verbatim in production on
-// 2026-08-05, when the daily patrol recorded lastStatus=ok for a run that did no
-// work at all (both strings below came from that incident's session jsonl).
-function isAuthOrQuotaFailureText(text: string): boolean {
-  return (
-    text.includes('login expired') ||
-    text.includes('please run /login') ||
-    text.includes('hit your weekly limit') ||
-    text.includes('hit your session limit') ||
-    text.includes('hit your usage limit') ||
-    text.includes('claude usage limit reached') ||
-    text.includes('credit balance is too low') ||
-    text.includes('oauth token has expired') ||
-    text.includes('authentication_error')
-  );
+// short text message with stop_reason `stop_sequence` and exits 0. Its exit code
+// says nothing; its text does. Observed verbatim in production on 2026-08-05,
+// when the daily patrol recorded lastStatus=ok for a run that did no work at all.
+// Subscription limits ("hit your 5-hour limit", …) are recognised by
+// subscriptionLimitMatch, shared with quota retries and public failure wording.
+const AUTH_OR_QUOTA_FAILURE_PATTERNS = [
+  'login expired',
+  'please run /login',
+  'credit balance is too low',
+  'oauth token has expired',
+  'authentication_error',
+];
+
+/** The failure pattern `text` (lower-cased) carries, or undefined. */
+function immediateRuntimeFailureMatch(text: string): string | undefined {
+  return CONTEXT_WINDOW_FAILURE_PATTERNS.find((pattern) => text.includes(pattern))
+    ?? providerRejectionMatch(text)
+    ?? subscriptionLimitMatch(text)
+    ?? AUTH_OR_QUOTA_FAILURE_PATTERNS.find((pattern) => text.includes(pattern));
 }
 
 function isImmediateRuntimeFailureText(text: string): boolean {
-  return isContextWindowFailureText(text)
-    || isProviderRejectionFailureText(text)
-    || isAuthOrQuotaFailureText(text);
+  return immediateRuntimeFailureMatch(text) !== undefined;
+}
+
+/**
+ * A stream-json event CC itself emits to report a failure: its synthetic
+ * assistant turn (model `<synthetic>`, or an `error` tag) in the top-level
+ * conversation, or an error `result`. An assistant turn written by the model
+ * or by a subagent, and a successful result, are work output: their text may
+ * quote any failure phrase.
+ */
+function ccOwnFailureEventText(msg: {
+  type?: string; subtype?: string; is_error?: boolean; error?: unknown; errors?: unknown; parent_tool_use_id?: unknown;
+  result?: unknown; message?: { model?: string };
+}, text: string): string | undefined {
+  if (msg.type === 'assistant') {
+    if (msg.parent_tool_use_id) return undefined;
+    return msg.message?.model === '<synthetic>' || typeof msg.error === 'string' ? text : undefined;
+  }
+  if (msg.type === 'result' && (msg.is_error === true || (msg.subtype !== undefined && msg.subtype !== 'success'))) {
+    // An error result may carry its diagnosis only in `errors` or `error`.
+    const errors = Array.isArray(msg.errors) ? msg.errors.slice(0, 5) : msg.errors === undefined ? [] : [msg.errors];
+    const parts = [msg.result, ...errors, msg.error].map((value) => nativeErrorText(value))
+      .filter((value): value is string => !!value?.trim());
+    return parts.length ? parts.join('\n') : `cc result ${msg.subtype ?? 'error'}`;
+  }
+  return undefined;
+}
+
+/** Redacted, then at most `limit` characters on one line, for a log entry. */
+function logExcerpt(text: string, limit = 200): string {
+  const flat = redactRuntimeDiagnostic(text).replace(/\s+/g, ' ').trim();
+  return flat.length > limit ? `${flat.slice(0, limit)}…` : flat;
 }
 
 async function runCommand(spec: CommandSpec, timeoutMs: number, beforeAttempt?: () => void): Promise<BatchRunResult> {
@@ -299,8 +356,20 @@ async function runCommand(spec: CommandSpec, timeoutMs: number, beforeAttempt?: 
     // Resolves once the stream-json reader has consumed all of stdout.
     let streamDrained: Promise<void> = Promise.resolve();
     let sigkillTimer: ReturnType<typeof setTimeout> | undefined;
+    // What CC itself wrote to stdout as a failure (non-JSON lines, its own
+    // failure events); never the model's or a subagent's text.
+    let ccFailureText = '';
+    // Whether the last `result` event CC emitted was a failure: it decides the run.
+    let lastResultFailed = false;
+    let terminationRequested = false;
+    const logContext = { module: 'runtime', job: spec.nativeSession?.jobId, runtime: spec.runtime, pid: child.pid };
 
-    const requestChildTermination = (): void => {
+    const requestChildTermination = (reason: Record<string, unknown>): void => {
+      if (!terminationRequested) {
+        terminationRequested = true;
+        console.warn({ ts: new Date().toISOString(), level: 'warn', ...logContext,
+          msg: 'terminating runtime child process', signal: 'SIGTERM', ...reason });
+      }
       try { child.kill('SIGTERM'); } catch { /* ignore */ }
       if (!sigkillTimer) {
         sigkillTimer = setTimeout(() => {
@@ -309,10 +378,12 @@ async function runCommand(spec: CommandSpec, timeoutMs: number, beforeAttempt?: 
       }
     };
 
-    const abortForImmediateFailure = (text: string): void => {
-      if (failureAbort || !isImmediateRuntimeFailureText(text.toLowerCase())) return;
+    const abortForImmediateFailure = (text: string, source: string): void => {
+      if (failureAbort) return;
+      const pattern = immediateRuntimeFailureMatch(text.toLowerCase());
+      if (!pattern) return;
       failureAbort = true;
-      requestChildTermination();
+      requestChildTermination({ mechanism: 'runtime-failure-text', source, pattern, excerpt: logExcerpt(text) });
     };
 
     const finalize = (exitCode: number): void => {
@@ -340,9 +411,13 @@ async function runCommand(spec: CommandSpec, timeoutMs: number, beforeAttempt?: 
       proof.forget();
 
       let effectiveExitCode = exitCode;
+      // CC's own terminal failure (error_max_turns, is_error) fails the run whatever its text says.
+      if (effectiveExitCode === 0 && lastResultFailed) effectiveExitCode = 1;
       // Codex exits non-zero on its own provider failures and writes tool output
       // to stderr; only CC reports them as a zero-exit text turn.
-      if (effectiveExitCode === 0 && !codexRun && isImmediateRuntimeFailureText(`${stderr}\n${finalStdout}`.toLowerCase())) {
+      // A stream-json run is judged by what CC reported, not by the work it wrote.
+      const reported = spec.streamJson ? ccFailureText : finalStdout;
+      if (effectiveExitCode === 0 && !codexRun && isImmediateRuntimeFailureText(`${stderr}\n${reported}`.toLowerCase())) {
         effectiveExitCode = 1;
       }
 
@@ -358,13 +433,15 @@ async function runCommand(spec: CommandSpec, timeoutMs: number, beforeAttempt?: 
         spawnErrorCode,
         spawnErrorMessage,
         ...(lastReply !== undefined ? { finalText: lastReply } : {}),
+        // An `outputPath` run's (Codex's) stdout is its last reply; its own diagnosis is stderr alone.
+        ...(spec.streamJson ? { failureText: ccFailureText } : spec.outputPath ? { failureText: '' } : {}),
       });
     };
 
     const killTimer = setTimeout(() => {
       if (child.exitCode === null && !finished) {
         timedOut = true;
-        requestChildTermination();
+        requestChildTermination({ mechanism: 'timeout', timeoutMs });
       }
     }, timeoutMs);
 
@@ -380,9 +457,12 @@ async function runCommand(spec: CommandSpec, timeoutMs: number, beforeAttempt?: 
             subtype?: string;
             error_status?: number;
             error?: string;
+            errors?: unknown;
+            is_error?: boolean;
+            parent_tool_use_id?: string | null;
             rate_limit_info?: { status?: string };
             content?: Array<{ type?: string; text?: string }>;
-            message?: { content?: Array<{ type?: string; text?: string }> };
+            message?: { model?: string; content?: Array<{ type?: string; text?: string }> };
             result?: string;
           };
 
@@ -404,22 +484,34 @@ async function runCommand(spec: CommandSpec, timeoutMs: number, beforeAttempt?: 
                 .join('')
               : '';
             if (text) stdout += text;
-            if (text) abortForImmediateFailure(text);
+            const failure = text ? ccOwnFailureEventText(msg, text) : undefined;
+            if (failure) {
+              ccFailureText += `${failure}\n`;
+              abortForImmediateFailure(failure, 'cc synthetic assistant event');
+            }
             return;
           }
 
-          if (msg.type === 'result' && typeof msg.result === 'string') {
-            finalText = msg.subtype === 'success' && (msg as { is_error?: boolean }).is_error !== true
-              ? deliverableReply(msg.result) : undefined;
-          }
-          if (msg.type === 'result' && typeof msg.result === 'string' && !stdout) {
-            stdout = msg.result;
-            abortForImmediateFailure(msg.result);
-            return;
+          if (msg.type === 'result') {
+            const resultText = typeof msg.result === 'string' ? msg.result : undefined;
+            finalText = resultText !== undefined && msg.subtype === 'success' && msg.is_error !== true
+              ? deliverableReply(resultText) : undefined;
+            // A successful result is only delivered; an error result is CC's own diagnosis.
+            const failure = ccOwnFailureEventText(msg, resultText ?? '');
+            lastResultFailed = failure !== undefined;
+            if (failure) {
+              ccFailureText += `${failure}\n`;
+              // Classification and fallback read stderr: keep the diagnosis there, redacted.
+              stderr += `cc error result: ${redactRuntimeDiagnostic(failure)}\n`;
+              abortForImmediateFailure(failure, 'cc error result event');
+            }
+            // A failed result's raw text stays out of stdout, which callers log and deliver.
+            if (!stdout && !failure && resultText !== undefined) stdout = resultText;
           }
         } catch {
           stdout += `${trimmed}\n`;
-          abortForImmediateFailure(trimmed);
+          ccFailureText += `${trimmed}\n`;
+          abortForImmediateFailure(trimmed, 'cc non-json stdout');
         }
       });
     } else {
@@ -432,7 +524,7 @@ async function runCommand(spec: CommandSpec, timeoutMs: number, beforeAttempt?: 
       const text = chunk.toString();
       stderr += text;
       if (spec.runtime === 'codex') proof.observeCodexHeader(stderr);
-      if (!codexRun) abortForImmediateFailure(text);
+      if (!codexRun) abortForImmediateFailure(text, 'cc stderr');
     });
 
     if (spec.stdinText && child.stdin) {
@@ -442,6 +534,11 @@ async function runCommand(spec: CommandSpec, timeoutMs: number, beforeAttempt?: 
 
     child.on('exit', (code, signal) => {
       const exitCode = code ?? (signal ? 1 : 0);
+      // 143/137 are what a runtime reports after SIGTERM/SIGKILL; one Relay did not send came from elsewhere.
+      if (!terminationRequested && (signal || code === 143 || code === 137)) {
+        console.warn({ ts: new Date().toISOString(), level: 'warn', ...logContext,
+          msg: 'runtime child process ended by a signal Relay did not send', exitCode: code, signal });
+      }
       // stdout may still hold the final events after exit: read them first, but
       // never wait on a pipe a lingering grandchild keeps open.
       let drainTimer: ReturnType<typeof setTimeout> | undefined;
@@ -479,6 +576,7 @@ function createCcCommand(input: BatchRunInput, options: CcBatchOptions): Command
       ...(ccModel ? ['--model', resolveClaudeRuntimeModel(ccModel)] : []),
       ...(ccReasoningEffort ? ['--effort', ccReasoningEffort] : []),
       ...launch.settingsArgs,
+      ...launch.promptArgs,
       ...launch.mcpArgs,
     ],
     cwd: input.workspace,
@@ -529,6 +627,26 @@ function createCodexCommand(input: BatchRunInput): CommandSpec {
   };
 }
 
+/**
+ * What a failed attempt reported about itself, read for quota resets: its
+ * stderr and `failureText`, never the model's or subagents' text where the
+ * runtime separates the two.
+ */
+export function attemptDiagnostics(result: BatchRunResult): string {
+  return `${result.failureText ?? result.stdout}\n${result.stderr}`;
+}
+
+/**
+ * How long a runtime whose subscription limit `text` announced stays skipped:
+ * until the announced reset (plus the retry margin), at least the default
+ * cooldown; the default when no reset is named.
+ */
+export function subscriptionCooldownMs(text: string, now: Date): number {
+  const resetAt = subscriptionResetAt(text, now);
+  return resetAt ? Math.max(DEFAULT_RUNTIME_COOLDOWN_MS, resetAt.getTime() + QUOTA_RETRY_MARGIN_MS - now.getTime())
+    : DEFAULT_RUNTIME_COOLDOWN_MS;
+}
+
 function classifyGenericFailure(runtime: RuntimeId, result: BatchRunResult): RuntimeFailure | null {
   if (result.timedOut) {
     return { reason: 'timeout', message: `${runtime} timed out`, cooldownMs: DEFAULT_RUNTIME_COOLDOWN_MS };
@@ -541,13 +659,20 @@ function classifyGenericFailure(runtime: RuntimeId, result: BatchRunResult): Run
     return { reason: 'startup-failure', message: `${runtime} spawn failed`, cooldownMs: DEFAULT_RUNTIME_COOLDOWN_MS };
   }
 
-  const text = `${result.stderr}\n${result.stdout}`.toLowerCase();
+  // A stream-json CC run is classified by what CC reported, never by the model's or subagents' text.
+  const reported = `${result.stderr}\n${result.failureText ?? result.stdout}`;
+  const text = reported.toLowerCase();
   if (isContextWindowFailureText(text)) {
     return { reason: 'context-window', message: `${runtime} context window exhausted`, cooldownMs: DEFAULT_RUNTIME_COOLDOWN_MS };
   }
 
   if (isProviderRejectionFailureText(text)) {
     return { reason: 'provider-rejection', message: `${runtime} provider rejected content`, cooldownMs: DEFAULT_RUNTIME_COOLDOWN_MS };
+  }
+
+  // A subscription limit names its reset; the runtime stays skipped until then.
+  if (subscriptionLimitMatch(text)) {
+    return { reason: 'quota', message: `${runtime} quota exhausted`, cooldownMs: subscriptionCooldownMs(reported, new Date()) };
   }
 
   if (
@@ -567,9 +692,7 @@ function classifyGenericFailure(runtime: RuntimeId, result: BatchRunResult): Run
     text.includes('limit exhausted') ||
     text.includes('weekly/monthly') ||
     text.includes('monthly limit') ||
-    text.includes('weekly limit') ||
-    // Claude subscription windows and Codex plan limits.
-    text.includes('session limit') ||
+    // Codex: "The usage limit has been reached".
     text.includes('usage limit') ||
     text.includes('"code":"1310"') ||
     text.includes('code=1310')
@@ -644,9 +767,9 @@ export function createCodexBatchRuntimeAdapter(): BatchRuntimeAdapter {
   };
 }
 
-/** Why a scheduled job whose runtime preference mixes agy with other runtimes does not run. */
+/** Why a scheduled job whose runtime preference puts agy before another runtime does not run. */
 export const AGY_MIXED_PREFERENCE_REFUSAL =
-  'agy 只能单独作为作业运行时（runtimePreference 为 ["agy"]），不与其他运行时混排，也不作回退；本次未运行';
+  'agy 只能排在作业运行时偏好的最后（agy 失败不再改走其他运行时）；本次未运行';
 
 export function createBatchRuntimeOrchestrator(
   options: BatchRuntimeOrchestratorOptions,
@@ -666,14 +789,17 @@ export function createBatchRuntimeOrchestrator(
     const now = Date.now();
     const available = order.filter((runtimeId) => (unavailableUntil.get(runtimeId) ?? 0) <= now);
     const coolingDown = order.filter((runtimeId) => (unavailableUntil.get(runtimeId) ?? 0) > now);
-    return available.length > 0 ? [...available, ...coolingDown] : order;
+    const ordered = available.length > 0 ? [...available, ...coolingDown] : order;
+    // agy takes no failover, so it stays last whatever is cooling down.
+    return [...ordered.filter((runtimeId) => runtimeId !== 'agy'), ...ordered.filter((runtimeId) => runtimeId === 'agy')];
   }
 
   return {
     async run(input, preferredRuntimes) {
-      // agy runs only alone: it is never a fallback target and never falls back
-      // (AC5), so a preference mixing it with other runtimes is refused outright.
-      if (preferredRuntimes?.includes('agy') && new Set(preferredRuntimes).size > 1) {
+      // agy never falls back (its egress failure must surface, not be masked by
+      // another runtime), so it may only be the last runtime a job tries.
+      const declared = [...new Set(preferredRuntimes ?? [])];
+      if (declared.includes('agy') && declared.indexOf('agy') !== declared.length - 1) {
         const failureReason = AGY_MIXED_PREFERENCE_REFUSAL;
         return { runtime: 'agy', stdout: '', stderr: failureReason, exitCode: 1, durationMs: 0, timedOut: false,
           failureReason, attemptedRuntimes: [] };
@@ -692,12 +818,15 @@ export function createBatchRuntimeOrchestrator(
         ...result, attemptedRuntimes: [...attempted],
         ...(result.exitCode !== 0 && earlier.length ? { failedAttempts: earlier } : {}) });
       const recordFailure = (result: BatchRunResult): void => {
-        failedAttempts.push({ output: `${result.stdout}\n${result.stderr}`, endedAt: new Date().toISOString() });
+        failedAttempts.push({ output: attemptDiagnostics(result), endedAt: new Date().toISOString() });
       };
 
       for (const runtimeId of order) {
         const adapter = adapterMap.get(runtimeId);
         if (!adapter) continue;
+        // agy runs only for a host-account owner; as a failover target it is
+        // passed over for any other owner instead of failing the run with a refusal.
+        if (runtimeId === 'agy' && order.length > 1 && input.ownerIsolation !== 'host') continue;
 
         input.beforeAttempt?.();
         let result = await adapter.run(input);
@@ -802,6 +931,8 @@ export interface InteractiveRunOutcome {
   pendingToolUseIds: string[];
   /** Text of the last terminal assistant entry (end_turn/stop_sequence), or the `result` entry. */
   finalText?: string;
+  /** CC's own failure entries (synthetic or API-error assistant turns, error results), one per line; never the model's reply. */
+  failureText: string;
 }
 
 export function extractInteractiveRunOutcome(jsonlPath: string, afterTimestamp: number): InteractiveRunOutcome {
@@ -814,9 +945,11 @@ export function extractInteractiveRunOutcome(jsonlPath: string, afterTimestamp: 
       terminal: false,
       sawAssistant: false,
       pendingToolUseIds: [],
+      failureText: '',
     };
   }
   const parts: string[] = [];
+  const failures: string[] = [];
   const toolUseIds = new Set<string>();
   const toolResultIds = new Set<string>();
   let terminal = false;
@@ -845,6 +978,9 @@ export function extractInteractiveRunOutcome(jsonlPath: string, afterTimestamp: 
             toolUseIds.add(block.id);
           }
         }
+        // CC writes its own notices (subscription limit, login, API error) as synthetic turns.
+        if (!entry.isSidechain && (entry.message?.model === '<synthetic>' || entry.isApiErrorMessage === true
+          || typeof entry.error === 'string')) failures.push(texts.join(''));
         if ((lastStopReason === 'end_turn' || lastStopReason === 'stop_sequence') && hasText) {
           terminal = true;
           finalText = deliverableReply(texts.join(''));
@@ -858,7 +994,9 @@ export function extractInteractiveRunOutcome(jsonlPath: string, afterTimestamp: 
       } else if (entry.type === 'result' && typeof entry.result === 'string') {
         parts.push(entry.result);
         // Only a successful result is a reply to deliver; a failed one is not.
-        finalText = entry.subtype === 'success' && entry.is_error !== true ? deliverableReply(entry.result) : undefined;
+        const succeeded = entry.subtype === 'success' && entry.is_error !== true;
+        finalText = succeeded ? deliverableReply(entry.result) : undefined;
+        if (!succeeded) failures.push(entry.result);
         terminal = true;
       }
     } catch {
@@ -874,6 +1012,7 @@ export function extractInteractiveRunOutcome(jsonlPath: string, afterTimestamp: 
     lastStopReason,
     pendingToolUseIds,
     ...(finalText !== undefined ? { finalText } : {}),
+    failureText: failures.filter((text) => text.trim()).join('\n'),
   };
 }
 
@@ -889,7 +1028,7 @@ export function createCcInteractiveBatchRuntimeAdapter(options: CcBatchOptions =
       if (input.ccWriteBoundary) {
         return boundaryRefusal('cc-interactive', 'CC write boundary refused: the interactive batch runs with --bare, which skips hooks');
       }
-      const { env, settingsArgs, mcpArgs } = ccBatchLaunch(input, options);
+      const { env, settingsArgs, promptArgs, mcpArgs } = ccBatchLaunch(input, options);
 
       input.beforeAttempt?.();
       const child = cpSpawn('python3', [
@@ -899,6 +1038,7 @@ export function createCcInteractiveBatchRuntimeAdapter(options: CcBatchOptions =
         '--bare',
         '--permission-mode', 'bypassPermissions',
         ...settingsArgs,
+        ...promptArgs,
         // --bare skips MCP discovery; servers named here still start.
         ...mcpArgs,
       ], {
@@ -923,9 +1063,11 @@ export function createCcInteractiveBatchRuntimeAdapter(options: CcBatchOptions =
       let lastProgressSignature = '';
       let lastProgressAt = Date.now();
 
-      const requestChildTermination = (): void => {
+      const requestChildTermination = (reason: Record<string, unknown>): void => {
         if (terminationRequested) return;
         terminationRequested = true;
+        console.warn({ ts: new Date().toISOString(), level: 'warn', module: 'runtime', job: input.nativeSession?.jobId,
+          runtime: 'cc-interactive', pid: child.pid, msg: 'terminating runtime child process', signal: 'SIGTERM', ...reason });
         try { child.kill('SIGTERM'); } catch { /* ignore */ }
         if (!sigkillTimer) {
           sigkillTimer = setTimeout(() => {
@@ -955,7 +1097,8 @@ export function createCcInteractiveBatchRuntimeAdapter(options: CcBatchOptions =
             : `last stop_reason: ${outcome.lastStopReason ?? 'none'}`;
           stderr += `cc-interactive incomplete turn: ${detail}\n`;
         }
-        if (!timedOut && effectiveExitCode === 0 && isImmediateRuntimeFailureText(`${stderr}\n${stdout}`.toLowerCase())) {
+        // Judged by what CC reported, never by the model's reply (which may quote a notice).
+        if (!timedOut && effectiveExitCode === 0 && isImmediateRuntimeFailureText(`${stderr}\n${outcome.failureText}`.toLowerCase())) {
           effectiveExitCode = 1;
         }
         result = {
@@ -968,6 +1111,7 @@ export function createCcInteractiveBatchRuntimeAdapter(options: CcBatchOptions =
           spawnErrorCode,
           spawnErrorMessage,
           ...(outcome.finalText !== undefined ? { finalText: outcome.finalText } : {}),
+          failureText: outcome.failureText,
         };
         return result;
       };
@@ -984,7 +1128,7 @@ export function createCcInteractiveBatchRuntimeAdapter(options: CcBatchOptions =
       const killTimer = setTimeout(() => {
         if (!finished) {
           timedOut = true;
-          requestChildTermination();
+          requestChildTermination({ mechanism: 'timeout', timeoutMs: input.timeoutMs });
         }
       }, input.timeoutMs);
 
@@ -1046,17 +1190,18 @@ export function createCcInteractiveBatchRuntimeAdapter(options: CcBatchOptions =
         const outcome = extractInteractiveRunOutcome(jsonlPath, promptSentAt);
         if (outcome.terminal) {
           terminalStopRequested = true;
-          requestChildTermination();
+          requestChildTermination({ mechanism: 'terminal-turn' });
           return;
         }
-        if (outcome.stdout && isImmediateRuntimeFailureText(outcome.stdout.toLowerCase())) {
-          requestChildTermination();
+        const failurePattern = outcome.failureText ? immediateRuntimeFailureMatch(outcome.failureText.toLowerCase()) : undefined;
+        if (failurePattern) {
+          requestChildTermination({ mechanism: 'runtime-failure-text', source: 'cc-interactive jsonl', pattern: failurePattern });
           return;
         }
         if (Date.now() - lastProgressAt >= idleTimeoutMs) {
           timedOut = true;
           stderr += `cc-interactive idle timeout: no jsonl progress for ${idleTimeoutMs}ms\n`;
-          requestChildTermination();
+          requestChildTermination({ mechanism: 'idle-timeout', idleTimeoutMs });
         }
       }, INTERACTIVE_POLL_INTERVAL_MS);
 
@@ -1077,14 +1222,15 @@ export function createCcInteractiveBatchRuntimeAdapter(options: CcBatchOptions =
 /**
  * The runtimes a scheduled job tries in order. A job may fail over to every
  * other batch runtime after its own preference, so a model quota or outage on
- * one does not lose the run; `strict` keeps exactly the declared runtimes
+ * one does not lose the run: Claude (cc), Codex (codex), and last agy (Gemini),
+ * which never fails over itself. `strict` keeps exactly the declared runtimes
  * (heterogeneous review pairs depend on that). A job without a preference
  * starts from the platform priority and still fails over.
  */
 export function failoverRuntimes(preference: RuntimeId[] | undefined, strict: boolean): RuntimeId[] | undefined {
   // A job that names agy runs exactly what it declared: agy takes no failover.
   if (strict || preference?.includes('agy')) return preference;
-  const batch: RuntimeId[] = [...new Set<RuntimeId>([...resolvePulseRuntimePriority(), 'codex', 'cc'])];
+  const batch: RuntimeId[] = [...new Set<RuntimeId>([...resolvePulseRuntimePriority(), 'codex', 'cc', 'agy'])];
   const declared = preference ?? [];
   return [...declared, ...batch.filter((runtime) => !declared.includes(runtime))];
 }

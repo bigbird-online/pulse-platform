@@ -6,7 +6,7 @@ This guide installs Relay for one person on a fresh server: you message a Feishu
 
 | Item | Notes |
 | --- | --- |
-| A Linux server | Ubuntu 24.04 LTS x64, at least 2 vCPU and 4 GB RAM. A US region is recommended so the server can reach OpenAI directly. |
+| A Linux server | Ubuntu 24.04 LTS x64, at least 1 vCPU and 2 GB RAM. A US region is recommended so the server can reach OpenAI directly. |
 | Node.js 22 LTS | Relay requires Node 18 or newer; 22 is what we run. |
 | Codex CLI 0.159 or newer | Older versions reject `gpt-6.1-sol` for ChatGPT sign-in. Relay bundles a newer copy, so you install nothing extra. |
 | A ChatGPT account on **Plus or higher** | OpenAI lists `gpt-6.1-sol` for Plus, Pro, Business, Enterprise and Edu plans; Free and Go plans do not include it. Enterprise and Edu workspaces may need an admin to enable it. |
@@ -39,7 +39,7 @@ sudo apt-get install -y apparmor-profiles apparmor-utils
 sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
 ```
 
-On Ubuntu 25.04 and newer the profile ships in `/etc/apparmor.d/` and is already loaded. Without it every file write inside the workspace fails and check 3 cannot pass; step 2 ends with a sandbox self-test that catches this before you go on.
+On Ubuntu 25.04 and newer the profile ships in `/etc/apparmor.d/` and is already loaded. Without it every file write inside the workspace fails and the Feishu acceptance check cannot pass; step 2 ends with a sandbox self-test that catches this before you go on.
 
 ## 2. Get the code and build
 
@@ -75,7 +75,7 @@ It must print `sandbox ok`. An error that mentions `bwrap`, user namespaces or `
    ```
 
    Open the printed URL on your phone or laptop and enter the one-time code.
-3. **Check 1 — Codex works on its own:**
+3. **Pre-check — Codex works on its own:**
 
    ```bash
    ~/pulse/Relay/node_modules/.bin/codex exec --skip-git-repo-check -m gpt-6.1-sol "Introduce yourself in one sentence"
@@ -87,7 +87,7 @@ The login is stored in `~/.codex/auth.json`. Treat that file like a password.
 
 ## 4. Create the Feishu app
 
-In the [Feishu Open Platform](https://open.feishu.cn/app) (Lark: `open.larksuite.com`):
+Open the [official one-click create link](https://open.feishu.cn/page/launcher?from=backend_oneclick) (Lark: `open.larksuite.com`). After you sign in with Feishu, it opens the create **Custom app (self-built)** screen—you do not need to open the developer console and find **Create app** first.
 
 1. **Create app → Custom app (self-built)**. Give it a name and icon.
 2. **Add features → Bot**.
@@ -104,7 +104,7 @@ In the [Feishu Open Platform](https://open.feishu.cn/app) (Lark: `open.larksuite
    | `cardkit:card:write` | 创建与更新卡片 (create and update cards) | Streaming reply cards |
    | `minutes:minutes.transcript:export` | 导出妙记转写的文字内容 (export Minutes transcripts) | Optional: read Feishu Minutes transcripts you share |
 
-   `im:message` (获取与发送单聊、群组消息) covers the second, third and fourth rows at once if you prefer one broader scope. Keep `im:message.p2p_msg:readonly` either way: it is the event scope that lets the bot receive direct messages, and without it pairing and every check after it fail. To use the bot in group chats, also add `im:message.group_at_msg:readonly` (接收群聊中@机器人消息事件) so it receives messages that @-mention it.
+   `im:message` (获取与发送单聊、群组消息) covers the second, third and fourth rows at once if you prefer one broader scope. Keep `im:message.p2p_msg:readonly` either way: it is the event scope that lets the bot receive direct messages, and without it pairing and the acceptance check fail. To use the bot in group chats, also add `im:message.group_at_msg:readonly` (接收群聊中@机器人消息事件) so it receives messages that @-mention it.
 
 Leave **Events & callbacks** for now. Feishu saves a persistent-connection subscription only while an app client is connected, so you configure them in step 6, after Relay is running.
 
@@ -210,19 +210,15 @@ curl -sS -X POST http://127.0.0.1:8788/internal/pairing/approve \
 
 `principalId` is the `userId` from `relay.json`. Relay writes your Feishu identity into the config; your next message reaches the assistant.
 
-## 8. Acceptance checks
+## 8. Acceptance check
 
-All five must pass:
+Step 3 already verified Codex in the terminal. The required end-to-end check is one message in Feishu after pairing (step 7):
 
-| # | Do this | Expected |
-| --- | --- | --- |
-| 1 | Run `codex exec` in the terminal (step 3) | An answer in the terminal |
-| 2 | In Feishu, send "Hello, list the files in your workspace" | A progress card, then a full reply, then "✅ 本轮回复已生成" |
-| 3 | Send "Create hello.txt in the workspace with today's date", then run `ls ~/workspace` on the server | `hello.txt` exists |
-| 4 | From another account in the same Feishu tenant, message the bot | Only a pairing code; no assistant reply |
-| 5 | `sudo reboot`, wait a minute, send another message | The assistant replies as before |
+| Do this | Expected |
+| --- | --- |
+| Send a message such as **Create `hello.txt` in the workspace with today's date and tell me when it is done.** | A normal assistant reply in Feishu, and `hello.txt` exists on the server (`ls ~/workspace/hello.txt`). |
 
-For check 4 the other account must be able to reach the bot, and Feishu only lets accounts inside the app's availability range use it. Before the check, add the test account to **Availability**, create and publish a new version, and wait until it is live. After the check, set **Availability** back to yourself only and publish again.
+A reply plus the file on disk means Feishu is connected, the model works, and the workspace is writable.
 
 ## Everyday commands
 

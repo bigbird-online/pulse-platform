@@ -1,4 +1,5 @@
-import { replayPendingTurns } from '../shutdown-interrupts.js';
+import type { RecoveryTaskRunner, RecoveryTicket } from '../types.js';
+import { replayPendingTurns, awaitRecoveryAdmission } from '../shutdown-interrupts.js';
 import { dispatchNativeWorkItemCommand, NATIVE_WI_UNAVAILABLE } from '../native-work-item-command.js';
 import { WorkProcessView, workProcessEnabled } from '../work-process-view.js';
 import { parseConversationPoolKey } from '../conversation-address.js';
@@ -78,6 +79,7 @@ import { resolveCoevolutionRoot } from '../config-paths.js';
 import { internalDeliveryPrompt } from '../collaboration-capture.js';
 import { namesConversation, type NativeIdSource } from '../session-identity.js';
 import { fencedInternalTurn } from '../internal-turn-fence.js';
+import { namingRequestWi } from '../session-wi-guard.js';
 import { collabTurnHeadline, telegramTurnNoticeHtml, type CollabTurnNotice } from '../collab-progress-notice.js';
 import { replayTelegramIntake, telegramIntakeMiddleware } from './telegram-intake.js';
 import { createChannelIntakeJournal, intakeAwareRuntime } from './intake-journal.js';
@@ -976,10 +978,11 @@ export interface TelegramBotDeps {
 export interface TelegramBotInstance {
   start(): Promise<void>;
   stop(): void;
-  notifyResumed(): Promise<void>;
+  notifyResumed(run?: RecoveryTaskRunner): Promise<void>;
+  registerResumed(run:RecoveryTaskRunner):void;
   /** Start one internal turn in an existing conversation this bot owns
    * (collaboration delivery). False when not owned or its native session changed. */
-  deliverInternalTurn(poolKey: string, prompt: string, expectNativeIds: string[], notice?: CollabTurnNotice, deliveryRef?: string): Promise<boolean>;
+  deliverInternalTurn(poolKey: string, prompt: string, expectNativeIds: string[], notice?: CollabTurnNotice, deliveryRef?: string, namedWi?: string): Promise<boolean>;
   reload(): Promise<{ added: string[]; removed: string[]; total: number }>;
   runningAgentIds(): string[];
   getApiBot(agentId: string): Bot | null;
@@ -1058,11 +1061,13 @@ function createSingleBot(
   deps: TelegramBotDeps,
   /** Created after the Relay's resume pass (a reload): nothing to wait for. */
   afterResume = false,
+  resumeRunner?: RecoveryTaskRunner,
 ): TelegramBotInstance & { apiBot(): Bot } {
   const { router } = deps;
   // Every send from this bot's handlers hands its update over (intake journal).
   const runtime = intakeAwareRuntime(deps.runtime);
   let active = false;
+  const recoveryOwner={isCurrent:()=>active};
   let pollingStarted = false;
   let lastSuccessfulPollAt = 0;
   let polling: PollingSupervisor | undefined;
@@ -1073,7 +1078,10 @@ function createSingleBot(
   });
   let resumeDone!: () => void;
   const resumed = new Promise<void>(resolve => { resumeDone = resolve; });
-  if (afterResume) resumeDone();
+  let resumeRegistered!:()=>void;
+  const registrationReady=new Promise<void>(resolve=>{resumeRegistered=resolve;});
+  let keyedResume=false, registrationFailed=false;
+  if(afterResume&&!resumeRunner){resumeDone();resumeRegistered();}
   bot.api.config.use(async (prev, method, payload, signal) => {
     // getUpdates acknowledges the updates handled so far: they are written
     // to the intake journal first. A failed write fails the poll, and grammY
@@ -1085,7 +1093,16 @@ function createSingleBot(
   });
   // Registered before every handler: polling only records updates and hands
   // them to chat lanes.
-  bot.use(telegramIntakeMiddleware(lanes, intake));
+  bot.use(telegramIntakeMiddleware(lanes,intake,chatId=>{
+    const resolved=router.resolveByBotAgent(agent.id,chatId);
+    if(!resolved||!runtime.waitForRecovery)return Promise.resolve();
+    const routing=resolveInboundRoutingAgent(router,resolved.user.userId,resolved.agent,TELEGRAM_INBOUND_ROUTING);
+    return runtime.waitForRecovery(router.poolKey(resolved.user.userId,routing.id)).then(async()=>{
+      // An unresolved routing identity cannot be guessed into a key gate.
+      // Keep this bot's ordinary intake behind its incomplete registration.
+      if(registrationFailed)await registrationReady;
+    });
+  }));
   const menuCallbacks = new Map<string, TelegramMenuCallback>();
 
   const commandDeps = { router, runtime, stateManager: deps.stateManager, meteringDir: deps.meteringDir, modelCatalog: deps.modelCatalog, inboundChannel: 'telegram' as const };
@@ -1666,15 +1683,20 @@ function createSingleBot(
     poolKey: string,
     resolved: { user: import('../types.js').UserConfig; agent: AgentConfig },
     route?: RoutePolicyResult,
+    ticket?: RecoveryTicket,
   ): Promise<ReturnType<CommandRuntime['get']>> {
     const routing = resolveInboundRoutingAgent(router, resolved.user.userId, resolved.agent, TELEGRAM_INBOUND_ROUTING);
     return acquireConversation({
       poolKey, agent: routing, runtime, stateManager: deps.stateManager, channel: 'telegram', intent: 'recovery',
       runtimePreference: route?.runtimePreference, allowedTools: resolveTelegramAllowedTools(routing.allowedTools),
+      recovery:ticket,
     });
   }
 
-  async function notifyResumedSession(chatId: string, poolKey: string, resolved: { user: import('../types.js').UserConfig; agent: AgentConfig }): Promise<void> {
+  async function notifyResumedSession(chatId: string, poolKey: string, resolved: { user: import('../types.js').UserConfig; agent: AgentConfig }, ticket?: RecoveryTicket): Promise<void> {
+    const current=()=>!ticket||(active&&ticket.canSubmit());
+    const check=()=>{if(!current())throw new Error('startup_recovery_cancelled');};
+    check();
     if (!active) return;
     const session = deps.stateManager?.getSession(poolKey);
     if (!session) return;
@@ -1682,7 +1704,7 @@ function createSingleBot(
     const pending = session.pendingMaintenanceTurns?.length ?? 0;
     const since = (session.wasBusyAtShutdown || pending) && session.shutdownInterruptedAt
       ? session.shutdownInterruptedAt : session.lastActivity;
-    if (now - since > TG_RESUME_ACTIVE_WINDOW_MS) return;
+    if (!pending && now - since > TG_RESUME_ACTIVE_WINDOW_MS) return;
 
     poolKeyToChatId.set(poolKey, chatId);
     // Wake judgement: pool.onShutdownInterrupt set wasBusyAtShutdown for every
@@ -1701,26 +1723,33 @@ function createSingleBot(
     }
     try {
       const route = resolveGatewayRoute(chatId, resolved.user.userId, interrupted ?? '');
-      const proc = await spawnForResumedSession(poolKey, resolved, route);
+      const proc = await spawnForResumedSession(poolKey, resolved, route, ticket);
+      check();
       const runtimeId = processRuntimeId(proc, session.runtime ?? 'cc');
       persistActiveSession(poolKey, runtimeId, processCodexThreadId(proc));
       if (session.wasBusyAtShutdown) {
         const prompt = interrupted ? buildInterruptedResumePrompt(interrupted) : buildBusyResumePrompt();
-        await runtime.send(poolKey, { type: 'human', content: prompt }, { resume: true });
-        // Clear the wake signal + best-effort interrupted text in one write.
-        deps.stateManager?.updateSession(poolKey, {
-          wasBusyAtShutdown: false,
-          interruptedUserMessage: undefined,
-          lastActivity: Date.now(),
-        });
-        deps.stateManager?.flush();
+        const clearWake=()=>{
+          check();
+          const before=deps.stateManager?.getSession(poolKey);
+          deps.stateManager?.updateSession(poolKey,{wasBusyAtShutdown:false,interruptedUserMessage:undefined,lastActivity:Date.now()});
+          try{deps.stateManager?.flushStrict();}catch(error){
+            deps.stateManager?.updateSession(poolKey,{wasBusyAtShutdown:before?.wasBusyAtShutdown,interruptedUserMessage:before?.interruptedUserMessage});
+            throw error;
+          }
+        };
+        if(ticket)await awaitRecoveryAdmission(submit=>runtime.send(poolKey,{type:'human',content:prompt},submit),{resume:true,recovery:ticket},clearWake);
+        else {await runtime.send(poolKey,{type:'human',content:prompt},{resume:true});clearWake();}
+        check();
       }
-      if (deps.stateManager) await replayPendingTurns(deps.stateManager, poolKey, (message, submit) => runtime.send(poolKey, message, submit));
+      if (deps.stateManager) await replayPendingTurns(deps.stateManager, poolKey, (message, submit) => {check();return runtime.send(poolKey,message,{...submit,recovery:ticket});},ticket);
+      check();
       deps.stateManager?.updateSession(poolKey, { shutdownInterruptedAt: undefined, lastActivity: Date.now() });
       deps.stateManager?.flush();
     } catch (err) {
       console.error({ ts: new Date().toISOString(), level: 'error', agent: agent.id, msg: 'TG notifyResumed failed', poolKey, error: String(err) });
-      await bot.api.sendMessage(Number(chatId), '⚠️ Relay 已恢复，但自动恢复刚才请求失败。请重发上一条消息。').catch(() => {});
+      if(current())await bot.api.sendMessage(Number(chatId), '⚠️ Relay 的本会话恢复尚未完成，原消息保留。其他会话可继续使用。').catch(() => {});
+      if(ticket)throw err;
     }
   }
 
@@ -2589,6 +2618,41 @@ function createSingleBot(
     bot.api.sendMessage(Number(chatId), msg).catch(() => {});
   });
 
+  function registerResumeTasks(run?:RecoveryTaskRunner):Promise<unknown>[]{
+      const work:Promise<unknown>[]=[];
+      registrationFailed=false;
+        if (!deps.stateManager) return work;
+        let users:ReturnType<typeof router.getAllUsers>;
+        try{users=router.getAllUsers();}catch(error){
+          registrationFailed=true;
+          console.error({ts:new Date().toISOString(),level:'error',agent:agent.id,msg:'Telegram recovery registration failed',error:String(error)});
+          return work;
+        }
+        // Register every conversation synchronously, before any recovery awaits.
+        for (const user of users) {
+          const chatId = user.chatId;
+          if (!chatId || !authorizedChatIds.has(chatId)) continue;
+          let poolKey:string|undefined;
+          try{
+            const resolved = router.resolveByBotAgent(agent.id, chatId);
+            if (!resolved) continue;
+            const routing = resolveInboundRoutingAgent(router, resolved.user.userId, resolved.agent, TELEGRAM_INBOUND_ROUTING);
+            poolKey = router.poolKey(resolved.user.userId, routing.id);
+            const key=poolKey;
+            work.push(run ? run(key,ticket=>notifyResumedSession(chatId,key,resolved,ticket),recoveryOwner)
+              : notifyResumedSession(chatId,key,resolved));
+          }catch(error){
+            console.error({ts:new Date().toISOString(),level:'error',agent:agent.id,userId:user.userId,poolKey,
+              msg:'Telegram recovery registration failed',error:String(error)});
+            if(poolKey&&run){
+              try{work.push(run(poolKey,async()=>{throw error;},recoveryOwner));}
+              catch{registrationFailed=true;}
+            }else registrationFailed=true;
+          }
+        }
+      return work;
+  }
+
   return {
     apiBot(): Bot { return bot; },
     async start(): Promise<void> {
@@ -2597,12 +2661,18 @@ function createSingleBot(
       });
       // Updates the last process acknowledged but did not hand over run
       // first, each behind its chat's resumed turns.
-      const replayed = replayTelegramIntake(lanes, intake, resumed, async update => {
+      const replayed = replayTelegramIntake(lanes, intake, record => {
+        const resolved=router.resolveByBotAgent(agent.id,record.lane);
+        if(!resolved||!runtime.waitForRecovery)return resumed;
+        const routing=resolveInboundRoutingAgent(router,resolved.user.userId,resolved.agent,TELEGRAM_INBOUND_ROUTING);
+        return registrationReady.then(()=>keyedResume?runtime.waitForRecovery!(router.poolKey(resolved.user.userId,routing.id)):resumed);
+      }, async update => {
         await bot.init();
         await bot.handleUpdate(update);
       });
       if (replayed > 0) console.log({ ts: new Date().toISOString(), level: 'info', agent: agent.id, msg: 'Replaying Telegram updates recorded before restart', count: replayed });
       active = true;
+      if(resumeRunner){keyedResume=true;const work=registerResumeTasks(resumeRunner);if(!registrationFailed){resumeRegistered();void Promise.allSettled(work).then(resumeDone);}}
       // Polling never waits for the menu, and restarts itself after a failure.
       polling = superviseTelegramPolling(bot, {
         onStart: () => {
@@ -2623,29 +2693,26 @@ function createSingleBot(
       pollingStarted = false;
       // Queued updates stay in the journal for the next process.
       intake.close();
+      resumeRegistered();
       resumeDone();
       for (const interval of typingIntervals.values()) clearInterval(interval);
       typingIntervals.clear();
       if (polling) polling.stop();
       else stopQuietly(bot);
     },
-    async notifyResumed(): Promise<void> {
-      try {
-        if (!deps.stateManager) return;
-        for (const user of router.getAllUsers()) {
-          const chatId = user.chatId;
-          if (!chatId || !authorizedChatIds.has(chatId)) continue;
-          const resolved = router.resolveByBotAgent(agent.id, chatId);
-          if (!resolved) continue;
-          const routing = resolveInboundRoutingAgent(router, resolved.user.userId, resolved.agent, TELEGRAM_INBOUND_ROUTING);
-          const poolKey = router.poolKey(resolved.user.userId, routing.id);
-          await notifyResumedSession(chatId, poolKey, resolved);
-        }
-      } finally {
-        resumeDone();
-      }
+    registerResumed(run:RecoveryTaskRunner):void{
+      keyedResume=true;
+      const work=registerResumeTasks(run);
+      if(!registrationFailed){resumeRegistered();void Promise.allSettled(work).then(()=>resumeDone());}
     },
-    async deliverInternalTurn(poolKey: string, prompt: string, expectNativeIds: string[], notice?: CollabTurnNotice, deliveryRef?: string): Promise<boolean> {
+    async notifyResumed(run?:RecoveryTaskRunner):Promise<void>{
+      keyedResume=Boolean(run);
+      const work=registerResumeTasks(run);
+      if(!registrationFailed)resumeRegistered();
+      await Promise.allSettled(work);
+      if(!registrationFailed)resumeDone();
+    },
+    async deliverInternalTurn(poolKey: string, prompt: string, expectNativeIds: string[], notice?: CollabTurnNotice, deliveryRef?: string, namedWi?: string): Promise<boolean> {
       if (!active || !deps.stateManager) return false;
       for (const user of router.getAllUsers()) {
         const chatId = user.chatId;
@@ -2667,8 +2734,8 @@ function createSingleBot(
         const codexThreadId = processCodexThreadId(proc);
         // Fenced: the runtime runs it only in the conversation it was routed to, checked where the
         // turn starts (internal-turn-fence.ts); the check above only spares a notice.
-        await runtime.send(poolKey, fencedInternalTurn({ type: 'human',
-          content: internalDeliveryPrompt(prompt, codexThreadId ? 'codex' : 'cc', codexThreadId ?? proc?.sessionId ?? '', process.env) },
+        await runtime.send(poolKey, fencedInternalTurn(namingRequestWi({ type: 'human',
+          content: internalDeliveryPrompt(prompt, codexThreadId ? 'codex' : 'cc', codexThreadId ?? proc?.sessionId ?? '', process.env) }, namedWi),
           expectNativeIds, deliveryRef));
         deps.stateManager.updateSession(poolKey, { lastActivity: Date.now() });
         return true;
@@ -2697,6 +2764,7 @@ export function createTelegramBots(deps: TelegramBotDeps): TelegramBotInstance {
   const running = new Map<string, TelegramBotInstance & { apiBot(): Bot }>();
   let reloadChain: Promise<unknown> = Promise.resolve();
   let resumePassed = false;
+  let resumeRunner:RecoveryTaskRunner|undefined;
 
   function snapshot(): Map<string, { agent: AgentConfig; authorizedChatIds: string[] }> {
     return new Map(router.getAllAgentBots().map(spec => [spec.agent.id, spec]));
@@ -2705,7 +2773,7 @@ export function createTelegramBots(deps: TelegramBotDeps): TelegramBotInstance {
   function reconcile(): Promise<{ added: string[]; removed: string[]; total: number }> {
     return reconcileTelegramClientRegistry(running, snapshot(), (id, spec) => {
       if (!spec.agent.botToken) throw new Error(`Agent "${id}" has no botToken`);
-      return createSingleBot(spec.agent, new Set(spec.authorizedChatIds), deps, resumePassed);
+      return createSingleBot(spec.agent, new Set(spec.authorizedChatIds), deps, resumePassed, resumeRunner);
     });
   }
 
@@ -2719,13 +2787,22 @@ export function createTelegramBots(deps: TelegramBotDeps): TelegramBotInstance {
       }
       running.clear();
     },
-    async notifyResumed(): Promise<void> {
-      resumePassed = true;
-      await Promise.all(Array.from(running.values()).map(inst => inst.notifyResumed()));
+    registerResumed(run:RecoveryTaskRunner):void {
+      resumeRunner=run;
+      resumePassed=true;
+      for(const [id,inst] of running){
+        try{inst.registerResumed(run);}catch(error){console.error({ts:new Date().toISOString(),level:'error',agent:id,
+          msg:'Telegram bot recovery registration failed',error:String(error)});}
+      }
     },
-    async deliverInternalTurn(poolKey: string, prompt: string, expectNativeIds: string[], notice?: CollabTurnNotice, deliveryRef?: string): Promise<boolean> {
+    async notifyResumed(run?: RecoveryTaskRunner): Promise<void> {
+      resumeRunner=run;
+      resumePassed = true;
+      await Promise.all(Array.from(running.values()).map(inst => inst.notifyResumed(run)));
+    },
+    async deliverInternalTurn(poolKey: string, prompt: string, expectNativeIds: string[], notice?: CollabTurnNotice, deliveryRef?: string, namedWi?: string): Promise<boolean> {
       for (const inst of running.values()) {
-        if (await inst.deliverInternalTurn(poolKey, prompt, expectNativeIds, notice, deliveryRef)) return true;
+        if (await inst.deliverInternalTurn(poolKey, prompt, expectNativeIds, notice, deliveryRef, namedWi)) return true;
       }
       return false;
     },

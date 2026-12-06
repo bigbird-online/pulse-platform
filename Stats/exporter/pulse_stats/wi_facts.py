@@ -85,6 +85,11 @@ def validate(document: object, now: datetime) -> Mapping[str, object]:
             raise WiFactsError("invalid summary")
         if item.get("closed_at") is not None:
             _instant(item["closed_at"])
+        # A child WorkItem names its parent (create_child); older cores omit the key.
+        parent = item.get("parent")
+        if parent is not None and (not isinstance(parent, str) or not _WI.fullmatch(parent)
+                                   or parent == item["id"]):
+            raise WiFactsError("invalid parent")
     if not isinstance(document.get("unavailable_items"), list):
         raise WiFactsError("coverage evidence required")
     return document
@@ -212,6 +217,7 @@ def in_flight(facts: Mapping[str, object], now: datetime) -> List[Dict[str, obje
             "circuit_broken": False,
             "blocked_reason": "stopped" if status == "blocked" else None,
             "owner": item["owner"],
+            "parent": item.get("parent"),
         }
         if item.get("profile") in {"lightweight", "standard"}:
             row["workflow_profile"] = item["profile"]

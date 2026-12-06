@@ -48,9 +48,10 @@ type Start=(request:AgentRolloverRequest)=>Promise<{retiredUnprepared?:true}|unk
  * is removed. A busy source waits for its turn to end.
  */
 export async function adoptAgentRolloverRequests(input:{dir:string;stateManager:StateManager;
-  runtime:Pick<CommandRuntime,'get'>;start:Start}):Promise<string[]>{
+  runtime:Pick<CommandRuntime,'get'>;start:Start;tenant?:string}):Promise<string[]>{
   const started:string[]=[];
   for(const request of readAgentRolloverRequests(input.dir)){
+    if(input.tenant&&request.tenant!==input.tenant)continue;
     const session=input.stateManager.getSession(request.tenant);
     if(!session)continue; // Another Relay, or not this host's conversation.
     const retire=()=>{try{unlinkSync(join(input.dir,request.ref+'.json'));}catch{/* already gone */}};
@@ -80,6 +81,7 @@ export async function adoptAgentRolloverRequests(input:{dir:string;stateManager:
     }catch(error){
       console.error({msg:'Agent rollover request retained',poolKey:request.tenant,
         code:error instanceof Error?error.message:'agent_rollover_unknown'});
+      if(input.tenant)throw error;
     }
   }
   return started;

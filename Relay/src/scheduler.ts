@@ -6,7 +6,6 @@ import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync, existsSync, statSync, realpathSync } from 'node:fs';
 import { resolve, isAbsolute, relative, join as pathJoin } from 'node:path';
 import { schedule as cronSchedule, validate as cronValidate } from 'node-cron';
-import type { ScheduledTask } from 'node-cron';
 import type { Bot } from 'grammy';
 import type { DeliveryReceipt, ScheduledJob, JobResult, JobRunObservation, JobTriggerSource, JobTriggerStatus, Scheduler, RuntimeId } from './types.js';
 import { createJobStore, mergeCronJobsState, resolveCronJobsStatePath, type JobStore } from './job-store.js';
@@ -19,6 +18,7 @@ import {
   type FeishuMessageClient,
 } from './delivery.js';
 import {
+  attemptDiagnostics,
   createBatchRuntimeOrchestrator,
   createCcBatchRuntimeAdapter,
   createCcInteractiveBatchRuntimeAdapter,
@@ -28,13 +28,16 @@ import {
 } from './runtime.js';
 import { resolvePulseRuntimePriority } from './codex-defaults.js';
 import { createAgyBatchRuntimeAdapter } from './agy-batch-runtime.js';
-import { resolveComputeProfile } from './compute-profiles.js';
+import { REVIEW_COMPUTE_PROFILE, resolveComputeProfile } from './compute-profiles.js';
 import { sharedAccessPromptLines, standingAccessPromptLine } from './config-paths.js';
 import { standingAccessFor } from './standing-access.js';
 import { JobTerminalRegistry } from './job-terminal-registry.js';
-import { dueQuotaRetry, earliestResetAt, nextQuotaRetries } from './quota-retry.js';
+import { claimQuotaRetry, dueQuotaRetry, earliestResetAt, interruptedQuotaRetries, nextQuotaRetries } from './quota-retry.js';
 import { startObservation, finishObservation } from './job-run-observation.js';
+import type { WakeOutcome } from './collab-delivery.js';
+import { collabInboxActor } from './collab-ledger-watch.js';
 import { parseCollabBatch, startProgressNotice, type AgentDisplayName, type ProgressNotice } from './collab-progress-notice.js';
+import { redactRuntimeText } from './public-runtime-failure.js';
 
 // --- Constants ---
 
@@ -43,6 +46,10 @@ const DEFAULT_RUNTIME_COOLDOWN_MS = 5 * 60 * 1000;
 const DEFAULT_MISSED_RUN_RECONCILE_INTERVAL_MS = 60_000;
 const DEFAULT_MISSED_RUN_LOOKBACK_MS = 26 * 60 * 60 * 1000;
 const MIN_MISSED_RUN_RECONCILE_INTERVAL_MS = 1_000;
+/** setTimeout holds at most a signed 32-bit delay; a later instant is re-armed. */
+const MAX_TIMER_MS = 2 ** 30;
+/** A registered timer of either schedule kind. */
+interface ScheduleTask { stop(): unknown }
 const SCHEDULER_MAX_CONCURRENT_JOBS_ENV = 'RELAY_SCHEDULER_MAX_CONCURRENT_JOBS';
 const CRON_MODEL_LITERAL_FIELDS = ['ccModel', 'ccReasoningEffort', 'codexModel', 'codexReasoningEffort'] as const;
 
@@ -200,12 +207,88 @@ function cronExpressionMatches(expr: string, timeZone: string, date: Date): bool
 /** Upper bound of a job's `maxConcurrent`. */
 export const MAX_JOB_CONCURRENCY = 8;
 
+/**
+ * How many runs of the job may be in flight at once. A one-time job has one:
+ * while any run of it is in flight (an earlier definition's or moment's
+ * included), its moment does not start and waits for reconciliation, so a
+ * run's final receipt is only ever its own moment's. `maxConcurrent` is read
+ * as 1 for it.
+ */
+export function jobConcurrency(job: Pick<ScheduledJob, 'schedule' | 'maxConcurrent'>): number {
+  return job.schedule.at !== undefined ? 1 : (job.maxConcurrent ?? 1);
+}
+
+const ISO_INSTANT = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,3})?)?(?:Z|[+-](\d{2}):(\d{2}))$/;
+
+/**
+ * Whether the calendar has this day and the clock this minute. `Date.parse`
+ * and `Date.UTC` carry 02-30 into March and 24:00 into the next day; a
+ * one-time moment is checked here before any time zone or rounding applies.
+ */
+export function calendarMinute(year: number, month: number, day: number, hour: number, minute: number, second = 0): boolean {
+  if (month < 1 || month > 12 || day < 1 || hour > 23 || minute > 59 || second > 59) return false;
+  return day <= new Date(Date.UTC(year, month, 0)).getUTCDate();
+}
+
+/** A one-time `schedule.at`: an ISO-8601 instant on a real calendar day that names its own offset. */
+export function validScheduleAt(at: unknown): at is string {
+  if (typeof at !== 'string') return false;
+  const match = ISO_INSTANT.exec(at);
+  if (!match) return false;
+  const [year, month, day, hour, minute] = match.slice(1, 6).map(Number) as [number, number, number, number, number];
+  if (!calendarMinute(year, month, day, hour, minute, match[6] ? Number(match[6]) : 0)) return false;
+  if (match[7] !== undefined && (Number(match[7]) > 23 || Number(match[8]) > 59)) return false;
+  return Number.isFinite(Date.parse(at));
+}
+
+/**
+ * Why a definition's `schedule` cannot run, or undefined. The shape and field
+ * types come first, then the rule of its kind, whether the job is enabled or not:
+ * an object with a valid `tz` (if any) and exactly one of a cron `expr` string
+ * and a one-time `at`.
+ */
+export function scheduleProblem(schedule: unknown): string | undefined {
+  if (typeof schedule !== 'object' || schedule === null || Array.isArray(schedule)) return 'missing "schedule"';
+  const { expr, at, tz } = schedule as Record<string, unknown>;
+  if (tz !== undefined && !loadableScheduleZone(tz)) return 'an invalid "schedule.tz" (not a time zone Intl knows)';
+  if ((expr === undefined) === (at === undefined)) return 'a "schedule" without exactly one of "expr" and "at"';
+  if (at !== undefined) {
+    if (tz === undefined) return 'a one-time "schedule" without "tz"';
+    return validScheduleAt(at) ? undefined : 'an invalid "schedule.at" (an ISO instant on a real day, with Z or offset)';
+  }
+  return typeof expr === 'string' && expr.trim() && cronValidate(expr) ? undefined : 'an invalid cron expression';
+}
+
+/** The plan as one line of text: the cron expression, or `once <instant>`. */
+export function scheduleText(schedule: ScheduledJob['schedule']): string {
+  return schedule.at !== undefined ? `once ${schedule.at}` : schedule.expr;
+}
+
+/** A one-time job whose single run has been claimed; it never fires again. */
+export function onceSpent(job: ScheduledJob): boolean {
+  return job.schedule.at !== undefined && job._state?.onceFiredFor === job.schedule.at;
+}
+
+/**
+ * The run a one-time job owes now, under the rules of a missed cron slot: its
+ * instant has come, is later than the definition's activation floor, and is
+ * within the catch-up window. A spent job owes nothing.
+ */
+function findDueOnceRun(job: ScheduledJob, at: string, now: Date, registeredAt: Date, lookbackMs: number): Date | undefined {
+  const atMs = Date.parse(at);
+  if (!Number.isFinite(atMs) || onceSpent(job)) return undefined;
+  if (atMs > now.getTime() || atMs <= registeredAt.getTime() || atMs < now.getTime() - lookbackMs) return undefined;
+  return new Date(atMs);
+}
+
 export function findLatestDueRun(
   job: ScheduledJob,
   now: Date,
   registeredAt: Date,
   lookbackMs = DEFAULT_MISSED_RUN_LOOKBACK_MS,
 ): Date | undefined {
+  if (job.schedule.at !== undefined) return findDueOnceRun(job, job.schedule.at, now, registeredAt, lookbackMs);
+  const expr = job.schedule.expr;
   const lastRunAtMs = job._state?.lastRunAt ? Date.parse(job._state.lastRunAt) : NaN;
   // ``registeredAt`` is the activation floor for the *current job definition*.
   // A persisted lastRunAt belongs to an older definition after config reload;
@@ -221,7 +304,7 @@ export function findLatestDueRun(
   for (let ts = floorToMinute(new Date(searchStartMs)).getTime(); ts <= end.getTime(); ts += 60_000) {
     if (ts <= baselineMs) continue;
     const candidate = new Date(ts);
-    if (cronExpressionMatches(job.schedule.expr, job.schedule.tz, candidate)) {
+    if (cronExpressionMatches(expr, job.schedule.tz, candidate)) {
       latest = candidate;
     }
   }
@@ -229,7 +312,13 @@ export function findLatestDueRun(
   return latest;
 }
 
-function validTimeZone(tz: unknown): boolean {
+/**
+ * `schedule.tz` is written strictly and loaded leniently. Loading
+ * (`scheduleProblem`: cold start, hot reload, the strict candidate check) takes
+ * any zone Intl knows, as Relay always has, so an existing definition with
+ * `Asia/Kolkata`, `US/Eastern` or `PST` keeps loading with its run state.
+ */
+export function loadableScheduleZone(tz: unknown): tz is string {
   if (typeof tz !== 'string' || !tz.trim()) return false;
   try {
     new Intl.DateTimeFormat('en-US', { timeZone: tz });
@@ -237,6 +326,40 @@ function validTimeZone(tz: unknown): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * The zone a new registration or a new schedule may write (`pulse_jobs`,
+ * `relay-jobs add`): `UTC`, or an `Area/Location` name exactly as Intl writes
+ * it (`Asia/Shanghai`, `Etc/GMT-8`; this ICU writes `Asia/Calcutta` for India).
+ * Refused: a fixed offset (`+08:00`), a name without `/` (ICU's abbreviations
+ * such as `PST`, legacy `EST`, `GMT`), another casing (`us/eastern`) and an
+ * alias Intl writes another way (`US/Eastern`). Stats reads every name
+ * zoneinfo lists in its exact spelling, so a zone written here is one it reads.
+ */
+export function validScheduleZone(tz: unknown): tz is string {
+  return typeof tz === 'string' && canonicalScheduleZone(tz) === tz;
+}
+
+/** The spelling of `tz` a write takes: Intl's own name for the zone when it meets the rule, or undefined. */
+export function canonicalScheduleZone(tz: string): string | undefined {
+  if (!tz.trim() || /^[+-]/.test(tz)) return undefined;
+  let resolved: string;
+  try {
+    resolved = new Intl.DateTimeFormat('en-US', { timeZone: tz }).resolvedOptions().timeZone;
+  } catch {
+    return undefined;
+  }
+  return resolved === 'UTC' || /^[A-Za-z]+(?:\/[A-Za-z0-9_+-]+)+$/.test(resolved) ? resolved : undefined;
+}
+
+/** Why a write refuses `tz`, naming the spelling it takes when there is one; undefined when it is taken. */
+export function scheduleZoneProblem(tz: unknown): string | undefined {
+  if (validScheduleZone(tz)) return undefined;
+  const canonical = typeof tz === 'string' ? canonicalScheduleZone(tz) : undefined;
+  return 'schedule.tz must be an IANA time zone name in its canonical spelling, such as Asia/Shanghai'
+    + ' (UTC or Area/Location; not an offset, an abbreviation or another spelling)'
+    + (canonical ? `; write "${canonical}"` : '');
 }
 
 // --- loadJobs ---
@@ -303,12 +426,10 @@ export function loadJobs(
       continue;
     }
     seen.add(job.id);
-    if (job.schedule?.tz !== undefined && !validTimeZone(job.schedule.tz)) {
-      console.warn({ ts: new Date().toISOString(), level: 'warn', module: 'scheduler', msg: 'Job has an invalid "schedule.tz", skipping', id: job.id });
-      continue;
-    }
-    if (!job.schedule?.expr) {
-      console.warn({ ts: new Date().toISOString(), level: 'warn', module: 'scheduler', msg: 'Job missing "schedule.expr", skipping', id: job.id });
+    const scheduleError = scheduleProblem(job.schedule);
+    if (scheduleError) {
+      if (options.strict) throw new Error(`Job "${job.id}" has ${scheduleError}`);
+      console.warn({ ts: new Date().toISOString(), level: 'warn', module: 'scheduler', msg: `Job has ${scheduleError}, skipping`, id: job.id });
       continue;
     }
     if (Object.prototype.hasOwnProperty.call(job, 'prompt')) {
@@ -378,6 +499,10 @@ export function loadJobs(
       console.warn({ ts: new Date().toISOString(), level: 'warn', module: 'scheduler', msg: 'Job has invalid "maxConcurrent", skipping', id: job.id });
       continue;
     }
+    if (job.schedule!.at !== undefined && (job.maxConcurrent ?? 1) > 1) {
+      console.warn({ ts: new Date().toISOString(), level: 'warn', module: 'scheduler', id: job.id,
+        msg: 'one-time job runs one run at a time; its "maxConcurrent" is read as 1' });
+    }
     if (job.runtimeStrict !== undefined && typeof job.runtimeStrict !== 'boolean') {
       console.warn({ ts: new Date().toISOString(), level: 'warn', module: 'scheduler', msg: 'Job has invalid "runtimeStrict", skipping', id: job.id });
       continue;
@@ -400,8 +525,12 @@ export function loadJobs(
       console.warn({ ts: new Date().toISOString(), level: 'warn', module: 'scheduler', msg: 'Job uses a retired Harness CLI mode, skipping', id: job.id });
       continue;
     }
-    if (options.strict && !cronValidate(job.schedule.expr)) {
-      throw new Error(`Job "${job.id}" has an invalid cron expression`);
+    // A one-time job runs only at its moment: an event trigger (the collaboration
+    // inbox gate, which the ledger watch runs on new contracts) would run it at others.
+    if (job.schedule!.at !== undefined && collabInboxActor(job as ScheduledJob)) {
+      if (options.strict) throw new Error(`Job "${job.id}" has a one-time schedule and an event trigger`);
+      console.warn({ ts: new Date().toISOString(), level: 'warn', module: 'scheduler', msg: 'Job has a one-time schedule and an event trigger, skipping', id: job.id });
+      continue;
     }
     valid.push(job as ScheduledJob);
   }
@@ -757,7 +886,13 @@ async function detectsFailedPostRunVerification(
   return `post-run verify exited with code ${result.exitCode}${summary ? `: ${summary}` : ''}`;
 }
 
-type DeliveryCommandResult = { ok: boolean; skipped?: boolean; errorMessage?: string };
+type DeliveryCommandResult = {
+  ok: boolean;
+  skipped?: boolean;
+  errorMessage?: string;
+  /** The separately sent Feishu template caption's own result, when one was sent. */
+  captionStatus?: 'sent' | 'failed';
+};
 
 function findDeliverySkipMarker(job: ScheduledJob, output: string): string | undefined {
   // Whole-line match only: a skip marker fires only when it occupies a line by
@@ -909,7 +1044,12 @@ async function deliverFeishuDocument(
     return { ok: false, errorMessage };
   }
 
-  // Optional caption — sent as a separate Feishu text message (file msg carries no caption).
+  // The template caption goes as a separate Feishu text (a file message carries
+  // none). Document and captions are one delivery, as on Telegram: every
+  // configured text is still tried, any that is not sent fails the delivery,
+  // and the template caption's own result is kept on the run.
+  let captionStatus: DeliveryCommandResult['captionStatus'];
+  const failures: string[] = [];
   if (job.delivery.caption) {
     const caption = expandDeliveryTemplate(job.delivery.caption, job);
     const captionReceipt = await deliverFeishuTextRequest({
@@ -920,8 +1060,11 @@ async function deliverFeishuDocument(
       payload: { kind: 'text', text: caption },
     }, client);
     if (captionReceipt.status !== 'sent') {
-      // Caption is best-effort; the file already landed, so don't fail the whole delivery.
-      console.warn({ ts: new Date().toISOString(), level: 'warn', module: 'scheduler', job: job.id, msg: 'Feishu document caption delivery failed (file already sent)', error: captionReceipt.error });
+      failures.push(`feishu_document caption delivery failed (document already sent): ${captionReceipt.error ?? 'unknown error'}`);
+      console.error({ ts: new Date().toISOString(), level: 'error', module: 'scheduler', job: job.id, msg: 'Feishu document caption delivery failed', receiptId: captionReceipt.id, error: captionReceipt.error, documentPath });
+      captionStatus = 'failed';
+    } else {
+      captionStatus = 'sent';
     }
   }
 
@@ -934,14 +1077,14 @@ async function deliverFeishuDocument(
       payload: { kind: 'text', text: captionFile.text },
     }, client);
     if (textReceipt.status !== 'sent') {
-      const errorMessage = `feishu_document captionPath delivery failed (document already sent): ${textReceipt.error ?? 'unknown error'}`;
+      failures.push(`feishu_document captionPath delivery failed (document already sent): ${textReceipt.error ?? 'unknown error'}`);
       console.error({ ts: new Date().toISOString(), level: 'error', module: 'scheduler', job: job.id, msg: 'Feishu captionPath delivery failed', receiptId: textReceipt.id, error: textReceipt.error, documentPath });
-      return { ok: false, errorMessage };
     }
   }
+  if (failures.length > 0) return { ok: false, errorMessage: failures.join('; '), captionStatus };
 
   console.log({ ts: new Date().toISOString(), level: 'info', module: 'scheduler', job: job.id, msg: 'Delivered document to Feishu', openId, documentPath, receiptId: receipt.id });
-  return { ok: true };
+  return { ok: true, captionStatus };
 }
 
 /** A convergent job alerts only after this many consecutive failed runs... */
@@ -1120,19 +1263,22 @@ export function readInjectFile(job: ScheduledJob, injectPath: string): string {
 /** Gate markers of a wake job (`collab-inbox-gate.py wake`). */
 export const WAKE_DELIVERED = 'WAKE_DELIVERED';
 export const WAKE_NOT_DELIVERED = 'WAKE_NOT_DELIVERED';
+export const WAKE_UNKNOWN = 'WAKE_UNKNOWN';
+/** How long a wake run waits for Relay to confirm the turn started or was refused. */
+export const WAKE_CONFIRM_MS = 2 * 60 * 1000;
+/** After that, how long a refusal still reminds the human (Relay's own wait for a busy conversation). */
+export const WAKE_LATE_REFUSAL_MS = 2 * 60 * 60 * 1000;
 
-/**
- * The end of a wake run: the gate either handed the prompt to the holding
- * conversation, or found none here, in which case the owner's human gets one
- * reminder through the job's delivery target. Neither starts a batch session.
- */
-async function finishWake(job: ScheduledJob, runId: string, output: string, durationMs: number,
-  bot: Bot | null, feishuClient: FeishuMessageClient | null): Promise<JobResult> {
-  const base = { jobId: job.id, runId, status: 'ok' as const, executionStatus: 'ok' as const, output, durationMs, skipped: true };
-  if (output.startsWith(WAKE_DELIVERED)) return { ...base, deliveryStatus: 'skipped', reasonCode: 'wake_delivered' };
-  if (!output.startsWith(WAKE_NOT_DELIVERED)) throw new Error(`wake gate marker missing: ${output.slice(0, 200)}`);
-  const reason = output.slice(WAKE_NOT_DELIVERED.length).trim() || 'not_hosted';
-  const text = `⏰ 定时唤醒未送达：${job.name}（${job.id}）要唤醒 WI ${job.wake!.workItemId} 的会话，但这台 Relay 上没有会话握着它（${reason}）。请在对话里继续这件 WI，或用 /wi continue ${job.wake!.workItemId} 接回。`;
+/** The outcome of the wake a scheduler run sent, by its run ID (collab-delivery.ts `wakeOutcome`). */
+export type WakeOutcomeReader = (runId: string, waitMs: number) => Promise<WakeOutcome>;
+
+/** One reminder to the owner's human that a wake did not reach the WI's session; true when sent. */
+async function remindWakeNotDelivered(job: ScheduledJob, reason: string, bot: Bot | null,
+  feishuClient: FeishuMessageClient | null): Promise<boolean> {
+  const why = reason === 'turn_refused'
+    ? '握着它的会话没有接下这一轮（会话已换或启动失败）'
+    : `这台 Relay 上没有会话握着它（${reason}）`;
+  const text = `⏰ 定时唤醒未送达：${job.name}（${job.id}）要唤醒 WI ${job.wake!.workItemId} 的会话，但${why}。请在对话里继续这件 WI，或用 /wi continue ${job.wake!.workItemId} 接回。`;
   const at = Date.now();
   let sent = false;
   if (job.delivery.feishuOpenId && feishuClient) {
@@ -1146,7 +1292,57 @@ async function finishWake(job: ScheduledJob, runId: string, output: string, dura
       payload: { kind: 'text', text } }, bot)).status === 'sent' || sent;
   }
   console.log({ ts: new Date().toISOString(), level: 'warn', module: 'scheduler', job: job.id, msg: 'wake not delivered', reason, reminded: sent });
-  return { ...base, deliveryStatus: sent ? 'sent' : 'failed', reasonCode: 'wake_not_delivered' };
+  return sent;
+}
+
+/**
+ * The end of a wake run; none starts a batch session. The gate's `WAKE_DELIVERED accepted|queued`
+ * only says Relay took the wake, and `WAKE_UNKNOWN` that Relay did not answer in time: the run then
+ * asks Relay for the outcome of the wake it sent (same run ID) and waits up to WAKE_CONFIRM_MS.
+ * Started there is `wake_delivered`; refused there, or `WAKE_NOT_DELIVERED` from the gate, is
+ * `wake_not_delivered` with one reminder through the job's delivery target; not settled in time,
+ * or unknown to Relay, is `wake_unknown` without a reminder, unless a refusal follows within
+ * WAKE_LATE_REFUSAL_MS (that reminder is logged, the receipt stays). `WAKE_DELIVERED duplicate`
+ * is a wake of this job and minute Relay already recorded as started.
+ */
+async function finishWake(job: ScheduledJob, runId: string, output: string, startedAt: number,
+  bot: Bot | null, feishuClient: FeishuMessageClient | null, wakeOutcome?: WakeOutcomeReader): Promise<JobResult> {
+  const result = await wakeResult(job, runId, output, bot, feishuClient, wakeOutcome);
+  // The run ends once the outcome is confirmed and any reminder sent, not when the gate returned.
+  const durationMs = Date.now() - startedAt;
+  console.log({ ts: new Date().toISOString(), level: 'info', module: 'scheduler', job: job.id, runId, msg: 'job finished',
+    status: 'ok', executionStatus: 'ok', deliveryStatus: result.deliveryStatus, reasonCode: result.reasonCode,
+    gateStatus: 'skip', durationMs, runtime: 'none' });
+  return { ...result, durationMs };
+}
+
+async function wakeResult(job: ScheduledJob, runId: string, output: string, bot: Bot | null,
+  feishuClient: FeishuMessageClient | null, wakeOutcome?: WakeOutcomeReader): Promise<Omit<JobResult, 'durationMs'>> {
+  const base = { jobId: job.id, runId, status: 'ok' as const, executionStatus: 'ok' as const, output, skipped: true };
+  const delivered = { ...base, deliveryStatus: 'skipped' as const, reasonCode: 'wake_delivered' };
+  const unknown = { ...base, deliveryStatus: 'skipped' as const, reasonCode: 'wake_unknown' };
+  const notDelivered = async (reason: string) => {
+    const sent = await remindWakeNotDelivered(job, reason, bot, feishuClient);
+    return { ...base, deliveryStatus: sent ? 'sent' as const : 'failed' as const, reasonCode: 'wake_not_delivered' };
+  };
+  const status = output.startsWith(WAKE_DELIVERED) ? output.slice(WAKE_DELIVERED.length).trim() : undefined;
+  if (status !== undefined && status !== 'accepted' && status !== 'queued') return delivered;
+  if (status === undefined && !output.startsWith(WAKE_UNKNOWN)) {
+    if (!output.startsWith(WAKE_NOT_DELIVERED)) throw new Error(`wake gate marker missing: ${output.slice(0, 200)}`);
+    return notDelivered(output.slice(WAKE_NOT_DELIVERED.length).trim() || 'not_hosted');
+  }
+  const outcome = wakeOutcome ? await wakeOutcome(runId, WAKE_CONFIRM_MS) : 'untracked';
+  if (outcome === 'consumed') return delivered;
+  if (outcome === 'refused') return notDelivered('turn_refused');
+  if (outcome === 'pending') {
+    void wakeOutcome!(runId, WAKE_LATE_REFUSAL_MS).then(late => late === 'refused'
+      ? remindWakeNotDelivered(job, 'turn_refused', bot, feishuClient) : undefined).catch(error =>
+      console.error({ ts: new Date().toISOString(), level: 'error', module: 'scheduler', job: job.id, runId,
+        msg: 'late wake reminder failed', error: String(error) }));
+  }
+  console.log({ ts: new Date().toISOString(), level: 'warn', module: 'scheduler', job: job.id, runId,
+    msg: 'wake outcome unknown: Relay did not confirm that the turn started', gate: output.slice(0, 200), outcome });
+  return unknown;
 }
 
 // --- executeJob ---
@@ -1163,6 +1359,7 @@ async function executeJob(
   displayName?: AgentDisplayName,
   stateHolder: () => ScheduledJob = () => job,
   settle: (result: JobResult) => JobResult = (result) => result,
+  wakeOutcome?: WakeOutcomeReader,
 ): Promise<JobResult> {
   const terminalRun = terminalRegistry.startRun(job.id, job.owner);
   const runId = terminalRun.runId;
@@ -1210,7 +1407,13 @@ async function executeJob(
       const gate = job.agent.gate;
       const gateTimeoutMs = (gate.timeout ?? 30) * 1000;
       const skipExitCode = gate.skipExitCode ?? 3;
-      const gateResult = await runCommand(gate.command, gate.args ?? [], gateTimeoutMs);
+      // The run's identity lets a gate stamp what it writes, so readers can bind it to this round.
+      const gateResult = await runCommand(gate.command, gate.args ?? [], gateTimeoutMs, {
+        ...process.env,
+        RELAY_JOB_ID: job.id,
+        RELAY_JOB_RUN_ID: runId,
+        RELAY_JOB_STARTED_AT: new Date(startedAt).toISOString(),
+      });
       if (gateResult.timedOut) {
         throw new Error(`pre-LLM gate timed out after ${gateTimeoutMs}ms`);
       }
@@ -1222,6 +1425,12 @@ async function executeJob(
         }
         if (gate.skipOutput !== undefined && output !== gate.skipOutput.trim()) {
           throw new Error(`pre-LLM gate skip marker mismatch: ${output.slice(0, 200)}`);
+        }
+        if (job.wake) {
+          // The gate only handed the wake over; the run finishes once its outcome is confirmed.
+          console.log({ ts: new Date().toISOString(), level: 'info', module: 'scheduler', job: job.id, runId,
+            msg: 'wake gate finished', gateStatus: 'skip', gateDurationMs: durationMs });
+          return await finishWake(job, runId, output, startedAt, bot, feishuClient, wakeOutcome);
         }
         console.log({
           ts: new Date().toISOString(),
@@ -1236,7 +1445,6 @@ async function executeJob(
           durationMs,
           runtime: 'none',
         });
-        if (job.wake) return await finishWake(job, runId, output, durationMs, bot, feishuClient);
         return {
           jobId: job.id,
           runId,
@@ -1307,6 +1515,9 @@ async function executeJob(
           // adjudications; the nested entrypoint resolves it again from the
           // catalog and fails closed if it cannot do so.
           PULSE_PARENT_COMPUTE_PROFILE: job.agent.computeProfile ?? 'platform_default',
+          // Review jobs read PR heads in the shared blob:none checkout; a lazy
+          // fetch there re-downloads every commit and tree, so a missing object fails.
+          ...(job.agent.computeProfile === REVIEW_COMPUTE_PROFILE ? { GIT_NO_LAZY_FETCH: '1' } : {}),
         },
         nativeSession: { jobId: job.id, owner: job.owner, runId, jobName: job.name,
           startedAt: new Date(startedAt).toISOString(), ...(job.wi ? { wi: job.wi } : {}) },
@@ -1382,8 +1593,9 @@ async function executeJob(
         msg: 'batch runtime non-zero exit',
         runtime,
         exitCode,
-        stderr: clipStderr(stderr),
-        stdout: stdout.slice(0, 500),
+        // Runtime output may carry credentials or auth links: redact it whole, then bound it.
+        stderr: clipStderr(redactRuntimeText(stderr)),
+        stdout: redactRuntimeText(stdout).slice(0, 500),
       });
     }
 
@@ -1395,7 +1607,8 @@ async function executeJob(
     const quotaResetAt = status === 'ok' ? undefined
       : earliestResetAt([
         ...(runtimeResult.failedAttempts ?? []).map((attempt) => ({ output: attempt.output, endedAt: new Date(attempt.endedAt) })),
-        { output: `${stdout}\n${stderr ?? ''}`, endedAt: new Date(startedAt + durationMs) },
+        // A run that exited 0 failed only a post-run check; what it wrote is work, not a diagnosis.
+        ...(exitCode !== 0 ? [{ output: attemptDiagnostics(runtimeResult), endedAt: new Date(startedAt + durationMs) }] : []),
       ])?.toISOString();
     let result: JobResult = {
       jobId: job.id,
@@ -1456,6 +1669,7 @@ async function executeJob(
     if (executionStatus === 'ok' && job.delivery.mode === 'feishu_document') {
       if (deliveryEnabled && feishuClient) {
         const delivery = await deliverFeishuDocument(job, result, feishuClient);
+        if (delivery.captionStatus) result = { ...result, captionStatus: delivery.captionStatus };
         if (!delivery.ok) {
           deliveryStatus = 'failed';
           status = 'error';
@@ -1558,7 +1772,7 @@ async function executeJob(
     if (status !== 'ok') {
       logEntry.exitCode = runtimeResult.exitCode;
       if (errorMessage) logEntry.errorMessage = errorMessage;
-      const stderrHead = clipStderr(runtimeResult.stderr ?? '');
+      const stderrHead = clipStderr(redactRuntimeText(runtimeResult.stderr ?? ''));
       if (stderrHead) logEntry.stderrHead = stderrHead;
     }
     // The run's state, its retry and whether it counts as failed are decided in
@@ -1621,6 +1835,12 @@ export interface SchedulerOptions {
   registerCronTasks?: boolean;
   /** false for CLI/manual runs that should reuse execution semantics without TG delivery */
   deliveryEnabled?: boolean;
+  /**
+   * false for a runner beside the resident Relay (`relay-jobs run --local`): it
+   * reads the run state and never writes it, so the resident scheduler stays
+   * the state file's only writer (`createJobStore`).
+   */
+  ownsRunState?: boolean;
   /** false for controlled tests/manual runners that must not auto-catch missed scheduled runs */
   reconcileMissedRuns?: boolean;
   /** How often Relay checks for node-cron-silent missed runs. */
@@ -1633,10 +1853,14 @@ export interface SchedulerOptions {
   admitScheduledRun?: () => boolean;
   /** Display name of a Harness actor for collaboration progress notices. */
   agentDisplayName?: AgentDisplayName;
+  /** Outcome of the wake a run sent (Relay's collaboration delivery); without it a taken wake is `wake_unknown`. */
+  wakeOutcome?: WakeOutcomeReader;
   /** Whether the owner Agent has `ccWriteBoundary`: its CC runs write only inside the workspace. */
   ccWriteBoundaryFor?: (owner: string) => boolean;
   /** The owner Agent's `commitRepos` and `allowedDomains` for its bounded CC runs. */
   ccRepoAccessFor?: (owner: string) => import('./cc-write-boundary.js').CcRepoAccess | undefined;
+  /** The owner Agent's `ccPrompt`, applied to its scheduled CC runs; undefined keeps CC's default prompt. */
+  ccPromptFor?: (owner: string) => import('./cc-session-settings.js').CcPromptOptions | undefined;
   /** Whether the owner Agent runs as the Relay host account (agent-isolation.ts); absent is unknown. */
   ownerIsolationFor?: (owner: string) => import('./agent-isolation.js').OwnerIsolation;
   /** The session WI MCP Relay's CC conversations get; every scheduled CC run gets it too. */
@@ -1689,8 +1913,8 @@ export function createScheduler(
   configPath: string,
   options: SchedulerOptions = {},
 ): Scheduler {
-  const taskMap = new Map<string, ScheduledTask>();
-  // Active claims per job, at most the job's `maxConcurrent` (default 1).
+  const taskMap = new Map<string, ScheduleTask>();
+  // Active claims per job, at most `jobConcurrency(job)`.
   const runningMap = new Map<string, number>();
   // Observations of the job's active runs in start order; `currentRun` is the latest.
   const liveRuns = new Map<string, JobRunObservation[]>();
@@ -1710,6 +1934,7 @@ export function createScheduler(
   const currentNode = options.currentNode;
   const registerCronTasksEnabled = options.registerCronTasks ?? true;
   const deliveryEnabled = options.deliveryEnabled ?? true;
+  const ownsRunState = options.ownsRunState ?? true;
   const reconcileMissedRunsEnabled = options.reconcileMissedRuns ?? true;
   const terminalRegistry = options.terminalRegistry ?? new JobTerminalRegistry();
   const missedRunReconcileIntervalMs = options.missedRunReconcileIntervalMs
@@ -1789,6 +2014,23 @@ export function createScheduler(
       }
     }
     return jobs.filter(job => job.runNode === currentNode);
+  }
+
+  /**
+   * The jobs this scheduler registers. Without missed-run reconciliation a
+   * one-time moment its timer could not start (maintenance barrier, a run
+   * still active, a restart across it) would be lost, so such a scheduler
+   * loads no one-time job.
+   */
+  function schedulableJobs(jobs: ScheduledJob[]): ScheduledJob[] {
+    const local = localJobs(jobs);
+    if (reconcileMissedRunsEnabled) return local;
+    return local.filter(job => {
+      if (job.schedule.at === undefined) return true;
+      console.warn({ ts: new Date().toISOString(), level: 'warn', module: 'scheduler', job: job.id,
+        msg: 'one-time job not loaded: missed-run reconciliation is off' });
+      return false;
+    });
   }
 
   /**
@@ -1905,7 +2147,7 @@ export function createScheduler(
   }
 
   function atCapacity(job: ScheduledJob): boolean {
-    return (runningMap.get(job.id) ?? 0) >= (job.maxConcurrent ?? 1);
+    return (runningMap.get(job.id) ?? 0) >= jobConcurrency(job);
   }
 
   /**
@@ -1920,7 +2162,7 @@ export function createScheduler(
       return null;
     }
     if (atCapacity(job)) {
-      console.warn({ ts: new Date().toISOString(), level: 'warn', module: 'scheduler', job: job.id, msg: 'previous run still active, skipping', active: runningMap.get(job.id), limit: job.maxConcurrent ?? 1 });
+      console.warn({ ts: new Date().toISOString(), level: 'warn', module: 'scheduler', job: job.id, msg: 'previous run still active, skipping', active: runningMap.get(job.id), limit: jobConcurrency(job) });
       return null;
     }
     runningMap.set(job.id, (runningMap.get(job.id) ?? 0) + 1);
@@ -1940,7 +2182,7 @@ export function createScheduler(
   ): Promise<JobResult> {
     let releaseCapacity: (() => void) | undefined;
     let releaseWorkspace: (() => void) | undefined;
-    const observation = startObservation(job, scheduledFor);
+    const observation = startObservation(job, scheduledFor, source);
     // The run as executeJob recorded it, once it has.
     let settled: JobResult | undefined;
     liveRuns.set(job.id, [...(liveRuns.get(job.id) ?? []), observation]);
@@ -1954,7 +2196,7 @@ export function createScheduler(
       // Runs of a job allowed to overlap itself are independent of the
       // workspace, or the queue would serialize them again; a job that only
       // reads its workspace never makes the workspace's other jobs wait.
-      if ((job.maxConcurrent ?? 1) === 1 && job.sharedWorkspace !== true) {
+      if (jobConcurrency(job) === 1 && job.sharedWorkspace !== true) {
         releaseWorkspace = await acquireWorkspace(job.agent.workspace, job.id);
       }
       observation.phase = 'running';
@@ -1967,6 +2209,7 @@ export function createScheduler(
         (input, preference) => runtimeOrchestrator.run({ ...input,
           ccWriteBoundary: options.ccWriteBoundaryFor?.(job.owner) === true,
           ccRepoAccess: options.ccRepoAccessFor?.(job.owner),
+          ccPrompt: options.ccPromptFor?.(job.owner),
           ownerIsolation: options.ownerIsolationFor?.(job.owner) ?? 'unknown' }, preference),
         deliveryEnabled,
         deliveryFeishuClient,
@@ -1982,6 +2225,7 @@ export function createScheduler(
         () => jobStore?.getJob(job.id) ?? job,
         // A run is recorded once; a crash after that keeps the first record.
         (finished) => (settled ??= recordJobRunState(job, finished, observation)),
+        options.wakeOutcome,
       );
       if (!settled) return recordJobRunState(job, result, observation);
       // The alert may have marked the streak alerted after the record.
@@ -2005,6 +2249,24 @@ export function createScheduler(
   function triggerScheduledJob(job: ScheduledJob, source: 'cron' | 'reconcile', scheduledFor?: Date): void {
     const release = claimJob(job);
     if (!release) return;
+    // A run that may start only once is claimed on disk before it starts: a
+    // one-time job's moment (`onceFiredFor`) and a subscription-limit retry
+    // (`startedAttempt`). A crash, restart or late timer after this write finds
+    // the claim; a failed write starts nothing and leaves the run to
+    // reconciliation.
+    const prior = job._state;
+    const once = job.schedule.at !== undefined && prior?.onceFiredFor !== job.schedule.at ? job.schedule.at : undefined;
+    const retries = scheduledFor && claimQuotaRetry(prior?.quotaRetries, scheduledFor.toISOString(), prior ?? {}, new Date());
+    if (once || retries) {
+      job._state = { ...(prior ?? { consecutiveErrors: 0 }), ...(once ? { onceFiredFor: once } : {}),
+        ...(retries ? { quotaRetries: retries } : {}) };
+      if (!jobStore?.persistRunStateNow()) {
+        job._state = prior;
+        release();
+        console.error({ ts: new Date().toISOString(), level: 'error', module: 'scheduler', job: job.id, msg: 'run not started: its claim was not durable', scheduledFor: scheduledFor?.toISOString() });
+        return;
+      }
+    }
 
     if (source === 'reconcile') {
       console.warn({
@@ -2117,20 +2379,45 @@ export function createScheduler(
     return { floor, stateChanged: true };
   }
 
+  /**
+   * The timer of one job: node-cron for an expression, one timeout for a
+   * one-time moment still ahead. Like a cron callback it only triggers; a
+   * claim the barrier or capacity refuses is left to reconciliation, and a
+   * moment already past at registration gets no timer.
+   */
+  function scheduleTask(job: ScheduledJob): ScheduleTask {
+    if (job.schedule.at === undefined) {
+      return cronSchedule(job.schedule.expr, () => { triggerScheduledJob(job, 'cron'); }, { timezone: job.schedule.tz });
+    }
+    const at = new Date(job.schedule.at);
+    let timer: NodeJS.Timeout | undefined;
+    const arm = (): void => {
+      const wait = at.getTime() - Date.now();
+      if (wait > MAX_TIMER_MS) { timer = setTimeout(arm, MAX_TIMER_MS); timer.unref?.(); return; }
+      timer = setTimeout(() => {
+        timer = undefined;
+        // The wall clock decides, not the timer: still early, it waits again;
+        // otherwise the activation, window and claim checks are the ones
+        // reconciliation applies (a claimed moment is spent).
+        const now = new Date();
+        if (at.getTime() > now.getTime()) { arm(); return; }
+        const floor = registeredAtMap.get(job.id);
+        const due = floor && findLatestDueRun(job, now, floor, missedRunLookbackMs);
+        if (due) triggerScheduledJob(job, 'cron', due);
+      }, Math.max(0, wait));
+      timer.unref?.();
+    };
+    if (at.getTime() > Date.now() && !onceSpent(job)) arm();
+    return { stop: () => { if (timer) clearTimeout(timer); timer = undefined; } };
+  }
+
   function registerCronTask(job: ScheduledJob, activationFloor: Date): void {
     // reload must not erase a running or globally queued claim. Otherwise the
     // restart guard goes falsely green and a duplicate trigger can start.
     if (!runningMap.has(job.id)) runningMap.set(job.id, 0);
     registeredAtMap.set(job.id, activationFloor);
-    const task = cronSchedule(
-      job.schedule.expr,
-      () => {
-        triggerScheduledJob(job, 'cron');
-      },
-      { timezone: job.schedule.tz },
-    );
-    taskMap.set(job.id, task);
-    console.log({ ts: new Date().toISOString(), level: 'info', module: 'scheduler', job: job.id, msg: 'registered cron', expr: job.schedule.expr, tz: job.schedule.tz });
+    taskMap.set(job.id, scheduleTask(job));
+    console.log({ ts: new Date().toISOString(), level: 'info', module: 'scheduler', job: job.id, msg: 'registered cron', expr: scheduleText(job.schedule), tz: job.schedule.tz });
   }
 
   /**
@@ -2139,8 +2426,8 @@ export function createScheduler(
    * rejects) stops the ones already built and leaves the live set untouched.
    */
   function buildRegistrations(jobs: ScheduledJob[], activatedAt: Date):
-    { tasks: Map<string, ScheduledTask>; floors: Map<string, Date> } {
-    const tasks = new Map<string, ScheduledTask>();
+    { tasks: Map<string, ScheduleTask>; floors: Map<string, Date> } {
+    const tasks = new Map<string, ScheduleTask>();
     const floors = new Map<string, Date>();
     try {
       for (const job of jobs) {
@@ -2149,9 +2436,7 @@ export function createScheduler(
         const activation = activationFloorForDefinition(job, activatedAt);
         if (!job.enabled) continue;
         floors.set(job.id, activation.floor);
-        tasks.set(job.id, cronSchedule(job.schedule.expr, () => {
-          triggerScheduledJob(job, 'cron');
-        }, { timezone: job.schedule.tz }));
+        tasks.set(job.id, scheduleTask(job));
       }
     } catch (err) {
       for (const task of tasks.values()) {
@@ -2170,14 +2455,35 @@ export function createScheduler(
       if (!runningMap.has(job.id)) runningMap.set(job.id, 0);
       registeredAtMap.set(job.id, built.floors.get(job.id)!);
       taskMap.set(job.id, task);
-      console.log({ ts: new Date().toISOString(), level: 'info', module: 'scheduler', job: job.id, msg: 'registered cron', expr: job.schedule.expr, tz: job.schedule.tz });
+      console.log({ ts: new Date().toISOString(), level: 'info', module: 'scheduler', job: job.id, msg: 'registered cron', expr: scheduleText(job.schedule), tz: job.schedule.tz });
     }
+  }
+
+  /**
+   * A retry the previous process started and never finished is spent: it is
+   * dropped, and the slot's receipts stop saying it will run again
+   * (`deferred` false), so the slot reads as the failure it is.
+   */
+  function settleInterruptedRetries(job: ScheduledJob): void {
+    const state = job._state;
+    const interrupted = interruptedQuotaRetries(state?.quotaRetries);
+    if (!state || !interrupted.length) return;
+    const spent = (run: JobRunObservation): boolean => interrupted.some(item =>
+      item.scheduledFor === run.scheduledFor && item.definitionHash === run.definitionHash);
+    const settle = (run: JobRunObservation): JobRunObservation => run.deferred && spent(run) ? { ...run, deferred: false } : run;
+    const remaining = state.quotaRetries!.filter(item => !interrupted.includes(item));
+    job._state = { ...state, quotaRetries: remaining.length ? remaining : undefined,
+      lastResult: state.lastResult && settle(state.lastResult), unresolvedResults: state.unresolvedResults?.map(settle) };
+    console.warn({ ts: new Date().toISOString(), level: 'warn', module: 'scheduler', job: job.id,
+      msg: 'subscription-limit retry was interrupted by a restart; not started again', slots: interrupted.map(item => item.scheduledFor) });
   }
 
   function start(): void {
     const statePath = resolveCronJobsStatePath(configPath);
-    const jobs = localJobs(loadJobs(configPath, statePath));
-    jobStore = createJobStore(jobs, configPath, statePath);
+    const jobs = schedulableJobs(loadJobs(configPath, statePath));
+    // Only a resident scheduler owns the retries it started; a manual runner leaves them alone.
+    if (registerCronTasksEnabled) for (const job of jobs) settleInterruptedRetries(job);
+    jobStore = createJobStore(jobs, configPath, statePath, { writeRunState: ownsRunState });
     const enabled = jobs.filter(j => j.enabled);
 
     console.log({ ts: new Date().toISOString(), level: 'info', module: 'scheduler', msg: `Scheduler loaded ${enabled.length} jobs`, total: jobs.length });
@@ -2221,7 +2527,7 @@ export function createScheduler(
     }
     // 2. Read and validate the whole candidate before replacing anything; on
     //    failure the registered jobs and the current store stay untouched.
-    const jobs = localJobs(loadJobs(configPath, statePath, { strict: true }));
+    const jobs = schedulableJobs(loadJobs(configPath, statePath, { strict: true }));
     // 3. Build the complete candidate registration set; a failure throws here.
     const built = registerCronTasksEnabled ? buildRegistrations(jobs, new Date()) : undefined;
 
@@ -2234,7 +2540,14 @@ export function createScheduler(
     }
     taskMap.clear();
     registeredAtMap.clear();
-    jobStore = createJobStore(jobs, configPath, statePath);
+    jobStore = createJobStore(jobs, configPath, statePath, { writeRunState: ownsRunState });
+    // Runs still queued or running were read back from disk as copies; the new
+    // job objects observe the live runs themselves, so a later phase change
+    // (queued to running) is what the new store persists.
+    for (const [id, runs] of liveRuns) {
+      const current = jobStore.getJob(id);
+      if (current && runs.length) current._state = { ...(current._state ?? { consecutiveErrors: 0 }), currentRun: runs.at(-1) };
+    }
 
     const enabled = jobs.filter(j => j.enabled);
     if (built) {
@@ -2312,12 +2625,13 @@ export function createScheduler(
    * a new collaboration contract). It passes the same claim, automation control
    * and queues as a cron run and is marked `trigger=cron`; its observation slot
    * is the current minute. Never waits and never logs a skip: the caller
-   * retries a `running` or `held` answer itself.
+   * retries a `running` or `held` answer itself. A one-time job answers `disabled`.
    */
   function triggerJob(id: string): JobTriggerStatus {
     const job = jobStore?.getJob(id);
     if (!job) return 'not_found';
-    if (!job.enabled) return 'disabled';
+    // A one-time job runs only at its moment (loadJobs gives it no event trigger).
+    if (!job.enabled || job.schedule.at !== undefined) return 'disabled';
     if (maintenanceHeld()) return 'held';
     if (atCapacity(job)) return 'running';
     const release = claimJob(job);
@@ -2334,6 +2648,10 @@ export function createScheduler(
     if (!jobStore) throw new Error('Scheduler not started');
     const job = jobStore.getJob(id);
     if (!job) throw new Error(`Job "${id}" not found`);
+    if (job.schedule.at !== undefined) {
+      return { jobId: job.id, status: 'error', output: '', durationMs: 0, reasonCode: 'one_time_job',
+        errorMessage: 'a one-time job runs only at its schedule.at; to run it earlier, edit schedule.at' };
+    }
     const release = claimJob(job);
     if (!release) {
       const errorMessage = maintenanceHeld()

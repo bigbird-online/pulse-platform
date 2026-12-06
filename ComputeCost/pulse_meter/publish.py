@@ -29,8 +29,8 @@ from pulse_compute_cost import stats_dashboard as legacy
 from pulse_compute_cost.stats_dashboard_wire import MAX_BYTES, dashboard_bytes
 
 from . import outcomes as wi_outcomes
-from . import turns
 from . import prices
+from . import store
 from . import schema_sql
 
 SCHEMA = 'pulse_stats_cost_dashboard/v1'
@@ -48,7 +48,8 @@ STALE_PEER = timedelta(minutes=15)
 TOKEN_CLASSES = (('uncached_input', 'input_uncached'), ('cache_read', 'cache_read'),
                  ('cache_write', 'cache_write'), ('output', 'output'))
 UNPRICED_SAMPLE_LIMIT = 8
-# 人类请求未声明 WI 的用量：v_event 的 wi 与 state 都记 'undeclared'，与未关联（'unassigned'）分开。
+# 未声明 WI 的用量（会话没有任何 WI 证据、也不是定时任务）：v_event 的 wi 与 state 都记 'undeclared'，
+# 与未关联（'unassigned'，证据不可用）分开。
 UNDECLARED = 'undeclared'
 VIEWS_PATH = Path(__file__).with_name('views.sql')
 _AGENT = re.compile(r'[a-z][a-z0-9_-]{0,39}')
@@ -78,13 +79,19 @@ def cwd_agent(cwd: str | None) -> str | None:
 
 
 def cwd_wi(cwd: str | None) -> str | None:
-    """…/agent-harness/workspaces/<组织>/<仓库>/<WI>/… 的 <WI>。"""
+    """受管 WI 工作区路径里的 <WI>：
+    …/agent-harness/workspaces/<组织>/<仓库>/<WI>/…，或内核受管工作区
+    …/pulse/tools/scl-core/workspaces/<分组>/<WI>/workspace.<…>[/…]（Oracle 与 ownermac 同一布局）。"""
     if not isinstance(cwd, str):
         return None
     parts = cwd.split('/')
     for i in range(len(parts) - 4):
         if parts[i] == 'agent-harness' and parts[i + 1] == 'workspaces' and _WI.fullmatch(parts[i + 4]):
             return parts[i + 4]
+        if (i >= 2 and parts[i - 2:i + 2] == ['pulse', 'tools', 'scl-core', 'workspaces'] and parts[i + 2]
+                and _WI.fullmatch(parts[i + 3]) and parts[i + 4].startswith('workspace.')
+                and len(parts[i + 4]) > len('workspace.')):
+            return parts[i + 3]
     return None
 
 
@@ -95,17 +102,68 @@ def connect(path: str | Path) -> sqlite3.Connection:
     conn = sqlite3.connect(str(path), timeout=60, isolation_level=None)
     conn.execute('PRAGMA journal_mode=WAL')
     conn.executescript(schema_sql())
+    store.upgrade(conn)
     wi_outcomes.ensure(conn)
-    turns.ensure(conn)
+    sync_legacy_claims(conn)
     attach_views(conn)
     refresh_holder(conn)
     return conn
 
 
+# 依赖 t_holder、t_wi_known、t_launch 的会话级临时表，按此次序重算；之后再由 v_session_parent 重填 t_session_parent
+SESSION_TABLES = ('t_session_era', 't_claims', 't_thread_writes', 't_session_evidence', 't_session_wi',
+                  't_subagent_points')
+# 停同步的开关（meta 键）：删掉转写解析的那一步先写下它；之后 wi_claims_legacy 不再改，视图才读它
+LEGACY_FROZEN = 'wi_claims_legacy_frozen_at'
+
+
+def sync_legacy_claims(conn: sqlite3.Connection) -> None:
+    """转写解析还在时，wi_claims 是唯一权威：wi_claims_legacy 每次打开汇总库都整表跟成它的镜像（迟到的补进、
+    解析更正的照改、活表撤销的同步删掉，不分会话在分界前后），视图也不读副本（views.sql t_claims）。
+
+    删掉转写解析的那一步先写下 meta 键 LEGACY_FROZEN：同步就此停止，副本留住冻结时的声明，视图改用活表加副本。
+    """
+    columns = store.COLUMNS['wi_claims']
+    keys = ', '.join(store.KEYS['wi_claims'])
+    content = [c for c in columns if c not in store.KEYS['wi_claims']]
+    conn.execute('BEGIN IMMEDIATE')
+    try:
+        if conn.execute('SELECT 1 FROM meta WHERE key = ?', (LEGACY_FROZEN,)).fetchone() is None:
+            conn.execute('DELETE FROM wi_claims_legacy WHERE NOT EXISTS(SELECT 1 FROM wi_claims c'
+                         ' WHERE c.node = wi_claims_legacy.node AND c.runtime = wi_claims_legacy.runtime'
+                         ' AND c.claim_id = wi_claims_legacy.claim_id)')
+            conn.execute(f"INSERT INTO wi_claims_legacy({', '.join(columns)}) SELECT {', '.join(columns)} FROM wi_claims"
+                         f" WHERE true ON CONFLICT({keys}) DO UPDATE SET {', '.join(f'{c} = excluded.{c}' for c in content)}"
+                         f" WHERE {' OR '.join(f'{c} IS NOT excluded.{c}' for c in content)}")
+        conn.execute('COMMIT')
+    except BaseException:
+        conn.execute('ROLLBACK')
+        raise
+
+
 def refresh_holder(conn: sqlite3.Connection) -> None:
-    """按最新并入的会话写入重填 v_event 第 4 层（t_holder）。"""
+    """按最新并入的会话写入重填 t_holder 与可作 WI 键的取值（t_wi_known），再重算会话级归属表
+    （SESSION_TABLES，取自 views.sql）与子会话沿用的父会话归属（t_session_parent）。调用方须先刷新 t_launch。
+
+    t_wi_known：'none' 与内核 WI 清单（wi_items，最近一份有效完整导出的成员）里的编号；清单不可用
+    或为空时只有 'none'，所有 WI 主张都记未关联，原因写明清单状态（t_wi_inventory）。
+    """
     conn.execute('DELETE FROM t_holder')
-    conn.executemany('INSERT INTO t_holder(session_ref, turn_id, wi) VALUES(?, ?, ?)', wi_outcomes.holder_claims(conn))
+    conn.executemany('INSERT INTO t_holder(session_ref, wi, at, request_id, submitted_via) VALUES(?, ?, ?, ?, ?)',
+                     wi_outcomes.holder_claims(conn))
+    conn.execute('DELETE FROM t_wi_known')
+    conn.execute("INSERT INTO t_wi_known(wi) VALUES('none')")
+    state = wi_outcomes.inventory_state(conn)
+    if state == 'listed':
+        conn.execute('INSERT OR IGNORE INTO t_wi_known(wi) SELECT work_item_id FROM wi_items')
+    conn.execute('DELETE FROM t_wi_inventory')
+    conn.execute('INSERT INTO t_wi_inventory(state) VALUES(?)', (state,))
+    for name in SESSION_TABLES:
+        conn.execute(f'DELETE FROM temp.{name}')
+        conn.execute(f'INSERT INTO temp.{name} ' + _table_select(name))
+    # 子会话沿用的父会话归属：读上面各表与 v_event_raw（父会话的 Agent），所以放最后
+    conn.execute('DELETE FROM temp.t_session_parent')
+    conn.execute('INSERT INTO temp.t_session_parent SELECT * FROM temp.v_session_parent')
 
 
 def attach_views(conn: sqlite3.Connection) -> None:
@@ -129,10 +187,10 @@ def _view_body(name: str) -> str:
     return text[start:text.index(';', start)]
 
 
-def _launch_select() -> str:
-    """views.sql 里 t_launch 的 SELECT（每次读事件都在同一读事务里重算）。"""
+def _table_select(name: str) -> str:
+    """views.sql 里 `CREATE TEMP TABLE <name> AS` 的 SELECT（每次读事件都在同一读事务里重算）。"""
     text = VIEWS_PATH.read_text(encoding='utf-8')
-    head = 'CREATE TEMP TABLE t_launch AS'
+    head = f'CREATE TEMP TABLE {name} AS'
     start = text.index(head) + len(head)
     return text[start:text.index(';', start)]
 
@@ -171,7 +229,7 @@ def events(conn: sqlite3.Connection, start: date, end: date) -> list[dict[str, A
     result = []
     with read_snapshot(conn):
         conn.execute('DELETE FROM temp.t_launch')
-        conn.execute('INSERT INTO temp.t_launch ' + _launch_select())
+        conn.execute('INSERT INTO temp.t_launch ' + _table_select('t_launch'))
         refresh_holder(conn)
         conn.execute('DROP TABLE IF EXISTS temp.t_event_raw')
         conn.execute('DROP TABLE IF EXISTS temp.t_event_base')
@@ -253,16 +311,32 @@ def cost(rows: list[Mapping[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def attribution(rows: list[Mapping[str, Any]], wi: str, job_names: Mapping[str, str | None]) -> dict[str, Any]:
+# 发布物 attribution.sources 守 pulse_stats_cost_dashboard/v1 的来源取值（旧读取端遇到表外取值整份拒收）。
+# 新来源在这里折成 v1 的取值：启动记录与受管工作区都只落在具名 WI 行上，v1 在这种行上把 classified
+# 读作“按启动记录归入”。逐来源的原值另放在 detail.attribution_sources（旧读取端不校验 detail 的其他键）。
+V1_SOURCE = {'launch': 'classified', 'workspace': 'classified'}
+
+
+def _source_counts(rows: list[Mapping[str, Any]], name) -> dict[str, dict[str, Any]]:
     sources: dict[str, list] = defaultdict(lambda: [0, 0])
     for r in rows:
-        entry = sources[r['wi_source']]
+        entry = sources[name(r['wi_source'])]
         entry[0] += 1
         if r['state'] != 'unpriced':
             entry[1] += r['usd_e12']
     # 来源行的金额是该来源已计价行之和；全部未计价时为 0（校验器要求字符串）。
-    result = {'sources': {k: {'event_count': n, 'priced_machine_cash_usd': money(a)}
-                          for k, (n, a) in sorted(sources.items())}}
+    return {k: {'event_count': n, 'priced_machine_cash_usd': money(a)} for k, (n, a) in sorted(sources.items())}
+
+
+def exact_sources(rows: list[Mapping[str, Any]]) -> dict[str, dict[str, Any]] | None:
+    """逐来源的原值，仅当与 v1 折算后不同（含 launch 或 workspace）时给出，放进行的 detail。"""
+    if not any(r['wi_source'] in V1_SOURCE for r in rows):
+        return None
+    return _source_counts(rows, lambda s: s)
+
+
+def attribution(rows: list[Mapping[str, Any]], wi: str, job_names: Mapping[str, str | None]) -> dict[str, Any]:
+    result = {'sources': _source_counts(rows, lambda s: V1_SOURCE.get(s, s))}
     if wi.startswith('cron:'):
         job = wi[len('cron:'):]
         name = job_names.get(job)
@@ -327,7 +401,7 @@ def load_tenants(registry: Mapping[str, Any] | None) -> dict[str, dict[str, str]
 
 
 def build_view(rows: list[Mapping[str, Any]], period: str, start: date, end: date, *, watermark: int,
-               recorded_at: str | None, catalog: tuple[str | None, str | None], coverage: str,
+               recorded_at: str | None, catalog: tuple[str | None, str | None], coverage: str, wi_inventory_coverage: str,
                outcome_rows: list[Mapping[str, Any]], outcome_status: str,
                job_names: Mapping[str, str | None],
                agent_tenants: Mapping[str, Mapping[str, str]] | None = None) -> dict[str, Any]:
@@ -345,7 +419,8 @@ def build_view(rows: list[Mapping[str, Any]], period: str, start: date, end: dat
                        'detail': {'first_usage_at': members[0]['occurred_at'],
                                   'last_usage_at': members[-1]['occurred_at'],
                                   'fact_refs': [fact_ref(members[0])], 'fact_ref_count': len(members),
-                                  'attribution_refs': [], 'attribution_ref_count': 0}})
+                                  'attribution_refs': [], 'attribution_ref_count': 0,
+                                  **({'attribution_sources': exact} if (exact := exact_sources(members)) else {})}})
     # 产出：每条只挂到该 WI 的一行（已计价金额最大的那行），避免按行相加时重复计数。
     items = [wi_outcomes.item(r) for r in outcome_rows] if outcome_status != 'unavailable' else []
     by_wi: dict[str, list] = defaultdict(list)
@@ -388,9 +463,6 @@ def build_view(rows: list[Mapping[str, Any]], period: str, start: date, end: dat
                      'known_count': n, 'metric_scope': 'wi_outcomes_in_period', 'items': items,
                      'unallocated_refs': [], 'conflict_refs': [],
                      'coverage': {'complete': 'complete', 'observed': 'observed_subset'}.get(outcome_status, 'unknown')}
-    agents = {g['key']['agent'] for g in groups + outcome_only}
-    agents |= {it['responsible'] for it in items if it['responsible']}
-    agents -= {'unassigned', 'ambiguous', 'not_applicable'}
 
     total = usage(rows)
     agent_unassigned = [r for r in rows if r['agent'] == 'unassigned']
@@ -403,13 +475,13 @@ def build_view(rows: list[Mapping[str, Any]], period: str, start: date, end: dat
         count, amount = _priced(subset)
         return money(amount) if count else None
 
-    summary_usage = {**total, 'source_coverage': coverage, 'wi_inventory_coverage': 'unknown',
+    summary_usage = {**total, 'source_coverage': coverage, 'wi_inventory_coverage': wi_inventory_coverage,
                      'last_usage_at': max((r['occurred_at'] for r in rows), default=None),
                      'agent_unassigned_event_count': len(agent_unassigned),
                      'agent_unassigned_priced_usd': priced_usd(agent_unassigned),
                      'wi_unassigned_event_count': len(wi_unassigned),
                      'wi_unassigned_priced_usd': priced_usd(wi_unassigned),
-                     # 人类请求未声明 WI（不算未关联、不算异常），按 Agent 见各行 wi='undeclared'
+                     # 未声明 WI：要处理、目标趋近于零的归属缺口；金额完整，不计入未关联，按 Agent 见各行 wi='undeclared'
                      'wi_undeclared_event_count': len(wi_undeclared),
                      'wi_undeclared_priced_usd': priced_usd(wi_undeclared),
                      'cron_event_count': cron, 'no_wi_event_count': no_wi, 'non_wi_event_count': cron + no_wi}
@@ -424,11 +496,34 @@ def build_view(rows: list[Mapping[str, Any]], period: str, start: date, end: dat
             'watermark': watermark, 'recorded_at': recorded_at, 'catalog_sha256': catalog[0],
             'catalog_observed_at': catalog[1],
             'summary': {'cost': cost(rows), 'usage': summary_usage}, 'groups': groups,
-            'outcomes': view_outcomes, 'outcome_only_groups': outcome_only, 'active_agents': sorted(agents)}
+            'outcomes': view_outcomes, 'outcome_only_groups': outcome_only,
+            'active_agents': _active_agents(groups, outcome_only, items)}
     if agent_tenants is not None:
         view['population_scope'] = 'all_registered_tenants'   # 全平台、无过滤
     view['report_sha256'] = digest(view)
     return view
+
+
+def _active_agents(groups, outcome_only, items) -> list[str]:
+    agents = {g['key']['agent'] for g in groups + outcome_only}
+    agents |= {it['responsible'] for it in items if it['responsible']}
+    return sorted(agents - {'unassigned', 'ambiguous', 'not_applicable'})
+
+
+# build() 在 build_view 算出 report_sha256 之后才加的字段：PR 记录与 WI 家族不随水位变化，不计入该摘要。
+AFTER_REPORT_FIELDS = ('report_sha256', 'pull_request_outputs', 'pull_request_only_groups', 'work_item_families')
+
+
+def report_digest(view: Mapping[str, Any]) -> str:
+    """发布物里一个视图按 build_view 计摘要时的内容重算的摘要，应等于它的 `report_sha256`。
+
+    去掉算摘要之后才加的字段，`active_agents` 还原为不含"只有 PR"行的那一份。读取端没有汇总库，
+    用它核对拿到的视图就是本引擎在该水位算出的内容；不重查事件，不证明计算本身正确。
+    摘要是 SHA-256，不是密码学签名：防的是内容被改而摘要没跟着改，不防连摘要一起重算的伪造。
+    """
+    reported = {k: v for k, v in view.items() if k not in AFTER_REPORT_FIELDS}
+    reported['active_agents'] = _active_agents(view['groups'], view['outcome_only_groups'], view['outcomes']['items'])
+    return digest(reported)
 
 
 
@@ -523,13 +618,14 @@ def build(central_db, *, now: datetime, source_revision: str, catalog_path, last
           wi_facts_path=None, procurement_facts=legacy.DEFAULT_FACTS, openrouter_snapshot=None,
           pull_request_audit=None, kernel_merge_enforced_since: str | None = None,
           timings: dict | None = None, expected_nodes: Iterable[str] | None = None,
-          events_out: list | None = None,
+          events_out: list | None = None, writes_out: dict | None = None,
           agent_tenants: Mapping[str, Mapping[str, str]] | None = None) -> dict[str, Any]:
     """汇总库 → 一份发布物。`last_week` 只出上周的联合视图（cost-last-week-v1.json）。
 
     合同第 6 节固定前四个参数；其余是旧发布器已有的独立小来源，缺省即不出。
     `agent_tenants`：团队登记的 Agent→租户（`load_tenants`）；给了就出七维（含租户），否则六维。
     `events_out`：给一个列表，本次算出的事件行追加进去，供同一轮的诊断复用。
+    `writes_out`：给一个字典，同一快照的 holder_write_diagnostics 并进去。
     `expected_nodes`：refresh.json 启用的节点（peers 去 paused_peers，加本机）；缺省时来源覆盖记 unknown。
     """
     if not re.fullmatch(r'[0-9a-f]{40}', source_revision or ''):
@@ -582,15 +678,19 @@ def build(central_db, *, now: datetime, source_revision: str, catalog_path, last
                 rows = events(conn, lo, hi)
                 if events_out is not None:
                     events_out.extend(rows)   # 同一轮的诊断复用这批行，不再算一遍
+                if writes_out is not None:
+                    writes_out.update(holder_write_diagnostics(conn))
                 if timings is not None:
                     timings['events'] = len(rows)
+                wi_inventory_coverage = (
+                    'unknown' if wi_outcomes.inventory_state(conn) == 'unavailable' else 'complete')
                 outcome_status = wi_outcomes.coverage(conn, now=now)
                 names = job_names(conn)
                 views = []
                 for period, (start, end) in windows.items():
                     selected = [r for r in rows if start.isoformat() <= r['day'] < end.isoformat()]
                     views.append(build_view(selected, period, start, end, watermark=mark, recorded_at=recorded_at,
-                                            catalog=catalog, coverage=coverage,
+                                            catalog=catalog, coverage=coverage, wi_inventory_coverage=wi_inventory_coverage,
                                             outcome_rows=_outcome_rows(conn, start, end),
                                             outcome_status=outcome_status, job_names=names,
                                             agent_tenants=agent_tenants))
@@ -652,8 +752,47 @@ def _month_window(month: str) -> tuple[date, date]:
     return start, end
 
 
-def diagnostics(rows: list[Mapping[str, Any]], *, limit: int = 20) -> dict[str, Any]:
-    """未关联按已计价金额、未计价按 Token 的前 `limit` 项（Agent、会话、原因），以及按原因的合计。"""
+WRITE_BASES = ('request_id', 'hook_record', 'relay_host', 'kernel', 'unverified')
+
+
+def holder_write_diagnostics(conn: sqlite3.Connection) -> dict[str, Any]:
+    """线程切换点按依据的分布（views.sql t_thread_writes）：每种依据的切换点数与涉及的会话数；
+    unverified_writes 是没对上 hook 记录、不移动任何分段的写入数。
+    session_parents：记了父会话的子会话数（linked 恰一个父会话、ambiguous 多个），其中用量实际取了
+    父会话的 WI、父会话的 Agent 的各几个（子会话用自己的不计）。linked_by_basis 按依据分别数已连接的会话。"""
+    points = dict.fromkeys(WRITE_BASES, 0)
+    sessions = dict.fromkeys(WRITE_BASES, 0)
+    for basis, count, touched in conn.execute(
+            'SELECT basis, count(*), count(DISTINCT session_ref) FROM temp.t_thread_writes GROUP BY basis'):
+        points[basis], sessions[basis] = count, touched
+    linked = conn.execute('SELECT count(*) FROM temp.t_session_parent').fetchone()[0]
+    # 按实际用上的来源计，只看生效用量（v_event_raw，建在去重后的 v_usage 上）：
+    # inherited_wi：有生效用量的 wi_pick 来自父会话。t_session_parent.pick 非空的子会话没有自己的主线程切换证据，
+    #   v_event_raw 里排在它前面的只有分身线程自己的切换点（有就用自己的），所以主线程用量、没有切换点的分身线程用量取的是它。
+    # inherited_agent：有生效用量自己认不出 Agent（v_event_raw.agent 为 unassigned），v_event_base 取了父会话的。
+    wi, agent = conn.execute(
+        'SELECT count(DISTINCT CASE WHEN p.pick IS NOT NULL AND (r.agent_id = \'\' OR NOT EXISTS('
+        '   SELECT 1 FROM temp.t_subagent_points s WHERE s.session_ref = r.session_ref AND s.agent_id = r.agent_id))'
+        '  THEN r.session_ref END),'
+        " count(DISTINCT CASE WHEN p.agent IS NOT NULL AND r.agent = 'unassigned' THEN r.session_ref END)"
+        ' FROM temp.v_event_raw r JOIN temp.t_session_parent p ON p.session_ref = r.session_ref'
+        ' WHERE r.session_ref IN (SELECT session_ref FROM temp.t_session_parent)'
+    ).fetchone()
+    ambiguous = conn.execute('SELECT count(*) FROM (SELECT session_ref FROM temp.v_session_parent_evidence GROUP BY session_ref'
+                             ' HAVING count(DISTINCT parent_ref) > 1)').fetchone()[0]
+    by_basis = dict.fromkeys(('notify', 'tool_result'), 0)
+    by_basis.update(conn.execute(
+        'SELECT e.basis, count(DISTINCT e.session_ref) FROM temp.v_session_parent_evidence e'
+        ' JOIN temp.t_session_parent p ON p.session_ref = e.session_ref GROUP BY e.basis'))
+    return {'points_by_basis': points, 'sessions_by_basis': sessions, 'unverified_writes': points['unverified'],
+            'session_parents': {'linked': linked, 'ambiguous': ambiguous, 'inherited_wi': wi,
+                                'inherited_agent': agent, 'linked_by_basis': by_basis}}
+
+
+def diagnostics(rows: list[Mapping[str, Any]], *, limit: int = 20,
+                holder_writes: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """未关联按已计价金额、未计价按 Token 的前 `limit` 项（Agent、会话、原因），以及按原因的合计；
+    给了 `holder_writes`（holder_write_diagnostics）就一并附上。"""
     unlinked: dict[tuple, list] = defaultdict(lambda: [0, 0, 0])
     unpriced: dict[tuple, list] = defaultdict(lambda: [0, 0])
     unlinked_reasons: dict[str, list] = defaultdict(lambda: [0, 0])
@@ -695,6 +834,7 @@ def diagnostics(rows: list[Mapping[str, Any]], *, limit: int = 20) -> dict[str, 
         'unpriced_by_reason': {k: {'event_count': v[0], 'tokens': v[1]} for k, v in sorted(unpriced_reasons.items())},
         'undeclared_by_agent': {k: {'event_count': v[0], 'priced_usd': money(v[1])}
                                 for k, v in sorted(undeclared_agents.items())},
+        **({'holder_writes': dict(holder_writes)} if holder_writes is not None else {}),
     }
 
 
@@ -918,8 +1058,10 @@ def main(argv=None) -> int:
                       expected_nodes=args.expected_nodes,
                       agent_tenants=load_tenants(_read_json(args.source_registry)) if args.source_registry else None)
         computed: list = []
+        writes: dict = {}
         document = build(args.central_db, pull_request_audit=args.pull_request_audit,
-                         kernel_merge_enforced_since=args.kernel_merge_enforced_since, events_out=computed, **common)
+                         kernel_merge_enforced_since=args.kernel_merge_enforced_since, events_out=computed,
+                         writes_out=writes, **common)
         publish(document, args.output, allow_compression=args.allow_compression)
         if args.last_week_output:
             try:
@@ -929,7 +1071,8 @@ def main(argv=None) -> int:
                 timings['last_week'] = 'failed:' + type(exc).__name__
         if args.diagnostics_output and document['status'] == 'available':
             _private_json(args.diagnostics_output, {'generated_at': now.isoformat(),
-                                                    **diagnostics(month_rows(computed, now))})
+                                                    **diagnostics(month_rows(computed, now),
+                                                                  holder_writes=writes or None)})
         print(json.dumps({'schema_version': SCHEMA, 'status': document['status'], 'reason': document['reason'],
                           'generated_at': document['generated_at'], 'sha256': document['sha256'], **timings}))
         return 0 if document['status'] == 'available' else 2
@@ -938,10 +1081,11 @@ def main(argv=None) -> int:
         with read_snapshot(conn):   # 事件（含已计价金额）与价表最高单价读同一快照
             rows = events(conn, *_month_window(args.month))
             max_rates = prices.max_rates(conn)
+            writes = holder_write_diagnostics(conn)
     finally:
         conn.close()
     if args.command == 'diagnostics':
-        print(json.dumps(diagnostics(rows), ensure_ascii=False, indent=1))
+        print(json.dumps(diagnostics(rows, holder_writes=writes), ensure_ascii=False, indent=1))
         return 0
     baseline = _read_json(args.baseline) if args.baseline else None
     if baseline is not None and not isinstance(baseline, dict):

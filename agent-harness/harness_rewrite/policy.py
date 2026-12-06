@@ -569,7 +569,7 @@ def verification_compute(policy: Json) -> Json:
         "verification_compute",
         {
             "provider": "openai-codex",
-            "model": "gpt-6.1-sol",
+            "model": "gpt-6.2-sol",
             "thinking": "high",
             "tools": ["read", "bash", "edit", "write"],
         },

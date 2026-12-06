@@ -80,6 +80,16 @@ def child_prefix(parent: str) -> str:
     return f"{PREFIX}/children/{parent}/"
 
 
+def launch_prefix(origin: str) -> str:
+    """Claims of the projects launched from one exploratory WorkItem."""
+    return f"{PREFIX}/launched/{origin}/"
+
+
+def exploratory_prefix(operating_area: str) -> str:
+    """Claims of the exploratory WorkItems created on one operating area."""
+    return f"{PREFIX}/exploratory/{digest(operating_area)}/"
+
+
 def private_digests(history: list[Json]) -> set[str]:
     result = set()
     for entry in history:

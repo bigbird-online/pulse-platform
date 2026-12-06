@@ -21,6 +21,12 @@ review session serves exactly one WI:
   budget and backoff; an exhausted budget shows its block and recovery on the WI;
 - nothing to start prints PR_REVIEW_SKIP and exits 3; a failure exits 2.
 
+The batch carries the scoring rubric aligned with the 85 pass score (P1 blocks,
+P2 deducts a little and stays mergeable, P3 deducts nothing) and the review
+round. A second or third round also carries every earlier review (head, score,
+reason) and the range from the last reviewed head to this one, and limits the
+review to whether the earlier findings are fixed and to what changed since.
+
 Relay may run up to the job's `maxConcurrent` runs at once. A started attempt is
 not startable again before its receipt timeout or cooldown, so each of them
 starts a different request, and a lost attempt is restarted alone.
@@ -55,6 +61,10 @@ GitHub reads do not grow with the number of Agents:
   Agent and runtime have no open request in a fresh index at the current head
   prints PR_REVIEW_SKIP without fetching or replaying.
 
+A gate that cannot take the shared lock within `SHARED_WAIT_SECONDS` prints
+PR_REVIEW_SKIP without reading the ledger: the gate holding the lock is
+replaying it, and its index serves the next run. Gates never replay side by side.
+
 A cached head is at most `HEAD_TTL` old and was read before any check that uses
 it, so a record or index naming it describes that head or a later state: a
 ledger write delays a start by at most `HEAD_TTL`, never hides it.
@@ -88,7 +98,7 @@ import uuid
 from .delivery import retry_policy
 from .kernel import Kernel
 from .model import ArtifactInput, Command, Json, Query, Rejected, digest, encoded, identity
-from .pull_requests import DISPATCH_KIND
+from .pull_requests import DISPATCH_KIND, PASS_SCORE
 
 SKIP = "PR_REVIEW_SKIP"
 SCHEMA = "pulse.pr_review_dispatch/v1"
@@ -106,9 +116,126 @@ AUDIT_REPEAT = timedelta(hours=6)
 STATE_MAX_AGE = timedelta(minutes=30)
 # Shorter than the one-minute schedule: each minute's gates share one head read.
 HEAD_TTL = timedelta(seconds=45)
-# How long a gate waits for another gate's shared read before reading alone.
+# How long a gate waits for another gate's shared read before skipping its run.
 SHARED_WAIT_SECONDS = 60.0
 Worker = Callable[[tuple[ArtifactInput, ...]], object]
+
+# Scores follow from the findings, so a score below the pass line means a P1.
+REVIEW_RUBRIC = "\n".join((
+    f"打分标准（优先于任务提示里「按正确性与风险打分」一句）：{PASS_SCORE} 分及以上为审核通过，"
+    "之后内核仍等头提交上的全部检查通过才合并；"
+    "分数只由下列问题的条数决定。",
+    "- P1（阻断）：正确性错误（行为与 PR 声称、规范或调用方不符，边界、并发、重试、失败路径会出错，"
+    "PR 导致测试失败）；数据丢失或损坏；安全问题（凭据外泄、越权、绕过沙箱或审核）；"
+    "与仓库规则或规范冲突（CLAUDE.md、specs，改了行为却没同步规范）。",
+    "- P2（后续待办）：不影响正确性的次要问题，如缺一条边界测试、文档或注释不准但不误导、"
+    "可维护性、轻微性能。",
+    "- P3（建议）：风格、命名、可选的写法。",
+    f"计分：没有 P1 时从 100 起，每条 P2 扣 3 分，P2 合计最多扣 {100 - PASS_SCORE} 分，P3 不扣分，"
+    f"所以没有 P1 一定 ≥{PASS_SCORE}。有 P1 时一条记 75 分，每多一条再减 10 分"
+    f"（两条 65，三条 55，最低 0），P2、P3 只列出不再扣分，所以有 P1 一定 <{PASS_SCORE}。",
+    "未验证（缺依赖、被沙箱挡住、超时）的测试本身不算问题、不扣分，写进 reason；"
+    "读代码确认的错误照常定级。",
+    "例：两条 P2、一条 P3 → 94；五条 P2 → 85；六条 P2 → 85；"
+    "一条 P1（新字段没写进账本，重启后丢失）加两条 P2 → 75；两条 P1 → 65。",
+    "reason 依次写：分数与各级条数；P1 逐条（位置、复现或依据、怎么修）；P2 逐条，标为后续待办；"
+    "P3；未验证的测试。",
+))
+
+# Review jobs run with GIT_NO_LAZY_FETCH=1: the shared checkout is a blob:none clone,
+# and a lazy fetch there would re-download every commit and tree.
+SHARED_CHECKOUT_READS = (
+    "共享检出里只读本地已有的对象；缺对象时 Git 直接报错、不会自动补取，"
+    "就到 $D/r 里（没有就 git init -q \"$D/r\"）fetch 后再读。"
+)
+FIRST_ROUND_SCOPE = "第 1 轮：审 PR 在 head_sha 相对 main 的全部改动。" + SHARED_CHECKOUT_READS
+
+
+def review_scope(pr: Json, item: Json) -> Json:
+    """The round of this review and, from the second round on, what came before it.
+
+    A review carried over to an identical resubmitted head is not a round of its own."""
+    earlier = [
+        r for r in pr["rounds"]
+        if r is not item and r["review"] is not None and not r["review"].get("reused_from")
+    ]
+    scope: Json = {"review_round": len(earlier) + 1, "review_rubric": REVIEW_RUBRIC}
+    if not earlier:
+        return {**scope, "review_scope": FIRST_ROUND_SCOPE}
+    previous, head = earlier[-1]["head_sha"], item["head_sha"]
+    changed = changed_since(previous, head)
+    return {
+        **scope,
+        "previous_reviews": [
+            {"round": r["review"]["round"], "head_sha": r["head_sha"],
+             "score": r["review"]["score"], "passed": r["review"]["passed"],
+             "reason": r["review"]["reason"]}
+            for r in earlier
+        ],
+        "previous_head_sha": previous,
+        "changed_since_previous": changed,
+        "review_scope": (
+            f"第 {len(earlier) + 1} 轮：只审两件事。一是 previous_reviews 里提出的 P1、P2 是否修好，"
+            "没修好的照原级别计分；二是 PR 自身在上轮之后新改的部分。两轮 head 的直接差异"
+            "会混进作者变基时带来的 main 新提交，所以不用它：按 changed_since_previous，"
+            "这些命令会写对象，只在 $D/r 里跑（没有就 git init -q \"$D/r\"），"
+            "不在共享检出里 fetch 或写入："
+            "M=$(git ls-remote <仓库地址> refs/heads/main | cut -f1)，再从 GitHub fetch $M、"
+            "上轮 head 与 pull/<number>/head；"
+            "先跑 replay：把上轮的 PR 改动重放到本轮分叉点，末行 merge-tree exit 0 为无冲突，"
+            "1 为有冲突（树之后各行是冲突路径），其他值为重放失败。用 diff 审新改动"
+            "（重放结果与本轮 head 比较）；有冲突时 diff 里这些路径带冲突标记、不作数，"
+            "改用 conflicts 审：它按原始路径给出每条冲突路径从本轮分叉点到本轮 head 的完整变更"
+            "（含在合并提交里解决冲突时写入的内容），并读这些路径在本轮 head 的当前内容，"
+            "整条路径都算新改动。range_diff 逐个提交比较两轮改动，会跳过合并提交，只作参考。"
+            "files 列出本轮 PR 改动的文件。上轮 head 取不到或重放失败时审本轮全部改动，"
+            "并在 reason 写明；conflicts 输出 whole change 提示时，其后就是本轮全部改动。"
+            "上轮之后没改过的代码里新查出的问题列为后续待办、不扣分，"
+            "只有其中的数据丢失或安全问题仍按 P1 计分；只来自 main 的改动不审。"
+            "沙箱跑测试照常，测试范围按改动定。"
+            + SHARED_CHECKOUT_READS
+        ),
+    }
+
+
+def changed_since(previous: str, head: str) -> Json:
+    """The PR's own change since the last reviewed head, apart from main moving.
+
+    Each round's change is taken against its own fork point from main (`$M`, main's
+    current commit). `replay` replays the previous round's change onto this round's
+    fork point (a merge with the previous fork point as base) and keeps its exit
+    status: 0 clean, 1 with the conflicted paths listed after the tree. `diff` compares
+    that tree with this head, so a head rebased onto a newer main does not show main's
+    commits. A conflicted path was resolved by the author, possibly in a merge commit
+    that `range_diff` skips, so `conflicts` shows each such path's whole change from
+    this round's fork point to the head. Its paths are read raw from `merge-tree -z`
+    (NUL-separated, never quoted) and passed to `git diff` as literal pathspecs; the
+    leading tree id matches no path. A replay failed if merge-tree exits above 1 or
+    prints no tree (Git 2.43 exits 1 on an unknown commit). A failed replay or path
+    read prints a notice and the round's whole change instead."""
+    old_base = f'"$(git merge-base "$M" {previous})"'
+    new_base = f'"$(git merge-base "$M" {head})"'
+    merge = (f"git merge-tree --write-tree --name-only --no-messages "
+             f"--merge-base {old_base} {new_base} {previous}")
+    whole = f"git diff {new_base} {head}"
+    conflicts = (
+        f"t=$({merge} 2>/dev/null); s=$?; "
+        f'if [ "$s" -gt 1 ] || ! git cat-file -e "$(echo "$t" | head -n 1)^{{tree}}" 2>/dev/null; '
+        f'then echo "replay failed (merge-tree exit $s): whole change"; '
+        f"{whole}; "
+        f"elif ! {merge.replace('--name-only', '-z --name-only')} "
+        f"| xargs -0 git --literal-pathspecs diff {new_base} {head} --; then "
+        f'echo "conflicted paths unreadable: whole change"; {whole}; fi'
+    )
+    return {
+        "previous_head_sha": previous,
+        "head_sha": head,
+        "replay": f'{merge}; echo "merge-tree exit $?"',
+        "diff": f'git diff "$({merge} | head -n 1)" {head}',
+        "conflicts": conflicts,
+        "range_diff": f"git range-diff {old_base}..{previous} {new_base}..{head}",
+        "files": f"git diff --name-only {new_base} {head}",
+    }
 
 
 def observe(kernel: Kernel, worker: Worker, wi: str, effect: Json, attempt: str,
@@ -295,6 +422,7 @@ def dispatch(kernel: Kernel, worker: Worker, wis: list[str], actor: str, runtime
                 "runtime": runtime,
                 "compute_profile": snapshot["profile"],
                 "attempt": len(effect["attempts"]) + 1,
+                **review_scope(pr, item),
                 "commands": reviewer_commands(wi, effect["candidate_id"], attempt_id),
             }]
     return []
@@ -315,7 +443,7 @@ def reviewer_commands(wi: str, candidate: str, attempt: str) -> Json:
                            {"candidate_id": candidate, "attempt_id": attempt}),
         "review": command("record_pull_request_review",
                           {"candidate_id": candidate, "score": "<0-100 integer>",
-                           "reason": "<findings>"}),
+                           "reason": "<score and counts; P1; P2 (follow-ups); P3; unverified>"}),
     }
 
 
@@ -331,6 +459,22 @@ def exclusive(root: Path, actor: str, runtime: str) -> IO[bytes] | None:
         held.close()
         return None
     return held
+
+
+def hold_lock(path: Path, wait: float) -> IO[bytes] | None:
+    """An exclusive lock on `path`, waited for up to `wait` seconds, or None."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    held = os.fdopen(os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), "rb")
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return held
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                held.close()
+                return None
+            time.sleep(0.2)
 
 
 def state_path(root: Path, actor: str, runtime: str) -> Path:
@@ -394,21 +538,8 @@ class Shared:
         self.seen_path = root / ".pr-review-dispatch.seen.json"
 
     def hold(self) -> IO[bytes] | None:
-        """The shared lock, waited for briefly; None lets a gate read alone."""
-        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        descriptor = os.open(self.root / ".pr-review-dispatch.shared.lock",
-                             os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-        held = os.fdopen(descriptor, "rb")
-        deadline = time.monotonic() + self.wait
-        while True:
-            try:
-                fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                return held
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    held.close()
-                    return None
-                time.sleep(0.2)
+        """The shared lock, waited for briefly; None makes the gate skip this run."""
+        return hold_lock(self.root / ".pr-review-dispatch.shared.lock", self.wait)
 
     def head(self, read: Callable[[], str], now: datetime) -> str:
         """The production head read by any gate within `HEAD_TTL`, or read now."""
@@ -554,12 +685,15 @@ def gate(open_kernel: Callable[[], Kernel], worker: Worker, namespace: str, acto
     this run's own observations, makes the next run check fully again.
 
     With `shared`, the head read and the replay of all open requests are done by
-    one gate for all gates, under the shared lock; a gate that cannot take it in
-    time reads alone, as without `shared`.
+    one gate for all gates, under the shared lock. A gate that cannot take it
+    within its wait starts nothing and reads nothing: another gate is reading the
+    ledger, and its index serves this gate's next run.
     """
     started = clock()
     held = shared.hold() if shared is not None else None
-    sharing = shared if held else None
+    if shared is not None and held is None:
+        return []
+    sharing = shared
     kernel: Kernel | None = None
     wis: list[str] | None = None
     try:
@@ -571,6 +705,9 @@ def gate(open_kernel: Callable[[], Kernel], worker: Worker, namespace: str, acto
             observed = None  # No cheap reading: check fully, as before this record existed.
         if observed is not None and quiet(recall(state), observed, fingerprint, started):
             return []
+        if sharing is not None and observed is None:
+            kernel = open_kernel()
+            wis = pending(kernel, namespace, actor, runtime)
         if sharing is not None and observed is not None:
             requests = sharing.index(observed, started)
             if requests is None:

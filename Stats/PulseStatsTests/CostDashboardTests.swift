@@ -57,10 +57,10 @@ final class CostDashboardTests: XCTestCase {
         XCTAssertEqual(source.filesInvalid, 1)
     }
 
-    /// Usage-source gaps qualify cost, so the notice and its expandable
-    /// detail live in the 「产出与成本」 card, not under the dashboard tiles.
+    /// Usage-source gaps qualify cost: the notice and its detail live in the full
+    /// window's statistics, not in the menu card or under the dashboard tiles.
     @MainActor
-    func testUsageSourceGapNoticeSitsInTheCostCard() async throws {
+    func testUsageSourceGapNoticeSitsInTheStatisticsDetail() async throws {
         let doc = try document { object in
             var views = object["views"] as! [[String: Any]]
             for index in views.indices {
@@ -93,11 +93,14 @@ final class CostDashboardTests: XCTestCase {
             let view = try XCTUnwrap(find(host, id), id)
             return view.convert(view.bounds, to: host)
         }
-        let notice = try frame("usage-source-failure-disclosure")
-        let cost = try frame("stats-card-cost")
-        let dashboard = try frame("stats-card-dashboard")
-        XCTAssertTrue(cost.contains(NSPoint(x: notice.midX, y: notice.midY)), "notice \(notice) cost \(cost)")
-        XCTAssertFalse(dashboard.intersects(notice), "notice \(notice) dashboard \(dashboard)")
+        _ = try frame("stats-card-cost")
+        XCTAssertNil(find(host, "usage-source-failure-disclosure"), "The menu card keeps only the table")
+        let view = try XCTUnwrap(doc.view(period: .today, dimension: .agent, at: doc.generatedAt))
+        let detail = NSHostingView(rootView: CostStatisticsDetail(document: doc, view: view, refresh: nil, now: doc.generatedAt)
+            .frame(width: 700))
+        detail.frame = NSRect(x: 0, y: 0, width: 700, height: 900); detail.layoutSubtreeIfNeeded()
+        try await Task.sleep(nanoseconds: 150_000_000); detail.layoutSubtreeIfNeeded()
+        XCTAssertNotNil(find(detail, "usage-source-failure-disclosure"))
     }
 
     func testSubscriptionIsUserConfirmedRateAndDayNotCashOrAllocatedCost() throws {
@@ -293,8 +296,8 @@ final class CostDashboardTests: XCTestCase {
         let cost = QueryMachineCost(machineCashUsd: nil, partialMachineCashUsd: "1.25",
             cashBasis: "machine_standard", reasons: ["attribution_unknown"], unpriced: [])
         let wi = CostQueryGroup(key: ["wi": "ambiguous"], cost: cost)
-        XCTAssertEqual(wi.title, "WI 归属待核验")
-        XCTAssertEqual(CostTableColumn.wi.text(wi), "待核验")
+        XCTAssertEqual(wi.title, "WI 待核验")
+        XCTAssertEqual(CostTableColumn.wi.text(wi), "WI 待核验")
         let agent = CostQueryGroup(key: ["agent": "ambiguous"], cost: cost)
         XCTAssertEqual(agent.title, "归属冲突")
     }
@@ -318,11 +321,26 @@ final class CostDashboardTests: XCTestCase {
         XCTAssertNil(provider.amount(at: doc.generatedAt.addingTimeInterval(86400)))
     }
 
-    @MainActor
-    func testActualNarrowViewsRenderBothTabsWithoutLegacyBill() async throws {
+    func testProviderMonthWithoutReturnedRowsIsZero() throws {
         let doc = try document()
-        for tab in CostTab.allCases {
-            let hosting = NSHostingView(rootView: CostDashboardView(document: doc, now: doc.generatedAt, initialTab: tab))
+        let provider = try XCTUnwrap(doc.openrouter)
+        let empty = CostProviderActivity(status: "available", reason: "not_a_complete_month_bill",
+            observedAt: provider.observedAt, monthUtc: provider.monthUtc, coverage: "returned_rows_only",
+            usageUsd: "0", requests: 0, firstReturnedDay: nil, lastReturnedDay: nil)
+        XCTAssertEqual(empty.amount(at: doc.generatedAt), Decimal(0))
+        let unknown = CostProviderActivity(status: "available", reason: "not_a_complete_month_bill",
+            observedAt: provider.observedAt, monthUtc: provider.monthUtc, coverage: "returned_rows_only",
+            usageUsd: "1", requests: 3, firstReturnedDay: nil, lastReturnedDay: nil)
+        XCTAssertNil(unknown.amount(at: doc.generatedAt))
+    }
+
+    @MainActor
+    func testActualNarrowViewsRenderCostAndProcurementWithoutLegacyBill() async throws {
+        let doc = try document()
+        for tab in ["collaboration", "procurement"] {
+            let hosting = tab == "collaboration"
+                ? NSHostingView(rootView: AnyView(CostDashboardView(document: doc, now: doc.generatedAt)))
+                : NSHostingView(rootView: AnyView(CostProcurement(document: doc, now: doc.generatedAt)))
             hosting.frame = NSRect(x: 0, y: 0, width: 392, height: 480)
             hosting.layoutSubtreeIfNeeded()
             try await Task.sleep(nanoseconds: 200_000_000)
@@ -333,17 +351,17 @@ final class CostDashboardTests: XCTestCase {
                 view.subviews.forEach(visit)
             }
             visit(hosting)
-            XCTAssertTrue(identifiers.contains("cost-dashboard"))
+            if tab == "collaboration" { XCTAssertTrue(identifiers.contains("cost-dashboard")) }
             XCTAssertFalse(identifiers.contains("legacy-monthly-cost-title"))
             XCTAssertFalse(identifiers.contains("compute-cost-shadow-title"))
-            XCTAssertTrue(identifiers.contains(tab == .collaboration ? "collaboration-cost-amount" : "procurement-subscription"))
+            XCTAssertTrue(identifiers.contains(tab == "collaboration" ? "collaboration-cost-amount" : "procurement-subscription"))
             if let output = Bundle.main.object(forInfoDictionaryKey: "PulseTestRenderDirectory") as? String,
                output.hasPrefix("/"),
                let bitmap = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) {
                 hosting.cacheDisplay(in: hosting.bounds, to: bitmap)
                 if let data = bitmap.representation(using: .png, properties: [:]) {
                     try FileManager.default.createDirectory(atPath: output, withIntermediateDirectories: true)
-                    try data.write(to: URL(fileURLWithPath: output).appendingPathComponent("\(tab.rawValue)-synthetic.png"))
+                    try data.write(to: URL(fileURLWithPath: output).appendingPathComponent("\(tab)-synthetic.png"))
                 }
             }
         }
@@ -499,7 +517,9 @@ extension CostDashboardTests {
     @MainActor
     func testActualDashboardHasStageOutputEntryWithoutMachineUsage() async throws {
         let doc = try XCTUnwrap(replays()["stage-outputs"]?.document)
-        let hosting = NSHostingView(rootView: CostDashboardView(document: doc, now: doc.generatedAt))
+        let view = try XCTUnwrap(doc.activityView(period: .today, at: doc.generatedAt))
+        // A valid stage projection is shown in the full window's statistics, not in the menu card.
+        let hosting = NSHostingView(rootView: CostStatisticsDetail(document: doc, view: view, refresh: nil, now: doc.generatedAt))
         hosting.frame = NSRect(x: 0, y: 0, width: 392, height: 900)
         hosting.layoutSubtreeIfNeeded()
         try await Task.sleep(nanoseconds: 200_000_000)
@@ -619,8 +639,10 @@ extension CostDashboardTests {
         let inputs = try replays()
         for name in ["partial-many-groups", "real-pi-query"] where inputs[name] != nil {
             let doc = try XCTUnwrap(inputs[name]?.document)
-            for tab in CostTab.allCases {
-                let view = NSHostingView(rootView: CostDashboardView(document: doc, now: doc.generatedAt, initialTab: tab))
+            for tab in ["collaboration", "procurement"] {
+                let view = tab == "collaboration"
+                    ? NSHostingView(rootView: AnyView(CostDashboardView(document: doc, now: doc.generatedAt)))
+                    : NSHostingView(rootView: AnyView(CostProcurement(document: doc, now: doc.generatedAt)))
                 view.frame = NSRect(x: 0, y: 0, width: 392, height: 480)
                 view.layoutSubtreeIfNeeded()
                 try await Task.sleep(nanoseconds: 200_000_000)
@@ -631,14 +653,14 @@ extension CostDashboardTests {
                     node.subviews.forEach(walk)
                 }
                 walk(view)
-                XCTAssertTrue(ids.contains(tab == .collaboration ? "collaboration-cost-amount" : "procurement-subscription"))
+                XCTAssertTrue(ids.contains(tab == "collaboration" ? "collaboration-cost-amount" : "procurement-subscription"))
                 XCTAssertFalse(ids.contains("legacy-monthly-cost-title"))
                 let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
                 view.cacheDisplay(in: view.bounds, to: bitmap)
                 let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
                 let output = try XCTUnwrap(Bundle.main.object(forInfoDictionaryKey: "PulseTestRenderDirectory") as? String)
                 try FileManager.default.createDirectory(atPath: output, withIntermediateDirectories: true)
-                try png.write(to: URL(fileURLWithPath: output).appendingPathComponent("consumer-\(name)-\(tab.rawValue).png"))
+                try png.write(to: URL(fileURLWithPath: output).appendingPathComponent("consumer-\(name)-\(tab).png"))
             }
         }
     }
@@ -662,7 +684,7 @@ extension CostDashboardTests {
         let agents = try XCTUnwrap(doc.view(period: .today, dimension: .agent, at: doc.generatedAt))
         XCTAssertEqual(Set(agents.groups.map(\.title)), ["Pulse", "Aki"])
         let tasks = try XCTUnwrap(doc.view(period: .today, dimension: .wi, at: doc.generatedAt))
-        XCTAssertTrue(tasks.groups.contains { $0.title == "WI 未关联" })
+        XCTAssertTrue(tasks.groups.contains { $0.title == "未关联 WI" })
         XCTAssertFalse(agents.groups.contains { $0.title == "Agent 未识别" })
         let entry = try XCTUnwrap(doc.view(period: .today, dimension: .entrypoint, at: doc.generatedAt))
         XCTAssertEqual(Set(entry.groups.map(\.title)), ["Codex App", "飞书"])
@@ -671,8 +693,8 @@ extension CostDashboardTests {
     @MainActor
     func testFiveDimensionNarrowViewShowsSeparateMissingAgentAndWI() async throws {
         let doc = try XCTUnwrap(replays()["five-dimensions"]?.document)
-        let hosting = NSHostingView(rootView: CostDashboardView(document: doc, now: doc.generatedAt,
-            initialEvidenceExpanded: true))
+        let view = try XCTUnwrap(doc.view(period: .today, dimension: .agent, at: doc.generatedAt))
+        let hosting = NSHostingView(rootView: CostStatisticsDetail(document: doc, view: view, refresh: nil, now: doc.generatedAt))
         hosting.frame = NSRect(x: 0, y: 0, width: 392, height: 560)
         hosting.layoutSubtreeIfNeeded()
         try await Task.sleep(nanoseconds: 200_000_000)
@@ -716,17 +738,44 @@ extension CostDashboardTests {
     func testWiColumnDistinguishesCronNoneUnknownAndCanonicalWi() throws {
         let doc = try XCTUnwrap(replays()["activity-today"]?.document)
         let base = try XCTUnwrap(doc.activityView(period: .today, at: doc.generatedAt)?.groups.first)
-        let labels = ["cron", "none", "unassigned", "undeclared", "wi_20260901_001"]
+        let labels = ["cron", "unassigned", "undeclared", "wi_20260901_001"]
         let rows = labels.map { label -> CostQueryGroup in
             var key = base.key; key["wi"] = label
             return CostQueryGroup(key: key, cost: base.cost, usage: base.usage)
         }
-        XCTAssertEqual(rows.prefix(4).map { CostTableColumn.wi.text($0) }, ["cron", "无", "未关联", "未声明 WI"])
-        for (filter, expected) in [("cron", "cron"), ("无", "none"), ("未关联", "unassigned"), ("未声明 WI", "undeclared")] {
+        XCTAssertEqual(rows.prefix(3).map { CostTableColumn.wi.text($0) }, ["定时任务", "未关联 WI", "未声明 WI"])
+        for (filter, expected) in [("定时", "cron"), ("未关联", "unassigned"), ("未声明 WI", "undeclared")] {
             var selection = CostTableSelection(); selection.filters[.wi] = filter
             XCTAssertEqual(selection.rows(rows).map { $0.key["wi"]! }, [expected])
         }
-        XCTAssertEqual(CostTableSelection().rows(rows).count, 5)
+        XCTAssertEqual(CostTableSelection().rows(rows).count, 4)
+    }
+
+    /// Older publications and cached snapshots still carry the retired `none` (非 WI 工作).
+    /// It reads under the current classes: a scheduled job's usage as 定时任务, the rest as
+    /// 未声明 WI; either way the row is outside any WI and has no WI output.
+    func testLegacyNoneRowsReadAsTheCurrentNoWiClasses() throws {
+        let cost = QueryMachineCost(machineCashUsd: "1", partialMachineCashUsd: nil,
+                                    cashBasis: "openrouter_standard_token_cash", reasons: [], unpriced: [])
+        let usage = CostGroupUsage(tokens: [:], eventCount: 2, knownTotalTokens: 20)
+        let source = CostAttributionSource(eventCount: 2, pricedMachineCashUsd: "1")
+        let declared = CostQueryGroup(key: ["agent": "pulse", "wi": "none"], cost: cost, usage: usage,
+                                      attribution: CostAttribution(sources: ["classified": source]))
+        let job = CostQueryGroup(key: ["agent": "aki", "wi": "none"], cost: cost, usage: usage,
+                                 attribution: CostAttribution(sources: ["scheduled_job": source]))
+        XCTAssertEqual(CostTableColumn.wi.text(declared), "未声明 WI")
+        XCTAssertEqual(declared.detailHeadline, "未声明 WI")
+        XCTAssertEqual(declared.workItemMeaning, "会话没有声明所属 WI，也不是定时任务；金额照计，需补上声明。")
+        XCTAssertEqual(CostTableColumn.wi.text(job), "定时任务")
+        XCTAssertEqual(job.workItemMeaning, "已核实的定时任务用量，不属于任何 WI。")
+        for row in [declared, job] {
+            XCTAssertTrue(row.isNonWI)
+            XCTAssertFalse(row.hasWorkItemOutput)
+            XCTAssertEqual(row.outputText, "—")
+        }
+        XCTAssertEqual(CostQueryGroup(key: ["wi": "none"], cost: cost).title, "未声明 WI")
+        var selection = CostTableSelection(); selection.filters[.wi] = "未声明 WI"
+        XCTAssertEqual(selection.rows([declared, job]).count, 1)
     }
 
     /// The meter publisher's own keys read as plainly as the older ones; needs no replay.
@@ -754,13 +803,13 @@ extension CostDashboardTests {
         // Native session entrypoints read as they are, never as "unknown".
         XCTAssertEqual(["cli", "sdk", "codex_exec", "codex_app", "pi_cli", "relay", "codex:codex_vscode", "automation"]
             .map { CostQueryGroup(key: ["entrypoint": $0], cost: cost).title },
-                       ["命令行", "SDK", "Codex 命令行", "Codex App", "Pi 命令行", "Relay", "Codex（codex_vscode）", "无"])
-        XCTAssertEqual(CostQueryGroup(key: ["wi": "unassigned"], cost: cost).title, "WI 未关联")
-        XCTAssertEqual(CostTableColumn.wi.text(CostQueryGroup(key: ["wi": "unassigned"], cost: cost)), "未关联")
+                       ["命令行", "SDK", "Codex 命令行", "Codex App", "Pi 命令行", "Relay", "Codex（codex_vscode）", "自动任务"])
+        XCTAssertEqual(CostQueryGroup(key: ["wi": "unassigned"], cost: cost).title, "未关联 WI")
+        XCTAssertEqual(CostTableColumn.wi.text(CostQueryGroup(key: ["wi": "unassigned"], cost: cost)), "未关联 WI")
         XCTAssertEqual(CostAttribution(sources: [
             "undeclared": CostAttributionSource(eventCount: 3, pricedMachineCashUsd: "1"),
-            "unattributed": CostAttributionSource(eventCount: 1, pricedMachineCashUsd: "0")]).summary,
-                       "未声明 WI 3 条 · 未关联 1 条")
+            "unattributed": CostAttributionSource(eventCount: 1, pricedMachineCashUsd: "0")]).summary(wi: "unassigned"),
+                       "未声明 WI 3 条 · 未关联 WI 1 条")
     }
 
     func testPublishedWorkItemNamesReachTheRowsThatNameThem() throws {
@@ -796,21 +845,58 @@ extension CostDashboardTests {
         XCTAssertNil(CostWorkItem(id: wi, title: "t", summary: nil, status: nil).projectPageURL)
     }
 
+    /// Clicking the WI cell, in the card or the full window, opens the WI's project page;
+    /// other cells, and the WI cell of a row without a WI page, expand the row.
+    func testWiCellClickOpensTheProjectPageAndOtherCellsExpand() throws {
+        let wi = "wi_20260901_001"
+        let page = "/Users/me/.local/share/pulse/tools/scl-core/views/\(wi).html"
+        let cost = QueryMachineCost(machineCashUsd: "1", partialMachineCashUsd: nil,
+                                    cashBasis: "openrouter_standard_token_cash", reasons: [], unpriced: [])
+        var row = CostQueryGroup(key: ["agent": "pulse", "wi": wi], cost: cost)
+        row.workItem = CostWorkItem(id: wi, title: "无界工作环境", summary: nil, status: "active", projectPage: page)
+        XCTAssertEqual(CostCellClick.on(.wi, row), .openProjectPage(URL(fileURLWithPath: page)))
+        for column in CostTableColumn.allCases where column != .wi {
+            XCTAssertEqual(CostCellClick.on(column, row), .expand, column.rawValue)
+        }
+        // Merged Agent × WI rows keep the page.
+        var split = CostQueryGroup(key: ["agent": "pulse", "wi": wi, "model": "gpt"], cost: cost)
+        split.workItem = row.workItem
+        let merged = try XCTUnwrap(CostQueryGroup.workItemRows([row, split]).first)
+        XCTAssertNotNil(merged.parts)
+        XCTAssertEqual(CostCellClick.on(.wi, merged), .openProjectPage(URL(fileURLWithPath: page)))
+        // A WI without a published page expands.
+        var noPage = row; noPage.workItem = CostWorkItem(id: wi, title: "t", summary: nil, status: nil)
+        XCTAssertEqual(CostCellClick.on(.wi, noPage), .expand)
+        // Rows without a WI never open a page, even if a WI record were attached by mistake.
+        for value in ["cron:hestia-triage", "none", "undeclared", "unassigned", "ambiguous"] {
+            var other = CostQueryGroup(key: ["agent": "pulse", "wi": value], cost: cost)
+            other.workItem = row.workItem
+            XCTAssertEqual(CostCellClick.on(.wi, other), .expand, value)
+        }
+    }
+
     func testWiColumnNamesScheduledJobsAndMarksHolderSupplement() throws {
         let json = #"{"key":{"wi":"cron:hestia-triage"},"cost":{"machine_cash_usd":null,"partial_machine_cash_usd":"1.5","cash_basis":"openrouter_standard_token_cash","reasons":[],"unpriced":[]},"usage":{"tokens":{},"event_count":3,"known_total_tokens":30},"attribution":{"sources":{"declared":{"event_count":2,"priced_machine_cash_usd":"1"},"holder_supplement":{"event_count":1,"priced_machine_cash_usd":"0.5"}},"job":{"id":"hestia-triage","name":"Oikos 30 分钟异常分流"}}}"#
         let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
         let base = try decoder.decode(CostQueryGroup.self, from: Data(json.utf8))
         let attribution = try XCTUnwrap(base.attribution)
         XCTAssertEqual(attribution.sources["holder_supplement"]?.eventCount, 1)
-        XCTAssertEqual(attribution.summary, "声明 2 条 · 持有补充 1 条")
+        XCTAssertEqual(attribution.summary(wi: "cron:hestia-triage"), "声明 2 条 · 按会话写入归入 1 条")
         func row(_ wi: String, _ attribution: CostAttribution?) -> CostQueryGroup {
             var key = base.key; key["wi"] = wi
             return CostQueryGroup(key: key, cost: base.cost, usage: base.usage, attribution: attribution)
         }
         let job = row("cron:hestia-triage", attribution)
-        XCTAssertEqual(CostTableColumn.wi.text(job), "自动任务：Oikos 30 分钟异常分流")
-        XCTAssertEqual(job.outcomeText, "—")
-        XCTAssertEqual(CostTableColumn.wi.text(row("cron:other-job", attribution)), "自动任务：other-job")
+        // Every scheduler job is "定时任务" in the WI column; the task name is in the row detail.
+        XCTAssertEqual(CostTableColumn.wi.text(job), "定时任务")
+        XCTAssertEqual(job.detailHeadline, "定时任务")
+        XCTAssertEqual(job.workItemMeaning, "定时任务「Oikos 30 分钟异常分流」，由 Relay 调度运行，任务没有配置 WI。")
+        // A scheduler job's cell is cut at its tail, a WI ID in the middle.
+        XCTAssertTrue(CostTableColumn.wi.truncatesAtTail(job))
+        XCTAssertFalse(CostTableColumn.wi.truncatesAtTail(row("wi_20260901_001", attribution)))
+        XCTAssertFalse(CostTableColumn.agent.truncatesAtTail(job))
+        XCTAssertEqual(job.outputText, "—")
+        XCTAssertEqual(row("cron:other-job", attribution).workItemMeaning, "定时任务「other-job」，由 Relay 调度运行，任务没有配置 WI。")
         // The holder supplement is a colored mark, not a word in the cell.
         var named = row("wi_20260901_001", attribution)
         XCTAssertEqual(CostTableColumn.wi.text(named), "wi_20260901_001")
@@ -821,9 +907,9 @@ extension CostDashboardTests {
         XCTAssertEqual(named.holderSupplementCount, 1)
         XCTAssertEqual(named.workItem?.statusText, "进行中")
         XCTAssertEqual(CostTableColumn.wi.text(row("wi_20260901_001", nil)), "wi_20260901_001")
-        XCTAssertEqual(CostTableColumn.wi.text(row("ambiguous", attribution)), "待核验")
-        var selection = CostTableSelection(); selection.filters[.wi] = "自动任务"
-        XCTAssertEqual(selection.rows([job, row("cron", nil)]).count, 1)
+        XCTAssertEqual(CostTableColumn.wi.text(row("ambiguous", attribution)), "WI 待核验")
+        var selection = CostTableSelection(); selection.filters[.wi] = "定时任务"
+        XCTAssertEqual(selection.rows([job, row("cron", nil)]).count, 2)      // 调度任务与旧账本定时任务同一类
     }
 
     func testNoInteractiveEntrypointLabelKeepsCronAndUnknownDistinct() throws {
@@ -834,17 +920,22 @@ extension CostDashboardTests {
             var key = base.key; key["wi"] = "cron"; key["entrypoint"] = origin
             return CostQueryGroup(key: key, cost: base.cost, usage: base.usage)
         }
-        XCTAssertEqual(CostTableColumn.entrypoint.text(rows[0]), "无")
-        XCTAssertEqual(CostTableColumn.wi.text(rows[0]), "cron")
+        XCTAssertEqual(CostTableColumn.entrypoint.text(rows[0]), "自动任务")
+        XCTAssertEqual(CostTableColumn.wi.text(rows[0]), "定时任务")
         XCTAssertEqual(Array(rows[1...4]).map { CostTableColumn.entrypoint.text($0) },
                        ["飞书", "Telegram", "Codex App", "命令行"])
-        XCTAssertNotEqual(CostTableColumn.entrypoint.text(rows[5]), "无")
-        var selection = CostTableSelection(); selection.filters[.entrypoint] = "无"
+        XCTAssertNotEqual(CostTableColumn.entrypoint.text(rows[5]), "自动任务")
+        // One Agent × WI is one row; an entry filter picks the parts merged into it.
+        var selection = CostTableSelection(); selection.filters[.entrypoint] = "自动任务"
         let filtered = selection.rows(rows)
         XCTAssertEqual(filtered.count, 1)
-        XCTAssertEqual(filtered.first?.key["entrypoint"], "automation")
+        XCTAssertEqual(filtered.first?.parts?.map { $0.key["entrypoint"] }, ["automation"])
         XCTAssertEqual(filtered.first?.cost.amount, base.cost.amount)
-        XCTAssertEqual(CostTableSelection().rows(rows).count, origins.count)
+        XCTAssertEqual(CostTableColumn.entrypoint.text(try XCTUnwrap(filtered.first)), "自动任务")
+        let all = CostTableSelection().rows(rows)
+        XCTAssertEqual(all.count, 1)
+        XCTAssertEqual(all.first?.parts?.count, origins.count)
+        XCTAssertTrue(CostTableColumn.entrypoint.text(try XCTUnwrap(all.first)).hasSuffix("等 \(origins.count) 种"))
     }
 
     @MainActor
@@ -1000,13 +1091,16 @@ extension CostDashboardTests {
                 }
                 visit(hosting)
                 XCTAssertTrue(identifiers.contains("cost-joint-activity"))
-                XCTAssertTrue(identifiers.contains("cost-evidence-disclosure"))
-                XCTAssertFalse(identifiers.contains("cost-partial-evidence"), "Diagnostics are collapsed by default")
+                XCTAssertTrue(identifiers.contains("cost-preview-open-details"))
+                XCTAssertFalse(identifiers.contains("cost-statistics-detail"), "Statistics live in the full window")
                 XCTAssertTrue(tables.isEmpty,"Preview has no nested table scroll")
-                let visibleRows=identifiers.filter { $0.hasPrefix("cost-preview-row-") }.count
-                if name == "activity-today" { XCTAssertEqual(visibleRows, 1) }
+                // One line per Agent, every Agent listed: no per-WI rows and no five-row cut on the card.
+                let visibleRows=identifiers.filter { $0.hasPrefix("cost-agent-row-") }.count
+                let period: CostPeriod = name == "activity-many" ? .week : .today
+                let shown = try XCTUnwrap(doc.activityView(period: period, at: doc.generatedAt)).presentationRows
+                XCTAssertEqual(visibleRows, CostAgentSummary.summaries(CostTableSelection().rows(shown)).count, name)
+                XCTAssertFalse(identifiers.contains { $0.hasPrefix("cost-preview-row-") })
                 if name == "activity-empty" { XCTAssertEqual(visibleRows, 0) }
-                if name == "activity-many" { XCTAssertEqual(visibleRows, 5) }
                 let bitmap = try XCTUnwrap(hosting.bitmapImageRepForCachingDisplay(in:hosting.bounds))
                 hosting.cacheDisplay(in:hosting.bounds,to:bitmap)
                 let data = try XCTUnwrap(bitmap.representation(using:.png,properties:[:]))
@@ -1033,13 +1127,14 @@ extension CostDashboardTests {
             browser.window?.close()
         }
         let doc = try XCTUnwrap(inputs["activity-today"]?.document)
-        let expanded = NSHostingView(rootView:CostDashboardView(document:doc,now:doc.generatedAt,initialEvidenceExpanded:true))
+        let view = try XCTUnwrap(doc.activityView(period: .today, at: doc.generatedAt))
+        let expanded = NSHostingView(rootView:CostStatisticsDetail(document:doc,view:view,refresh:nil,now:doc.generatedAt))
         expanded.frame = NSRect(x:0,y:0,width:940,height:1100)
         expanded.layoutSubtreeIfNeeded()
         try await Task.sleep(nanoseconds:150_000_000)
         var found = false
-        func walk(_ node:NSView) { if node.identifier?.rawValue == "cost-partial-evidence" { found = true }; node.subviews.forEach(walk) }
-        walk(expanded); XCTAssertTrue(found, "Partial evidence remains available on expansion")
+        func walk(_ node:NSView) { if node.identifier?.rawValue == "cost-merged-pull-requests" { found = true }; node.subviews.forEach(walk) }
+        walk(expanded); XCTAssertTrue(found, "The full window's statistics keep the kernel PR total")
     }
 }
 
@@ -1073,18 +1168,37 @@ extension CostDashboardTests {
         XCTAssertEqual(view.groups.count, 2)
         XCTAssertEqual(view.presentationRows.count, 3)
         XCTAssertEqual(view.summary.usage.eventCount, 2)
-        XCTAssertEqual(view.groups.map(\.outcomeCount), [1, 1])
+        // The real publisher puts the known number in `count` for an `observed` projection:
+        // a lower bound, never a fact.
+        XCTAssertEqual(view.groups.map { $0.outcomes?.status }, ["observed", "observed"])
+        XCTAssertEqual(view.groups.map(\.outcomeCount), [nil, nil])
+        XCTAssertEqual(view.groups.map(\.outcomeKnownCount), [1, 1])
         XCTAssertEqual(Set(view.groups.flatMap { $0.outcomes?.refs ?? [] }).count, 1)
         let outputOnly = try XCTUnwrap(view.outcomeOnlyGroups?.first)
-        XCTAssertEqual(outputOnly.outcomeCount, 1)
+        XCTAssertEqual(outputOnly.outcomeKnownCount, 1)
         XCTAssertEqual(outputOnly.usage?.eventCount, 0)
         XCTAssertNil(outputOnly.cost.amount)
-        XCTAssertEqual(CostTableColumn.amount.text(outputOnly), "未提供")
+        XCTAssertEqual(CostTableColumn.amount.text(outputOnly), "—")
         XCTAssertEqual(view.validOutcomes?.items.first?.statusText, "已接受")
         XCTAssertFalse(view.presentationRows.contains { $0.key["wi"] == "wi_20260820_568" })
         // The output column is the kernel-merged PR count from the real publisher, beside the Outcomes.
         XCTAssertEqual(view.validPullRequests?.count, 2)
-        XCTAssertEqual(view.presentationRows.map(\.outputText), ["2 个 PR", "2 个 PR", "0 个 PR"])
+        XCTAssertEqual(view.presentationRows.map(\.outputText), ["2 个 PR · ≥1 项成果", "2 个 PR · ≥1 项成果", "≥1 项成果"])
+        // Merged per Agent × WI: the WI's PRs and its outcome appear once.
+        let merged = CostTableSelection().rows(view.presentationRows)
+        XCTAssertEqual(merged.count, 2)
+        XCTAssertEqual(Set(merged.map(\.outputText)), ["2 个 PR · ≥1 项成果", "≥1 项成果"])
+        XCTAssertEqual(merged.map { $0.outcomes?.status }, ["observed", "observed"], "Merging keeps the coverage")
+        // A lower bound does not match an exact count; it meets ">=" conditions.
+        var lowerBound = CostTableSelection(); lowerBound.filters[.outcome] = "1 项成果"
+        XCTAssertTrue(lowerBound.rows(view.presentationRows).isEmpty)
+        lowerBound.filters[.outcome] = "成果 >=1"
+        XCTAssertEqual(lowerBound.rows(view.presentationRows).count, 2)
+        lowerBound.filters[.outcome] = "=3"
+        XCTAssertTrue(lowerBound.rows(view.presentationRows).isEmpty)
+        lowerBound.filters[.outcome] = ">=3"
+        XCTAssertEqual(lowerBound.rows(view.presentationRows).map { $0.key["wi"] }, ["wi_20260822_730"])
+        XCTAssertEqual(merged.compactMap(\.cost.amount).reduce(0, +), view.groups.compactMap(\.cost.amount).reduce(0, +))
         XCTAssertEqual(view.presentationRows.first?.pullRequests?.item?.pullRequests.map(\.reviewText),
                        ["审核 92 分 · 1 轮", "审核 88 分 · 2 轮"])
         XCTAssertEqual(doc.pullRequestAnomalies?.headline, "近 7 天 未经内核合并 1 个 · 直接提交 main 1 个")
@@ -1113,10 +1227,12 @@ extension CostDashboardTests {
         XCTAssertEqual(selection.rows(rows).map(\.outputCount), [2,10])
         selection.filters[.outcome] = "0 个 PR"
         XCTAssertEqual(selection.rows(rows).map(\.outputCount), [0])
+        // Without an Outcome record every row says its outcomes are unknown; no number matches them.
         selection.filters[.outcome] = "未提供"
-        XCTAssertEqual(selection.rows(rows).count, 1)
-        XCTAssertNil(selection.rows(rows).first?.outputCount)
-        XCTAssertEqual(rows.map(\.outputText), ["2 个 PR", "10 个 PR", "0 个 PR", "未提供"])
+        XCTAssertEqual(selection.rows(rows).count, 4)
+        selection.filters[.outcome] = "成果 >=0"
+        XCTAssertTrue(selection.rows(rows).isEmpty)
+        XCTAssertEqual(rows.map(\.outputText), ["2 个 PR · 成果未提供", "10 个 PR · 成果未提供", "0 个 PR · 成果未提供", "未提供"])
     }
 
     @MainActor
@@ -1151,35 +1267,26 @@ extension CostDashboardTests {
         XCTAssertEqual(hosting.fittingSize.width,420,accuracy:1)
         XCTAssertEqual(hosting.fittingSize.height,580,accuracy:1)
         let anchors = ids(hosting)
-        for name in ["dashboard-section-heading","outcome-cost-section-heading","dashboard-wi-created","dashboard-merged-prs","global-authority-status","dashboard-codex-quota","dashboard-cc-quota"] {
+        for name in ["dashboard-section-heading","outcome-cost-section-heading","dashboard-wi-created","dashboard-merged-prs","dashboard-codex-quota","dashboard-cc-quota"] {
             XCTAssertTrue(anchors.contains(name),name)
         }
         XCTAssertFalse(anchors.contains("outcome-row-detail"))
         XCTAssertNil(find(hosting, CostGridContainer.self))
         XCTAssertTrue(anchors.contains("cost-compact-preview"))
-        XCTAssertEqual(anchors.filter { $0.hasPrefix("cost-preview-row-") }.count,3)
-        try render("overview")
         let rows = try XCTUnwrap(doc.activityView(period:.today,at:doc.generatedAt)).presentationRows
+        let agents = CostAgentSummary.summaries(CostTableSelection().rows(rows))
+        XCTAssertEqual(anchors.filter { $0.hasPrefix("cost-agent-row-") }.count, agents.count, "One row per Agent")
+        try render("overview")
+        // Expanding a row is the full window's: the card never shows a row's detail.
         let row = try XCTUnwrap(browser.selection.rows(rows).first)
         browser.select(row)
         try await Task.sleep(nanoseconds:150_000_000)
         hosting.layoutSubtreeIfNeeded()
-        XCTAssertTrue(ids(hosting).contains("outcome-row-detail"))
+        XCTAssertFalse(ids(hosting).contains("outcome-row-detail"))
         let selected = browser.selectedRowID
         browser.reconcile(rows)
         XCTAssertEqual(browser.selectedRowID,selected,"A normal refresh preserves the expanded stable row")
-        func named(_ node: NSView, _ id: String) -> NSView? {
-            if node.identifier?.rawValue == id { return node }
-            return node.subviews.compactMap { named($0,id) }.first
-        }
-        let details = try XCTUnwrap(named(hosting,"outcome-row-detail"))
-        details.scrollToVisible(details.bounds)
-        hosting.layoutSubtreeIfNeeded()
-        try render("detail")
         XCTAssertEqual(hosting.fittingSize.width,420,accuracy:1)
-        browser.select(row)
-        try await Task.sleep(nanoseconds:100_000_000)
-        XCTAssertNil(browser.selectedRowID)
     }
 }
 
@@ -1222,7 +1329,7 @@ extension CostDashboardTests {
             if let count = outcomes.count, count > 0 {
                 foundNativeOutput = true
                 XCTAssertTrue(outcomes.items.contains { $0.counted && $0.title != nil })
-                XCTAssertTrue(view.presentationRows.contains { ($0.outcomeCount ?? 0) > 0 })
+                XCTAssertTrue(view.presentationRows.contains { ($0.outcomeKnownCount ?? 0) > 0 })
             }
             XCTAssertNotNil(view.summary.cost.amount, "Output availability does not discard the existing priced consumption")
             for row in view.presentationRows {
@@ -1259,7 +1366,7 @@ extension CostDashboardTests {
         }
         XCTAssertNil(find(hosting,CostGridContainer.self))
         let rows=browser.selection.rows(view.presentationRows)
-        XCTAssertTrue(rows.contains { ($0.outcomeCount ?? 0)>0 })
+        XCTAssertTrue(rows.contains { ($0.outcomeKnownCount ?? 0)>0 })
         XCTAssertEqual(hosting.fittingSize.width,420,accuracy:1)
         if let folder=Bundle.main.object(forInfoDictionaryKey:"PulseTestRenderDirectory") as? String,
            !folder.isEmpty,let rep=hosting.bitmapImageRepForCachingDisplay(in:hosting.bounds) {
@@ -1267,7 +1374,7 @@ extension CostDashboardTests {
             try rep.representation(using:.png,properties:[:])?.write(to:URL(fileURLWithPath:folder)
                 .appendingPathComponent("real-native-outcome-month-420.png"))
         }
-        let row=try XCTUnwrap(rows.first { ($0.outcomeCount ?? 0)>0 })
+        let row=try XCTUnwrap(rows.first { ($0.outcomeKnownCount ?? 0)>0 })
         browser.select(row)
         try await Task.sleep(nanoseconds:150_000_000)
         XCTAssertEqual(browser.selectedRowID,row.id)
@@ -1278,7 +1385,7 @@ extension CostDashboardTests {
 
 extension CostDashboardTests {
     @MainActor
-    func testQuotaDisclosureRestoresTokensAndHidesResetInCompactPanel() async throws {
+    func testQuotaDisclosureShowsResetAndReasonOnlyWhenExpanded() async throws {
         let replay = try XCTUnwrap(replays()["outcome-dashboard"])
         let doc = replay.document
         func identifiers(_ root:NSView) -> [String] {
@@ -1293,13 +1400,12 @@ extension CostDashboardTests {
             defer { window.orderOut(nil) }
             try await Task.sleep(nanoseconds:150_000_000);host.layoutSubtreeIfNeeded()
             let ids=identifiers(host)
-            XCTAssertEqual(ids.filter { $0=="cost-evidence-disclosure" }.count,1)
+            XCTAssertFalse(ids.contains("cost-statistics-detail"), "Statistics live in the full window")
             XCTAssertEqual(ids.contains("codex-quota-reset-detail"),expanded)
-            XCTAssertEqual(ids.contains("codex-quota-today-tokens"),expanded)
+            XCTAssertEqual(ids.contains("codex-quota-unavailable"),expanded,"no Codex reading renders its reason, never 0")
             XCTAssertTrue(ids.contains("dashboard-cc-quota"))
             XCTAssertEqual(ids.contains("cc-quota-reset-detail"),expanded)
             XCTAssertEqual(ids.contains("cc-quota-unavailable"),expanded,"no CC reading renders its reason, never 0")
-            XCTAssertFalse(ids.contains("cost-partial-evidence"))
             XCTAssertEqual(host.fittingSize.width,420,accuracy:1)
             if let folder=Bundle.main.object(forInfoDictionaryKey:"PulseTestRenderDirectory") as? String,
                !folder.isEmpty,let image=host.bitmapImageRepForCachingDisplay(in:host.bounds) {
@@ -1319,9 +1425,9 @@ extension CostDashboardTests {
                      ("s2-weekly","S2 周复盘"),("s3-weekly","S3 周复盘"),("independent-weekly","独立周对账")]
         var rows: [[String: MetricScalar]] = names.map { id, title in
             ["id": .string(id), "title": .string(title), "owner": .string("fixture-owner"),
-             "status": .string("未运行 · 待恢复"), "color": .string("gray"),
-             "reason": .string("已按用户安排暂停，不修改业务开关"), "expectation": .string("本期结果按约定交付"),
-             "plan": .string("0 12 * * * (Asia/Shanghai)"), "progress": .string("当前没有启用中的技术阶段"),
+             "status": .string("暂停待恢复"), "color": .string("gray"),
+             "reason": .string("10-19 决定恢复，至今未部署"), "expectation": .string("本期结果按约定交付"),
+             "plan": .string("0 12 * * * (Asia/Shanghai)"),
              "source_at": .string("2026-09-18T00:00:00Z"), "expires_at": .string("2026-09-18T00:45:00Z")]
         }
         transform?(&rows)
@@ -1332,11 +1438,11 @@ extension CostDashboardTests {
         let now = OikosNode.date("2026-09-18T00:10:00Z")!
         let model = AutomationTasksViewModel(metrics: SnapshotMetrics(automationFixture()),now: now)
         XCTAssertEqual(model.tasks.count,9)
-        XCTAssertTrue(model.tasks.allSatisfy { $0.status == "未运行 · 待恢复" && $0.lamp == .gray })
+        XCTAssertTrue(model.tasks.allSatisfy { $0.status == "暂停待恢复" && $0.lamp == .gray })
         let changed = automationFixture { rows in rows[1]["status"] = .string("执行失败"); rows[1]["color"] = .string("red") }
         let active = AutomationTasksViewModel(metrics: SnapshotMetrics(changed),now: now)
         XCTAssertEqual(active.tasks[1].lamp,.red)
-        XCTAssertEqual(active.tasks.filter { $0.status == "未运行 · 待恢复" }.count,8)
+        XCTAssertEqual(active.tasks.filter { $0.status == "暂停待恢复" }.count,8)
         let expired = AutomationTasksViewModel(metrics: SnapshotMetrics(automationFixture()),now: now.addingTimeInterval(2700))
         XCTAssertEqual(expired.tasks.count,9)
         XCTAssertTrue(expired.tasks.allSatisfy { $0.lamp == .amber && $0.status == "数据待更新" })
@@ -1346,7 +1452,7 @@ extension CostDashboardTests {
         let model = AutomationTasksViewModel(metrics: SnapshotMetrics(automationFixture()),now: OikosNode.date("2026-09-18T00:10:00Z")!)
         for expanded in [Set<String>(), Set(["daily-companion"])] {
             let host = NSHostingView(rootView: ScrollView {
-                AutomationTasksSection(model: model,initiallyExpanded: expanded).padding(14)
+                AutomationTasksSection(model: model,initiallyExpanded: expanded,expandedGroups: ["ungrouped"]).padding(14)
             }.frame(width:420,height:580))
             let window=NSWindow(contentRect:NSRect(x:0,y:0,width:420,height:580),styleMask:[.titled],backing:.buffered,defer:false)
             window.contentView=host;window.orderFront(nil)
@@ -1369,38 +1475,55 @@ extension CostDashboardTests {
             }
         }
     }
+    /// Nine service rows as the exporter projects them: the four that do not run sit in「未激活」.
     private func groupedAutomationFixture() -> [Metric] {
         automationFixture { rows in
-            let groups = [("content","资讯交付",0),("content","资讯交付",0),("reports","报告与复盘",3),("patrol","巡检与异常处理",1),
-                          ("patrol","巡检与异常处理",1),("reports","报告与复盘",3),("reports","报告与复盘",3),("reports","报告与复盘",3),
-                          ("patrol","巡检与异常处理",1)]
+            let groups = [("content","资讯交付",0),("content","资讯交付",0),("inactive","未激活",6),("inactive","未激活",6),
+                          ("patrol","巡检与异常处理",1),("reports","报告与复盘",3),("inactive","未激活",6),("reports","报告与复盘",3),
+                          ("inactive","未激活",6)]
             for (i, group) in groups.enumerated() {
                 rows[i]["category"] = .string(group.0); rows[i]["category_title"] = .string(group.1)
                 rows[i]["category_rank"] = .number(Double(group.2))
-                rows[i]["plan_head"] = .string("计划未定"); rows[i]["plan_sub"] = .string("未部署 · 暂停")
-                rows[i]["node"] = .string("未运行")
                 rows[i]["coverage"] = .string("已读 3/3 个节点的任务来源")
+                rows[i]["node"] = .string("ownermac")
+                if group.0 == "inactive" {
+                    rows[i].merge(["plan_head": .string("计划未定"), "plan_sub": .string("未部署 · 暂停"), "node": .string("未运行"),
+                                   "category_origin_title": .string(i == 3 || i == 8 ? "巡检与异常处理" : "报告与复盘")]) { $1 }
+                } else {
+                    rows[i].merge(["status": .string("本轮跳过（有据）"), "color": .string("green"), "reason": .string(""),
+                                   "plan_head": .string("每日"), "plan_sub": .string("12:00"), "category_origin_title": .string("")]) { $1 }
+                }
             }
             rows[0].merge(["status": .string("文档已送达"), "color": .string("green"), "node": .string("oracle-node-1"),
                            "plan_head": .string("每日"), "plan_sub": .string("06:15"),
                            "last_result_at": .string("2026-09-17T22:17:00Z")]) { $1 }
             rows[1].merge(["status": .string("执行中"), "color": .string("orange"), "node": .string("oracle-node-1")]) { $1 }
+            // History stays in the exporter's query fields; the card shows none of it.
             rows[4].merge(["status": .string("执行失败"), "color": .string("red"), "node": .string("ownermac,tcloud"),
-                           "attention": .boolean(true), "note": .string("另有 2 轮历史问题未核销")]) { $1 }
+                           "attention": .boolean(true), "note": .string("另有 1 项历史待核销，不计入本期状态"),
+                           "history": .string("ownermac · oikos-daily · 上期欠交 2 轮（09-16 03:00 执行失败；09-15 03:00 执行失败）")]) { $1 }
+            rows[6]["status"] = .string("未获许可")
+            rows[7].merge(["status": .string("已执行 · 未核验"), "reason": .string("未配业务结果检查，只能确认程序跑完")]) { $1 }
             rows.append(["id": .string("job:ownermac:ken-heartbeat"), "title": .string("Ken 心跳"), "owner": .string("ken"),
                          "status": .string("结果待核验"), "color": .string("orange"), "node": .string("ownermac"),
                          "source_at": .string("2026-09-18T00:00:00Z"), "expires_at": .string("2026-09-18T00:45:00Z")])
         }
     }
-    func testAutomationGroupsByPurposeWithTwoLineColumnsAndGrayIdle() {
-        let model = AutomationTasksViewModel(metrics: SnapshotMetrics(groupedAutomationFixture()), now: OikosNode.date("2026-09-18T00:10:00Z")!)
-        XCTAssertEqual(model.groups.map(\.title), ["资讯交付", "巡检与异常处理", "报告与复盘", "用途待确认"])
-        XCTAssertEqual(model.groups.map { $0.tasks.count }, [2, 3, 4, 1])
-        XCTAssertEqual(model.purposeCount, 3)
-        XCTAssertEqual(model.groups[1].summary, "3 项 · 1 失败 · 2 未运行")
-        XCTAssertEqual(model.summary, "1 项失败 · 1 项待核对 · 1 项执行中 · 6 项未运行")
-        XCTAssertEqual(model.coverage, "已读 3/3 个节点的任务来源")
-        XCTAssertEqual(model.history.map(\.id), ["oikos-daily"])
+    func testAutomationGroupsByPurposeWithTwoLineColumnsAndGrayIdle() throws {
+        let now = OikosNode.date("2026-09-18T00:10:00Z")!
+        let model = AutomationTasksViewModel(metrics: SnapshotMetrics(groupedAutomationFixture()), now: now)
+        XCTAssertEqual(model.groups.map(\.title), ["资讯交付", "巡检与异常处理", "报告与复盘", "未激活", "用途待确认"])
+        XCTAssertEqual(model.groups.map { $0.tasks.count }, [2, 1, 2, 4, 1])
+        XCTAssertEqual(model.count, "10 项 · 5 类")
+        XCTAssertEqual(model.summary, "1 项失败 · 1 项待核对 · 1 项执行中 · 4 项未激活")
+        XCTAssertEqual(model.parts.map(\.lamp), [.red, .amber, .amber, .gray])
+        XCTAssertEqual(model.sourceLine, "已读 3/3 个节点的任务来源 · 09-18 08:00 读取 · 北京时间")
+        // A folded group names its own problems; a round in progress is not one to check.
+        XCTAssertEqual(model.groups.map(\.summary), ["2 项 · 1 执行中", "1 项 · 1 失败：Oikos 日检", "2 项",
+            "4 项 · 3 暂停待恢复 · 1 未获许可", "1 项 · 1 待核对：Ken 心跳"])
+        XCTAssertEqual(model.groups.map(\.lamp), [.amber, .red, .green, .gray, .amber])
+        // A standing gap is the row's own reason, read when the row is opened.
+        XCTAssertEqual(model.tasks.first { $0.title == "S3 周复盘" }?.reason, "未配业务结果检查，只能确认程序跑完")
         let morning = model.tasks[0]
         XCTAssertEqual(morning.nodeLine, "oracle-node-1")
         XCTAssertEqual(morning.lastResultLines.0, "09/18"); XCTAssertEqual(morning.lastResultLines.1, "06:17")
@@ -1408,22 +1531,91 @@ extension CostDashboardTests {
         XCTAssertEqual(model.tasks[4].nodeLine, "ownermac / tcloud")
         XCTAssertEqual(model.tasks[2].nodeLine, "节点待定")
         XCTAssertEqual(model.tasks[2].lastResultLines.0, "—")
+        XCTAssertEqual(model.tasks[2].originTitle, "报告与复盘")
         // Not running is gray text, never the orange of a pending check.
         XCTAssertEqual(model.tasks[2].lamp, .gray)
         XCTAssertEqual(AutomationTasksSection.textColor(.gray), .secondary)
         XCTAssertEqual(AutomationTasksSection.textColor(.amber), .orange)
-        // An exporter without groups keeps every row, under「用途待确认」.
-        let legacy = AutomationTasksViewModel(metrics: SnapshotMetrics(automationFixture()), now: OikosNode.date("2026-09-18T00:10:00Z")!)
+        // An exporter without the new fields keeps every row, under「用途待确认」, with nothing invented.
+        let legacy = AutomationTasksViewModel(metrics: SnapshotMetrics(automationFixture { rows in
+            rows[1]["expectation"] = nil; rows[1]["reason"] = nil
+        }), now: now)
         XCTAssertEqual(legacy.groups.map(\.title), ["用途待确认"]); XCTAssertEqual(legacy.groups[0].tasks.count, 9)
+        XCTAssertEqual(legacy.groups[0].summary, "9 项 · 9 未激活"); XCTAssertEqual(legacy.groups[0].lamp, .gray)
         XCTAssertEqual(legacy.tasks[0].planHead, "0 12 * * *"); XCTAssertEqual(legacy.tasks[0].planSub, "Asia/Shanghai")
+        XCTAssertEqual([legacy.tasks[1].expectation, legacy.tasks[1].reason, legacy.tasks[1].progress, legacy.tasks[1].originTitle],
+                       ["", "", "", ""])
+        // An expired source turns every row into「数据待更新」: the rows the exporter filed under「未激活」
+        // are then pending, and the folded group names them like any other.
+        let expired = AutomationTasksViewModel(metrics: SnapshotMetrics(groupedAutomationFixture()), now: now.addingTimeInterval(2700))
+        let stale = try XCTUnwrap(expired.groups.first { $0.id == AutomationTaskGroup.inactiveID })
+        XCTAssertEqual(stale.summary, "4 项 · 4 待核对：S1 日复盘、WI 日巡、S2 周复盘、独立周对账")
+        XCTAssertEqual(stale.lamp, .amber)
+        // Part of a node expired: the pending rows come first, then why the rest do not run.
+        let mixed = AutomationTasksViewModel(metrics: SnapshotMetrics(groupedAutomationFixture().map { metric in
+            guard case var .rows(rows) = metric.value else { return metric }
+            rows[2]["expires_at"] = .string("2026-09-18T00:05:00Z")
+            rows[3].merge(["status": .string("执行失败"), "color": .string("red")]) { $1 }
+            return Metric(id: metric.id, capabilityID: metric.capabilityID, status: metric.status, value: .rows(rows),
+                          unit: metric.unit, window: metric.window, quality: metric.quality, scope: metric.scope)
+        }), now: now)
+        let partly = try XCTUnwrap(mixed.groups.first { $0.id == AutomationTaskGroup.inactiveID })
+        XCTAssertEqual(partly.summary, "4 项 · 1 失败：WI 日巡 · 1 待核对：S1 日复盘 · 1 暂停待恢复 · 1 未获许可")
+        XCTAssertEqual(partly.lamp, .red)
+        // Nothing to report reads as one calm line.
+        let calm = AutomationTasksViewModel(metrics: SnapshotMetrics(automationFixture { rows in
+            for i in rows.indices { rows[i]["status"] = .string("已送达"); rows[i]["color"] = .string("green") }
+        }), now: now)
+        XCTAssertEqual(calm.summary, "本期任务都在按计划运行")
+    }
+    /// Several long task names failing in one purpose.
+    private func longNamesAutomationFixture() -> ([Metric], [String]) {
+        let names = ["Muse 自动办理 bot-exchange 字幕请求（ownermac）", "Steward 心跳（每周一核规矩、查数据）",
+                     "675 核 11-25 夜跑与 Pulse 合同", "图解播客：周日门禁+成稿+送出"]
+        let metrics = automationFixture { rows in
+            for i in rows.indices {
+                rows[i].merge(["category": .string(i < 4 ? "content" : "reports"), "category_title": .string(i < 4 ? "资讯交付" : "报告与复盘"),
+                               "category_rank": .number(i < 4 ? 0 : 3), "status": .string(i < 4 ? "执行失败" : "已送达"),
+                               "color": .string(i < 4 ? "red" : "green")]) { $1 }
+                if i < 4 { rows[i]["title"] = .string(names[i]) }
+            }
+        }
+        return (metrics, names)
     }
     @MainActor
-    func testAutomationRefreshKeepsOpenRowsAndClosedGroups() async throws {
+    func testAutomationFoldedGroupShowsEveryLongFailedTaskName() async throws {
+        let (metrics, names) = longNamesAutomationFixture()
+        let model = AutomationTasksViewModel(metrics: SnapshotMetrics(metrics), now: OikosNode.date("2026-09-18T00:10:00Z")!)
+        XCTAssertEqual(model.groups[0].summary, "4 项 · 4 失败：" + names.joined(separator: "、"))
+        for name in names { XCTAssertTrue(model.groups[0].summary.contains(name), name) }
+        let host = NSHostingView(rootView: ScrollView {
+            AutomationTasksSection(model: model).padding(14)
+        }.frame(width: 420, height: 580))
+        let window = NSWindow(contentRect: NSRect(x:0,y:0,width:420,height:580), styleMask:[.titled], backing:.buffered, defer:false)
+        window.contentView = host; window.orderFront(nil); defer { window.orderOut(nil) }
+        try await Task.sleep(nanoseconds: 150_000_000); host.layoutSubtreeIfNeeded()
+        func find(_ view: NSView, _ id: String) -> NSView? {
+            view.identifier?.rawValue == id ? view : view.subviews.compactMap { find($0, id) }.first
+        }
+        // The folded summary wraps to as many lines as the names need; nothing is cut at two lines.
+        let long = try XCTUnwrap(find(host, "automation-group-content")).frame.height
+        let short = try XCTUnwrap(find(host, "automation-group-reports")).frame.height
+        XCTAssertGreaterThan(long, short * 2.2, "four long names take more than two lines at 420 wide")
+        XCTAssertEqual(host.fittingSize.width, 420, accuracy: 1)
+        if let folder = Bundle.main.object(forInfoDictionaryKey: "PulseTestRenderDirectory") as? String,
+           !folder.isEmpty, let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
+            try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+            host.cacheDisplay(in: host.bounds, to: rep)
+            try rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: folder).appendingPathComponent("automation-groups-long-names.png"))
+        }
+    }
+    @MainActor
+    func testAutomationGroupsStartFoldedAndRefreshKeepsWhatTheReaderOpened() async throws {
         final class Box { var value = AutomationDisclosure() }
         let box = Box()
         let binding = Binding(get: { box.value }, set: { box.value = $0 })
         let now = OikosNode.date("2026-09-18T00:10:00Z")!
-        func render(_ metrics: [Metric], _ name: String) async throws -> Set<String> {
+        func render(_ metrics: [Metric], _ name: String) async throws -> (Set<String>, CGFloat) {
             let model = AutomationTasksViewModel(metrics: SnapshotMetrics(metrics), now: now)
             let host = NSHostingView(rootView: ScrollView {
                 AutomationTasksSection(model: model, disclosure: binding).padding(14)
@@ -1434,6 +1626,9 @@ extension CostDashboardTests {
             func ids(_ view: NSView) -> Set<String> {
                 Set([view.identifier?.rawValue].compactMap { $0 } + view.subviews.flatMap { Array(ids($0)) })
             }
+            func find(_ view: NSView, _ id: String) -> NSView? {
+                view.identifier?.rawValue == id ? view : view.subviews.compactMap { find($0, id) }.first
+            }
             XCTAssertEqual(host.fittingSize.width, 420, accuracy: 1)
             if let folder = Bundle.main.object(forInfoDictionaryKey: "PulseTestRenderDirectory") as? String,
                !folder.isEmpty, let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
@@ -1441,27 +1636,31 @@ extension CostDashboardTests {
                 host.cacheDisplay(in: host.bounds, to: rep)
                 try rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: folder).appendingPathComponent("automation-groups-\(name).png"))
             }
-            return ids(host)
+            return (ids(host), find(host, "automation-section")?.frame.height ?? 0)
         }
-        var anchors = try await render(groupedAutomationFixture(), "default")
-        XCTAssertTrue(anchors.isSuperset(of: ["automation-columns", "automation-summary", "automation-history",
-            "automation-group-content", "automation-group-patrol", "automation-group-reports", "automation-group-ungrouped"]))
-        XCTAssertTrue(anchors.contains("automation-row-morning-news"), "groups start open")
-        XCTAssertFalse(anchors.contains("automation-detail-morning-news"), "rows start folded")
-        box.value.expandedTasks.insert("morning-news"); box.value.collapsedGroups.insert("reports")
+        var (anchors, height) = try await render(groupedAutomationFixture(), "default")
+        XCTAssertTrue(anchors.isSuperset(of: ["automation-summary", "automation-group-content",
+            "automation-group-patrol", "automation-group-reports", "automation-group-inactive", "automation-group-ungrouped"]))
+        XCTAssertFalse(anchors.contains { $0.hasPrefix("automation-row-") }, "groups start folded")
+        XCTAssertFalse(anchors.contains("automation-columns"), "no column heads above folded groups")
+        XCTAssertFalse(anchors.contains("automation-history") || anchors.contains("automation-gaps"),
+                       "no history or gap list under the groups")
+        XCTAssertLessThan(height, 580, "the folded card fits the panel")
+        box.value.expandedGroups = ["content", "inactive"]; box.value.expandedTasks = ["morning-news", "s1-daily"]
         var refreshed = groupedAutomationFixture()
         if case var .rows(rows) = refreshed[0].value {
             rows[0]["status"] = .string("已送达"); rows[0]["source_at"] = .string("2026-09-18T00:05:00Z")
             refreshed = [Metric(id: "automation.tasks", capabilityID: "automation.service_results", status: .available,
                                 value: .rows(rows), unit: "tasks", window: "current", quality: .descriptive, scope: "test")]
         }
-        anchors = try await render(refreshed, "refreshed")
-        XCTAssertTrue(anchors.contains("automation-detail-morning-news"), "an opened row stays open after a refresh")
-        XCTAssertFalse(anchors.contains("automation-row-s1-daily"), "a closed group stays closed after a refresh")
+        (anchors, height) = try await render(refreshed, "refreshed")
+        XCTAssertTrue(anchors.isSuperset(of: ["automation-columns", "automation-row-morning-news", "automation-row-s1-daily",
+            "automation-detail-morning-news", "automation-detail-s1-daily"]), "opened groups and rows stay open after a refresh")
+        XCTAssertFalse(anchors.contains("automation-row-s3-weekly"), "a group left folded stays folded after a refresh")
         XCTAssertTrue(anchors.contains("automation-group-reports"))
     }
     @MainActor
-    func testOikosInsertedBetweenSummaryAndAuthorityAndInitiallyCollapsed() async throws {
+    func testOikosInsertedBetweenSummaryAndQuotaRowsAndInitiallyCollapsed() async throws {
         let doc=try document()
         for expanded in [false,true] {
             let host=NSHostingView(rootView:ScrollView {
@@ -1477,8 +1676,8 @@ extension CostDashboardTests {
             }
             let summary=try XCTUnwrap(find(host,"dashboard-platform-state"))
             let oikos=try XCTUnwrap(find(host,"oikos-overview"))
-            let authority=try XCTUnwrap(find(host,"global-authority-status"))
-            let ys=[summary,oikos,authority].map { $0.convert($0.bounds,to:host).midY }
+            let quota=try XCTUnwrap(find(host,"dashboard-codex-quota"))
+            let ys=[summary,oikos,quota].map { $0.convert($0.bounds,to:host).midY }
             XCTAssertTrue((ys[0]<ys[1] && ys[1]<ys[2]) || (ys[0]>ys[1] && ys[1]>ys[2]))
             XCTAssertEqual(find(host,"oikos-resource-details") != nil,expanded)
             XCTAssertEqual(host.fittingSize.width,420,accuracy:1)
@@ -1550,7 +1749,7 @@ extension CostDashboardTests {
         XCTAssertTrue(controller.visible.isEmpty)
         XCTAssertNil(controller.selectedID)
         controller.clearFilters()
-        XCTAssertEqual(controller.visible.count, rows.filter(\.hasActivity).count)
+        XCTAssertEqual(controller.visible.count, CostTableSelection().rows(rows).count)
     }
 
     @MainActor
@@ -1564,9 +1763,10 @@ extension CostDashboardTests {
                 let content = ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
                         CostDashboardView(document: doc, now: doc.generatedAt,
-                            initialEvidenceExpanded: expanded, initialQuotaExpanded: expanded,
+                            initialQuotaExpanded: expanded,
                             tablePreferences: nil)
-                        AutomationTasksSection(model: tasks, initiallyExpanded: expanded ? ["daily-companion"] : [])
+                        AutomationTasksSection(model: tasks, initiallyExpanded: expanded ? ["daily-companion"] : [],
+                                               expandedGroups: ["ungrouped"])
                     }.padding(14)
                 }.frame(width: 420, height: 580)
                     .background(Color(nsColor: .windowBackgroundColor))
@@ -1588,8 +1788,7 @@ extension CostDashboardTests {
                     XCTAssertEqual(rect.minX,14,accuracy:1)
                     XCTAssertEqual(rect.width,392,accuracy:1)
                 }
-                XCTAssertEqual(find(host,"cost-unassigned-scale") != nil,expanded)
-                XCTAssertEqual(find(host,"cost-effective-usage-time") != nil,expanded)
+                XCTAssertNil(find(host,"cost-statistics-detail"), "Statistics live in the full window")
                 if expanded {
                     let detail=try XCTUnwrap(find(host,"automation-detail-daily-companion"))
                     let row=try XCTUnwrap(find(host,"automation-row-daily-companion"))
@@ -1614,79 +1813,21 @@ extension CostDashboardTests {
 }
 
 
-extension CostDashboardTests {
-    @MainActor
-    func testRequestsHideOriginalDetailsWithoutLosingThem() async throws {
-        let item = try XCTUnwrap(InFlightWorkItem(row: [
-            "work_item_id": .string("wi_fixture"), "title": .string("在办事项：需要完整保留的业务目标"),
-            "owner": .string("pulse"), "status": .string("in_progress"), "days": .number(365), "open_days": .number(12),
-            "workflow_profile": .string("lightweight")]))
-        let alert = TriagedAlert(Alert(eventID: "request", projectionStatus: "event_only", severity: .warning,
-            capabilityID: "notify.action_package", title: "需要确认下一步：标题可以很长但不应撑大卡片",
-            occurredAt: Date(timeIntervalSince1970: 100), reason: "pulse 名下 · 挂 12 天 · wi_20260906_779｜原始请求全文不被摘要改写。", tier: .act, workItemID: item.workItemID), workItem: item)
-        for expanded in [false, true] {
-            let host = NSHostingView(rootView: ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    StatsCard {
-                        StatsSectionHeading(lamp: .amber, title: "要你出手", count: "1 项")
-                        ActAlertCard(alert: alert, initiallyExpanded: expanded)
-                    }
-                }.padding(14)
-            }.frame(width:420,height:580).background(Color(nsColor:.windowBackgroundColor)))
-            let window=NSWindow(contentRect:NSRect(x:0,y:0,width:420,height:580),styleMask:[.titled],backing:.buffered,defer:false)
-            window.appearance=NSAppearance(named:.aqua); window.contentView=host; window.orderFront(nil)
-            defer { window.orderOut(nil) }
-            try await Task.sleep(nanoseconds:150_000_000);host.layoutSubtreeIfNeeded()
-            func find(_ view:NSView,_ id:String)->NSView? {
-                if view.identifier?.rawValue == id { return view }
-                return view.subviews.compactMap { find($0,id) }.first
-            }
-            for prefix in ["act"] {
-                let id = "request"
-                let row = try XCTUnwrap(find(host, prefix+"-row-"+id))
-                let detail = find(host, prefix+"-detail-"+id)
-                let summary = try XCTUnwrap(find(host,prefix+"-summary-"+id))
-                let subtitle = try XCTUnwrap(find(host,prefix+"-title-"+id))
-                let first = summary.convert(summary.bounds,to:host)
-                let second = subtitle.convert(subtitle.bounds,to:host)
-                XCTAssertTrue(host.isFlipped ? first.midY < second.midY : first.midY > second.midY)
-                XCTAssertEqual(first.minX,second.minX,accuracy:1)
-                XCTAssertEqual(detail != nil, expanded)
-                let badge=try XCTUnwrap(find(host,prefix+"-status-age-"+id))
-                let bounds=badge.convert(badge.bounds,to:host)
-                XCTAssertGreaterThanOrEqual(bounds.minX,first.minX)
-                XCTAssertLessThanOrEqual(bounds.maxX,406)
-                XCTAssertNotNil(find(host,prefix+"-workflow-profile-"+id))
-                if let detail {
-                    XCTAssertEqual(detail.convert(detail.bounds,to:host).minX,
-                        row.convert(row.bounds,to:host).minX+16, accuracy:1)
-                }
-            }
-            XCTAssertEqual(host.fittingSize.width,420,accuracy:1)
-            if let folder=Bundle.main.object(forInfoDictionaryKey:"PulseTestRenderDirectory") as? String,!folder.isEmpty,
-               let rep=host.bitmapImageRepForCachingDisplay(in:host.bounds) {
-                host.cacheDisplay(in:host.bounds,to:rep)
-                try rep.representation(using:.png,properties:[:])?.write(to:URL(fileURLWithPath:folder)
-                    .appendingPathComponent("polish-requests-\(expanded ? "expanded" : "folded").png"))
-            }
-        }
-        XCTAssertEqual(alert.body,"原始请求全文不被摘要改写。")
-        XCTAssertEqual(item.days,365)
-    }
-}
-
 
 extension CostDashboardTests {
     func testAbsentSourceDetailsDoNotClaimThereAreZeroSources() throws {
         let doc = try document()
         var usage = try XCTUnwrap(doc.views.first).summary.usage
+        // F8 (walkthrough 12-03): no source detail and no paused node: no group with a lone sentence.
         usage.sourceDetails = nil
-        XCTAssertEqual(usage.sourceDetailsTitle, "数据源 · 明细未提供")
+        XCTAssertNil(usage.sourceDetailsTitle())
         usage.sourceDetails = []
-        XCTAssertEqual(usage.sourceDetailsTitle, "数据源 · 明细未提供")
+        XCTAssertNil(usage.sourceDetailsTitle())
+        // A paused node is still listed.
+        XCTAssertEqual(usage.sourceDetailsTitle(pausedPeers: 1), "数据源")
         usage.sourceDetails = [CostSourceDetail(label: "fixture", kind: "native", status: "unknown", reason: nil,
             filesSeen: 0, filesRead: 0, filesInvalid: 0, excludedDirectories: 0, latestUsageAt: nil, errors: [:], sourceRef: "ref")]
-        XCTAssertEqual(usage.sourceDetailsTitle, "数据源 · 1 项")
+        XCTAssertEqual(usage.sourceDetailsTitle(), "数据源 · 1 项")
         XCTAssertEqual(usage.sourceDetails?.first?.readStatusText, "读取情况待核验")
     }
 }
@@ -1696,28 +1837,46 @@ extension CostDashboardTests {
     @MainActor
     func testCurrentOperationIsIndependentOfReportingPeriodAndAuthority() throws {
         let now = Date()
-        func context(_ health: RuntimeHealth, at: Date?, incidents: [Incident] = []) -> DashboardStatusContext {
+        func context(_ health: RuntimeHealth, at: Date?, incidents: [Incident] = [], runtime: [Date?]? = nil) -> DashboardStatusContext {
             DashboardStatusContext(authority: GlobalAuthorityViewModel(projection: nil),
                 relay: RelayViewModel(metrics: SnapshotMetrics([]), hasSnapshot: true, at: now),
                 harness: HarnessViewModel(metrics: SnapshotMetrics([]), hasSnapshot: true),
-                health: health, incidents: incidents, observedAt: at)
+                health: health, incidents: incidents, observedAt: at, runtimeObservations: runtime ?? [at])
         }
+        let current = try currentOikosResources(now: now)
         let browser = CostBrowserState()
         for period in CostPeriod.allCases {
             browser.period = period
-            let status = context(.ok, at: now).currentStatus(now: now)
+            let status = context(.ok, at: now).currentStatus(now: now, resources: current)
             XCTAssertEqual(status.value,"正常"); XCTAssertEqual(status.lamp,.green)
         }
         for health in [RuntimeHealth.unknown, .stale] {
-            XCTAssertNotEqual(context(health,at:now).currentStatus(now:now).lamp,.green)
+            XCTAssertNotEqual(context(health,at:now).currentStatus(now:now,resources:current).lamp,.green)
         }
-        for time in [now.addingTimeInterval(1), now.addingTimeInterval(-2700)] {
-            XCTAssertEqual(context(.ok,at:time).currentStatus(now:now).value,"待更新")
-        }
-        XCTAssertEqual(context(.critical,at:now).currentStatus(now:now).lamp,.red)
-        XCTAssertEqual(context(.warning,at:now).currentStatus(now:now).lamp,.amber)
+        // Only an expired reading is 待更新; a missing or future-timed one cannot confirm anything.
+        XCTAssertEqual(context(.ok,at:now.addingTimeInterval(-2700)).currentStatus(now:now,resources:current).value,"待更新")
+        XCTAssertTrue(context(.ok,at:now.addingTimeInterval(1)).currentStatus(now:now,resources:current) == ("无法确认", "运行报告时间异常", .gray))
+        XCTAssertTrue(context(.ok,at:nil).currentStatus(now:now,resources:current) == ("无法确认", "运行证据读不到", .gray))
+        XCTAssertEqual(context(.critical,at:now).currentStatus(now:now,resources:current).lamp,.red)
+        XCTAssertEqual(context(.warning,at:now).currentStatus(now:now,resources:current).lamp,.amber)
+        // One word per lamp; the note names the source instead of repeating the value.
+        XCTAssertEqual(context(.critical,at:now).currentStatus(now:now,resources:current).value,"有异常")
+        XCTAssertEqual(context(.warning,at:now).currentStatus(now:now,resources:current).value,"需关注")
+        XCTAssertEqual(context(.warning,at:now).currentStatus(now:now,resources:current).note,"运行监测")
+        XCTAssertEqual(context(.unknown,at:now).currentStatus(now:now,resources:current).value,"无法确认")
+        XCTAssertEqual(context(.ok,at:now.addingTimeInterval(-2700)).currentStatus(now:now,resources:current).note,"运行读数已过期")
         let missing = OikosPlatformViewModel(metrics: SnapshotMetrics([]), now: now)
         XCTAssertNotEqual(context(.ok,at:now).currentStatus(now:now,resources:missing).lamp,.green)
+        XCTAssertTrue(context(.ok,at:now).currentStatus(now:now,resources:missing) == ("无法确认", "资源读数缺失", .gray),
+                      "missing resource evidence is not 已过期")
+        // Expired before publication: the publisher withholds the rows but says stale.
+        let withheld = OikosPlatformViewModel(metrics: SnapshotMetrics([]), now: now, sourceVerdict: "stale")
+        XCTAssertTrue(context(.ok,at:now).currentStatus(now:now,resources:withheld) == ("待更新", "资源读数已过期", .gray))
+        // Withheld for a future clock or a broken contract is not 资源读数缺失.
+        for (verdict, note) in [("time_anomaly", "资源报告时间异常"), ("incomplete", "资源读数不完整"), ("unavailable", "资源读数缺失")] {
+            let model = OikosPlatformViewModel(metrics: SnapshotMetrics([]), now: now, sourceVerdict: verdict)
+            XCTAssertTrue(context(.ok,at:now).currentStatus(now:now,resources:model) == ("无法确认", note, .gray), verdict)
+        }
         func event(_ state: String) throws -> Incident {
             var object: [String:Any] = ["incidentKey":"example", "episodeID":"example-1", "state":state,
                 "severity":"warning", "capabilityID":"runtime", "scope":"test", "title":"observed", "whatHappened":"test",
@@ -1727,8 +1886,59 @@ extension CostDashboardTests {
             if state == "resolved" { object["resolvedAt"] = now.addingTimeInterval(-1).timeIntervalSinceReferenceDate }
             return try JSONDecoder().decode(Incident.self,from:JSONSerialization.data(withJSONObject:object))
         }
-        XCTAssertEqual(context(.ok,at:now,incidents:[try event("resolved")]).currentStatus(now:now).value,"正常")
-        XCTAssertEqual(context(.ok,at:now,incidents:[try event("open")]).currentStatus(now:now).lamp,.amber)
+        XCTAssertEqual(context(.ok,at:now,incidents:[try event("resolved")]).currentStatus(now:now,resources:current).value,"正常")
+        XCTAssertEqual(context(.ok,at:now,incidents:[try event("open")]).currentStatus(now:now,resources:current).lamp,.amber)
+        // 正常 needs every runtime reading present and no later than the snapshot; the snapshot time never stands in.
+        let snapshot = now.addingTimeInterval(-60)
+        let unreadable = ("无法确认", "运行证据读不到", StatusLamp.gray), future = ("无法确认", "运行报告时间异常", StatusLamp.gray)
+        for (runtime, expected, label) in [
+            ([nil], unreadable, "missing"), ([], unreadable, "none reported"),
+            ([snapshot.addingTimeInterval(-30), nil], unreadable, "one valid, one missing"),
+            ([snapshot.addingTimeInterval(60)], future, "after the snapshot"),
+            ([snapshot.addingTimeInterval(-30), now.addingTimeInterval(60)], future, "one valid, one in the future"),
+            ([snapshot.addingTimeInterval(-2700)], ("待更新", "运行读数已过期", StatusLamp.gray), "oldest reading expired"),
+        ] as [([Date?], (String, String, StatusLamp), String)] {
+            XCTAssertTrue(context(.ok, at: snapshot, runtime: runtime).currentStatus(now: now, resources: current) == expected, label)
+        }
+        // Without resource readings there is no 正常 either.
+        XCTAssertTrue(context(.ok, at: snapshot).currentStatus(now: now, resources: missing) == ("无法确认", "资源读数缺失", .gray))
+        // Gaps and bad times come before expiry: an expired runtime reading next to missing, mistimed or
+        // incomplete resources is 无法确认 about the resources, not 待更新.
+        let old = now.addingTimeInterval(-46 * 60)
+        for (verdict, note) in [("unavailable", "资源读数缺失"), ("time_anomaly", "资源报告时间异常"), ("incomplete", "资源读数不完整")] {
+            let model = OikosPlatformViewModel(metrics: SnapshotMetrics([]), now: now, sourceVerdict: verdict)
+            XCTAssertTrue(context(.ok, at: old).currentStatus(now: now, resources: model) == ("无法确认", note, .gray), verdict)
+            XCTAssertTrue(context(.stale, at: snapshot).currentStatus(now: now, resources: model) == ("无法确认", note, .gray), verdict)
+            XCTAssertTrue(context(.ok, at: snapshot, runtime: [old]).currentStatus(now: now, resources: model) == ("无法确认", note, .gray), verdict)
+        }
+        // Expired runtime with a missing runtime reading is still 无法确认; both complete but old is 待更新.
+        XCTAssertTrue(context(.ok, at: old, runtime: [nil]).currentStatus(now: now, resources: current) == unreadable)
+        XCTAssertTrue(context(.ok, at: old).currentStatus(now: now, resources: withheld) == ("待更新", "运行读数已过期", .gray))
+        XCTAssertTrue(context(.ok, at: snapshot).currentStatus(now: now, resources: withheld) == ("待更新", "资源读数已过期", .gray))
+    }
+
+    /// The platform tile names the untrustworthy boards only while the WI ledger read failed, is stale or incomplete.
+    func testWorkItemFactsWarningAppearsOnlyWithoutACurrentValidatedLedgerRead() {
+        let now = Date()
+        func projection(status: String, materialized: Int) -> GlobalAuthorityProjection {
+            GlobalAuthorityProjection(schemaVersion: "pulse_stats_global_read_model/v1", status: status, scope: "global",
+                authorityRevision: nil, requiredEndpointCount: 4, materializedEndpointCount: materialized,
+                materializationDigest: nil, freshness: "fresh", degradedReasons: [])
+        }
+        func warning(_ projection: GlobalAuthorityProjection?, at observed: Date?) -> String? {
+            DashboardStatusContext(authority: GlobalAuthorityViewModel(projection: projection),
+                relay: RelayViewModel(metrics: SnapshotMetrics([]), hasSnapshot: true, at: now),
+                harness: HarnessViewModel(metrics: SnapshotMetrics([]), hasSnapshot: true),
+                health: .ok, incidents: [], observedAt: observed, runtimeObservations: [observed]).workItemFactsWarning(now: now)
+        }
+        XCTAssertNil(warning(projection(status: "validated", materialized: 4), at: now))
+        for (label, value, observed) in [
+            ("export failed", nil, now),
+            ("incomplete", projection(status: "partial", materialized: 3), now),
+            ("stale snapshot", projection(status: "validated", materialized: 4), now.addingTimeInterval(-2700)),
+        ] as [(String, GlobalAuthorityProjection?, Date?)] {
+            XCTAssertEqual(warning(value, at: observed), "WI 账本读数不可信：在办、要你出手、WI 数暂不准", label)
+        }
     }
 
     @MainActor
@@ -1751,7 +1961,8 @@ extension CostDashboardTests {
         func ids(_ v:NSView)->[String] { [v.identifier?.rawValue].compactMap{$0}+v.subviews.flatMap(ids) }
         func grid(_ v:NSView)->CostGridContainer? { (v as? CostGridContainer) ?? v.subviews.compactMap(grid).first }
         XCTAssertNil(grid(host))
-        XCTAssertEqual(ids(host).filter{$0.hasPrefix("cost-preview-row-")}.count,min(5,browser.selection.rows(rows).count))
+        let agentRows=CostAgentSummary.summaries(CostTableSelection().rows(rows)).count
+        XCTAssertEqual(ids(host).filter{$0.hasPrefix("cost-agent-row-")}.count,agentRows)
         let selected=try XCTUnwrap(browser.selection.rows(rows).first)
         browser.select(selected)
         browser.openDetails(store:store,preferences:nil)
@@ -1765,7 +1976,8 @@ extension CostDashboardTests {
         try await Task.sleep(nanoseconds:100_000_000)
         XCTAssertEqual(browser.selection.filters[.agent],"no-match")
         XCTAssertNil(browser.selectedRowID)
-        XCTAssertEqual(ids(host).filter{$0.hasPrefix("cost-preview-row-")}.count,0)
+        // The card keeps every Agent; its entry counts the filtered full table.
+        XCTAssertEqual(ids(host).filter{$0.hasPrefix("cost-agent-row-")}.count,agentRows)
         coordinator.clearFilters()
         browser.select(selected)
         try await Task.sleep(nanoseconds:100_000_000);full.layoutSubtreeIfNeeded()
@@ -1840,7 +2052,7 @@ extension CostDashboardTests {
                     grid.table.scrollColumnToVisible(7);grid.layoutSubtreeIfNeeded()
                     let headerClip=try XCTUnwrap(grid.filters.superview as? NSClipView)
                     XCTAssertEqual(headerClip.bounds.minX,scroll.contentView.bounds.minX,accuracy:1)
-                    let chosen = rows[selectedIndex]; selectedIndex += 1
+                    let chosen = coordinator.visible[selectedIndex % coordinator.visible.count]; selectedIndex += 1
                     coordinator.select(chosen);coordinator.update(rows,scope:"all")
                     XCTAssertEqual(coordinator.selectedID,chosen.id)
                     grid.table.tableColumns[1].width=130
@@ -1943,54 +2155,6 @@ extension CostDashboardTests {
 
 
 extension CostDashboardTests {
-    @MainActor
-    func testCreationBadgesFitRealPanelInBothAppearances() async throws {
-        let ages: [Double?] = [0,7,8,30,31,nil]
-        let items=try ages.enumerated().map { index,age in
-            try XCTUnwrap(InFlightWorkItem(row:[
-                "work_item_id":.string("wi_20260919_00\(index)"),"owner":.string(index==4 ? "Long-owner-for-layout" : "pulse"),
-                "title":.string("原WI标题：辅助说明保持完整，详情默认收起"),
-                "status":.string(index==4 ? "awaiting_verification" : "in_progress"),
-                "days":.number(999),"open_days":age.map(MetricScalar.number) ?? .null]))
-        }
-        let alerts=items.map { item in
-            TriagedAlert(Alert(eventID:"request-"+item.id,projectionStatus:"event_only",severity:.warning,
-                capabilityID:"notify.action_package",title:item.title,occurredAt:Date(timeIntervalSince1970:100),
-                reason:"pulse｜原请求",tier:.act,workItemID:item.workItemID),workItem:item)
-        }
-        for dark in [false,true] {
-            let host=NSHostingView(rootView:ScrollView {
-                StatsCard {
-                    StatsSectionHeading(lamp:.amber,title:"要你出手",count:"6 项")
-                    ForEach(alerts) { ActAlertCard(alert:$0) }
-                }.padding(14)
-            }.frame(width:420,height:580).background(Color(nsColor:.windowBackgroundColor)))
-            let window=NSWindow(contentRect:NSRect(x:0,y:0,width:420,height:580),styleMask:[.titled],backing:.buffered,defer:false)
-            window.appearance=NSAppearance(named:dark ? .darkAqua : .aqua)
-            window.contentView=host;window.orderFront(nil);defer { window.orderOut(nil) }
-            try await Task.sleep(nanoseconds:150_000_000);host.layoutSubtreeIfNeeded()
-            func find(_ view:NSView,_ id:String)->NSView? {
-                if view.identifier?.rawValue==id { return view }
-                return view.subviews.compactMap { find($0,id) }.first
-            }
-            for alert in alerts {
-                let badge=try XCTUnwrap(find(host,"act-status-age-"+alert.id))
-                let rect=badge.convert(badge.bounds,to:host)
-                XCTAssertGreaterThanOrEqual(rect.minX,14);XCTAssertLessThanOrEqual(rect.maxX,406)
-                XCTAssertNil(find(host,"act-detail-"+alert.id))
-            }
-            XCTAssertEqual(host.fittingSize.width,420,accuracy:1)
-            if let folder=Bundle.main.object(forInfoDictionaryKey:"PulseTestRenderDirectory") as? String,!folder.isEmpty,
-               let rep=host.bitmapImageRepForCachingDisplay(in:host.bounds) {
-                host.cacheDisplay(in:host.bounds,to:rep)
-                try rep.representation(using:.png,properties:[:])?.write(to:URL(fileURLWithPath:folder)
-                    .appendingPathComponent("wi-age-badges-\(dark ? "dark" : "light").png"))
-            }
-        }
-    }
-}
-
-extension CostDashboardTests {
     func testBoundedUnpricedEvidenceKeepsActualCountAndRejectsBadCounts() throws {
         let samples: [[String: Any]] = (0..<2).map { ["fact_ref": "ccf1_" + String(repeating: "a", count: 63) + String($0), "reason": "missing_or_invalid_price"] }
         var object: [String: Any] = ["machine_cash_usd": NSNull(), "partial_machine_cash_usd": "1",
@@ -2040,7 +2204,7 @@ extension CostDashboardTests {
         XCTAssertEqual(row.subcallLabel, "子调用")
         XCTAssertEqual(CostTableColumn.entrypoint.text(row), "Codex App · 子调用")
         XCTAssertEqual(CostTableColumn.runtime.text(row), "Pi")
-        XCTAssertEqual(CostTableColumn.wi.text(row), "未关联")
+        XCTAssertEqual(CostTableColumn.wi.text(row), "未关联 WI")
         XCTAssertEqual(row.cost.exactAmount, "1.23456")
         XCTAssertEqual(row.detail?.subcalls?.items.first?.chain, "Codex → Pi")
         XCTAssertEqual(subcallRow(total: 9).subcallLabel, "含子调用")
@@ -2124,7 +2288,8 @@ extension CostDashboardTests {
     @MainActor
     private func ccQuotaIDs(_ doc: CostDashboard?, now: Date, relay: RelayViewModel) async throws -> Set<String> {
         let context = DashboardStatusContext(authority: GlobalAuthorityViewModel(projection: nil), relay: relay,
-            harness: HarnessViewModel(metrics: SnapshotMetrics([]), hasSnapshot: true), health: .ok, incidents: [], observedAt: now)
+            harness: HarnessViewModel(metrics: SnapshotMetrics([]), hasSnapshot: true), health: .ok, incidents: [], observedAt: now,
+            runtimeObservations: [now])
         let view = CostDashboardView(document: doc, now: now, initialCCQuotaExpanded: true,
                                      tablePreferences: nil, statusContext: context)
         let host = NSHostingView(rootView: ScrollView { view.padding(14) }.frame(width: 420, height: 900))
@@ -2177,7 +2342,6 @@ extension CostDashboardTests {
         }
         var ids = try await ccQuotaIDs(withCC, now: now, relay: relay)
         XCTAssertTrue(ids.contains("cc-quota-today-tokens"))
-        XCTAssertTrue(ids.contains("cc-quota-5h-detail"))
         XCTAssertFalse(ids.contains("cc-quota-today-none"))
 
         // Replay has only Codex rows and unproven coverage: no CC row is not zero usage.
@@ -2185,7 +2349,6 @@ extension CostDashboardTests {
         XCTAssertTrue(ids.contains("cc-quota-today-none"))
         XCTAssertFalse(ids.contains("cc-quota-today-tokens"))
         XCTAssertFalse(ids.contains("cc-quota-today-zero"))
-        XCTAssertFalse(ids.contains("cc-quota-5h-detail"))
 
         let complete = try ccReplay { view in
             var summary = view["summary"] as! [String: Any]
@@ -2227,7 +2390,7 @@ extension CostDashboardTests {
         XCTAssertEqual(view.groups.map(\.cost), oldView.groups.map(\.cost))
         XCTAssertEqual(view.groups.map(\.usage), oldView.groups.map(\.usage))
         XCTAssertTrue(view.groups.allSatisfy { CostTableColumn.tenant.text($0) == "Declared team A" })
-        XCTAssertEqual(view.populationScopeText, "全平台 · 已登记活动")
+        XCTAssertEqual(view.populationScope, "all_registered_tenants")
         XCTAssertTrue(oldView.groups.allSatisfy { CostTableColumn.tenant.text($0) == "租户未知" })
     }
 
@@ -2280,7 +2443,7 @@ extension CostDashboardTests {
         XCTAssertNotEqual(first.id, second.id)
         XCTAssertEqual(CostTableSelection().rows([first, second]).count, 2)
         var selection = CostTableSelection(); selection.filters[.tenant] = "team B"
-        XCTAssertEqual(selection.rows([first, second]).map(\.id), [second.id])
+        XCTAssertEqual(selection.rows([first, second]).map(\.id), [CostQueryGroup(key: second.workItemKey, cost: second.cost).id])
         var missingKey = first.key;missingKey["tenant"] = "unassigned"
         let missing = CostQueryGroup(key: missingKey, cost: first.cost, usage: first.usage)
         XCTAssertEqual(missing.tenantText, "租户未知")
@@ -2302,7 +2465,7 @@ extension CostDashboardTests {
         }
         let grid = try XCTUnwrap(table(host))
         XCTAssertEqual(grid.tableColumns.map { $0.identifier.rawValue }, ["tenant", "agent", "wi", "outcome", "amount", "entrypoint", "node", "runtime", "model"])
-        XCTAssertEqual(grid.numberOfRows, rows.count)
+        XCTAssertEqual(grid.numberOfRows, CostTableSelection().rows(rows).count)
         if let output = Bundle.main.object(forInfoDictionaryKey: "PulseTestRenderDirectory") as? String,
            let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
             host.cacheDisplay(in: host.bounds, to: bitmap)
@@ -2335,7 +2498,7 @@ extension CostDashboardTests {
             XCTAssertEqual(view.watermark, 1244)
             XCTAssertEqual(view.query.groupBy, ["tenant", "agent", "wi", "entrypoint", "node", "runtime", "model"])
             XCTAssertEqual(view.summary.usage.eventCount, counts[period])
-            XCTAssertEqual(view.populationScopeText, "全平台 · 已登记活动")
+            XCTAssertEqual(view.populationScope, "all_registered_tenants")
             XCTAssertTrue(view.groups.filter { $0.key["tenant"] == "owner" }.allSatisfy { $0.tenantText == "owner" })
             XCTAssertTrue(view.groups.filter { $0.key["tenant"] == "unassigned" }.allSatisfy { $0.tenantText == "租户未知" })
             let host = NSHostingView(rootView: CostActivityTable(rows: view.groups, scope: "actual-published-\(period.rawValue)", preferences: nil))
@@ -2345,7 +2508,7 @@ extension CostDashboardTests {
                 return node.subviews.compactMap(table).first
             }
             let grid = try XCTUnwrap(table(host))
-            XCTAssertEqual(grid.numberOfRows, view.groups.count)
+            XCTAssertEqual(grid.numberOfRows, CostTableSelection().rows(view.groups).count)
             XCTAssertEqual(grid.tableColumns.map { $0.identifier.rawValue }, ["tenant", "agent", "wi", "outcome", "amount", "entrypoint", "node", "runtime", "model"])
         }
     }
@@ -2385,6 +2548,18 @@ extension CostDashboardTests {
         adjusted.total = CostAdjustedTotal(knownTotalTokens: nil, pricedMachineCashUsd: "3.75")
         XCTAssertEqual(adjusted.adjustedTotalAmount, Decimal(string: "3.75"))
         XCTAssertEqual(adjusted.adjustmentNote, "含调整 −$1.25")
+        // The price basis stays on every path; adjustment and retained-data notes are added, never swapped in.
+        XCTAssertEqual(CostQueryView.totalCostNote(adjustment: plain.adjustmentNote, retained: nil), "按 API 报价折算")
+        XCTAssertEqual(CostQueryView.totalCostNote(adjustment: adjusted.adjustmentNote, retained: nil),
+                       "按 API 报价折算 · 含调整 −$1.25")
+        XCTAssertEqual(CostQueryView.totalCostNote(adjustment: nil, retained: "截至 10:20"), "按 API 报价折算 · 截至 10:20")
+        XCTAssertEqual(CostQueryView.totalCostNote(adjustment: adjusted.adjustmentNote, retained: "截至 10:20"),
+                       "按 API 报价折算 · 含调整 −$1.25 · 截至 10:20")
+        // F3 (walkthrough 12-03): the full window's total line names the same amount with the tile's word.
+        XCTAssertEqual(plain.totalLine(collectionBacklog: nil), "按 API 报价折算 $5.00")
+        XCTAssertTrue(plain.totalLine(collectionBacklog: nil).hasPrefix(CostQueryView.priceBasis))
+        XCTAssertTrue(CostQueryView.totalCostNote(adjustment: nil, retained: nil).hasPrefix(CostQueryView.priceBasis))
+        XCTAssertFalse(plain.totalLine(collectionBacklog: nil).contains("标准成本"))
         XCTAssertEqual(CostText.signedDecimal("-0.5"), Decimal(string: "-0.5"))
         XCTAssertNil(CostText.signedDecimal("--1"))
         let doc = try document { object in
@@ -2475,9 +2650,14 @@ extension CostDashboardTests {
             CostQueryGroup(key: ["agent": "pulse", "wi": wi, "entrypoint": "cli", "node": "ownermac", "runtime": "cc", "model": "m"],
                            cost: value, usage: CostGroupUsage(tokens: [:], eventCount: 1, knownTotalTokens: nil))
         }
-        let view = dashboardView(mixed, events: 2, groups: [row("wi_a", gapOnly), row("wi_b", mixed)])
-        XCTAssertEqual(view.reasonClassCounts.anomaly, 1)
-        XCTAssertEqual(view.reasonClassCounts.proofGapOnly, 1)
+        // A merged row keeps both classes: the anomaly still reads as one.
+        let merged = CostTableSelection().rows([row("wi_a", gapOnly), {
+            var other = row("wi_a", mixed); other = CostQueryGroup(key: other.key.merging(["model": "n"]) { $1 },
+                                                                   cost: mixed, usage: other.usage); return other }()])
+        XCTAssertEqual(merged.count, 1)
+        XCTAssertTrue(merged[0].cost.hasAnomaly)
+        XCTAssertEqual(merged[0].cost.note, "部分用量尚未关联 WI")
+        XCTAssertEqual(merged[0].cost.amount, Decimal(5))
     }
 
     func testActiveAgentsAcrossTenantsAreCountedOnceAndNamedInDetail() {
@@ -2520,7 +2700,7 @@ extension CostDashboardTests {
     }
 
     @MainActor
-    func testWorkItemCellsFollowThePeriodAndRefuseAnotherDay() {
+    func testWorkItemCellsFollowThePeriodAndRefuseAnotherDay() throws {
         let now = Date(timeIntervalSince1970: 1_792_390_000) // 2026-10-19 13:26 CST, Monday
         func count(_ id: String, _ value: Double) -> Metric {
             Metric(id: id, capabilityID: "s2.ledger_invariants", status: .available, value: .number(value),
@@ -2533,7 +2713,7 @@ extension CostDashboardTests {
             DashboardStatusContext(authority: GlobalAuthorityViewModel(projection: nil),
                 relay: RelayViewModel(metrics: metrics, hasSnapshot: true, at: now),
                 harness: HarnessViewModel(metrics: metrics, hasSnapshot: true),
-                health: .ok, incidents: [], observedAt: observed)
+                health: .ok, incidents: [], observedAt: observed, runtimeObservations: [observed])
         }
         let current = context(at: now.addingTimeInterval(-60))
         XCTAssertTrue(current.workItemCounts(period: .today, now: now) == (0, 1))
@@ -2542,7 +2722,14 @@ extension CostDashboardTests {
         let yesterday = context(at: now.addingTimeInterval(-14 * 3600))
         XCTAssertTrue(yesterday.workItemCounts(period: .month, now: now) == (nil, nil))
         XCTAssertTrue(context(at: now.addingTimeInterval(-2700)).workItemCounts(period: .today, now: now) == (nil, nil))
-        XCTAssertEqual(current.currentStatus(now: now).note, "已监测项均正常")
+        XCTAssertEqual(current.currentStatus(now: now, resources: try currentOikosResources(now: now)).note, "14:05 检查")
+        // The WI 数 tile: both counts in the value, only the period in the subtitle.
+        let month = current.workItemCounts(period: .month, now: now)
+        XCTAssertEqual(DashboardStatusContext.workItemCountsValue(month), "30 / 23")
+        XCTAssertEqual(DashboardStatusContext.workItemCountsNote(period: .today), "今日新增/关闭")
+        XCTAssertEqual(DashboardStatusContext.workItemCountsNote(period: .week), "本周新增/关闭")
+        XCTAssertEqual(DashboardStatusContext.workItemCountsNote(period: .month), "本月新增/关闭")
+        XCTAssertEqual(DashboardStatusContext.workItemCountsValue((nil, nil)), "— / —")
     }
 }
 
@@ -2564,28 +2751,32 @@ extension CostDashboardTests {
         }
         let rows: [[String: MetricScalar]] = [
             ["kind": .string("board"), "id": .string("board"), "wi_total": .number(4), "contract_total": .number(2),
-             "contracts_available": .boolean(true)],
+             "contracts_available": .boolean(true), "main_total": .number(1)],
             agent("pulse", "待接合同 1（5 天） · 交回待处理 1 · 停滞 WI 1"),
             entry("op_wait", "pulse", kind: "contract", line: "Hestia：GROK 周配额纳入 Stats", status: "待接 5 天", stuck: true, mainOnly: true),
             entry("op_back", "pulse", kind: "contract", line: "Hestia 交回：AGENTS.md 写明声明 WI，并且这一句足够长需要在一行里截断", status: "交回待处理 17 时", stuck: true),
             entry("wi_20261015_938", "pulse", kind: "wi", line: "PULSE 生产态标准 3：存量 WI 清零", status: "10 天没推进", stuck: true),
-            entry("wi_20261015_422", "pulse", kind: "wi", line: "经营 PULSE 平台", status: "17 时前", stuck: false),
+            entry("wi_20261015_422", "pulse", kind: "wi", line: "经营 PULSE 平台", status: "17 时前", stuck: false, mainOnly: true),
             agent("amanda", "最近 7 时前"), entry("wi_amanda", "amanda", kind: "wi", line: "重建 Agent 工作区", status: "7 时前", stuck: false),
             agent("ken", "最近 8 时前"), entry("wi_ken", "ken", kind: "wi", line: "内容生产 skill 定稿", status: "8 时前", stuck: false),
         ]
         return [Metric(id: MetricID.workBoard, capabilityID: "s2.ledger_invariants", status: .available,
                        value: .rows(rows), unit: "list", window: "current", quality: .validated, scope: "test")]
     }
-    func testWorkBoardGroupsByNextMoverAndMarksRequestsOnce() {
-        let model = WorkBoardViewModel(metrics: SnapshotMetrics(workBoardFixture()), actWorkItemIDs: ["wi_20261015_422"])
+    func testWorkBoardGroupsByNextMoverAndFiltersMainBodyWorkItemsOnce() {
+        let model = WorkBoardViewModel(metrics: SnapshotMetrics(workBoardFixture()))
         XCTAssertEqual(model.countText, "WI 4 · 合同 2")
         XCTAssertEqual(model.groups?.map(\.title), ["Pulse", "Amanda · Ken"])
-        XCTAssertEqual(model.groups?.first?.entries.map(\.inAct), [false, false, false, true])
         XCTAssertEqual(model.stuckCount, 3)
+        // 主身筛选只列 WI 自身的主身标签；只投主会话的合同 op_wait 不算。
+        XCTAssertEqual(model.mainTotal, 1)
+        XCTAssertEqual(model.groups(for: .main)?.flatMap(\.entries).map(\.id), ["wi_20261015_422"])
+        XCTAssertEqual(model.groups(for: .main)?.map(\.title), ["Pulse"])
+        XCTAssertEqual(model.groups(for: .all)?.flatMap(\.entries).filter { $0.id == "wi_20261015_422" }.count, 1)
     }
     @MainActor
     func testWorkBoardFoldsAgentsLinesAndEvidenceAtPanelWidth() async throws {
-        let model = WorkBoardViewModel(metrics: SnapshotMetrics(workBoardFixture()), actWorkItemIDs: ["wi_20261015_422"])
+        let model = WorkBoardViewModel(metrics: SnapshotMetrics(workBoardFixture()))
         for (groups, entries) in [(Set<String>(), Set<String>()), (Set(["agent:pulse"]), Set<String>()),
                                   (Set(["agent:pulse"]), Set(["op_wait"]))] {
             for dark in [false, true] {
@@ -2610,8 +2801,11 @@ extension CostDashboardTests {
                 XCTAssertEqual(find(host, "work-board-entry-op_wait") != nil, !groups.isEmpty)
                 XCTAssertEqual(find(host, "work-board-detail-op_wait") != nil, !entries.isEmpty)
                 XCTAssertNil(find(host, "work-board-detail-op_back"))
-                XCTAssertEqual(find(host, "work-board-in-act-wi_20261015_422") != nil, !groups.isEmpty)
-                XCTAssertNil(find(host, "work-board-in-act-wi_20261015_938"))
+                XCTAssertEqual(find(host, "work-board-main-wi_20261015_422") != nil, !groups.isEmpty)
+                XCTAssertNil(find(host, "work-board-main-wi_20261015_938"))
+                XCTAssertNil(find(host, "work-board-main-op_wait"))
+                XCTAssertNotNil(find(host, "work-board-filter-all"))
+                XCTAssertNotNil(find(host, "work-board-filter-main"))
                 if let line = find(host, "work-board-entry-op_back") {
                     let rect = line.convert(line.bounds, to: host)
                     XCTAssertGreaterThanOrEqual(rect.minX, 14); XCTAssertLessThanOrEqual(rect.maxX, 406)
@@ -2625,6 +2819,313 @@ extension CostDashboardTests {
                         .appendingPathComponent("work-board-420-\(groups.count)-\(entries.count)-\(dark ? "dark" : "light").png"))
                 }
             }
+        }
+    }
+    @MainActor
+    func testMainBodyFilterListsOnlyLabelledWorkItemsAtPanelWidth() async throws {
+        let model = WorkBoardViewModel(metrics: SnapshotMetrics(workBoardFixture()))
+        for dark in [false, true] {
+            let host = NSHostingView(rootView: ScrollView {
+                WorkBoardSection(model: model, filter: .constant(.main)).padding(14)
+            }.frame(width: 420, height: 580).background(Color(nsColor: .windowBackgroundColor))
+                .environment(\.colorScheme, dark ? .dark : .light))
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 580), styleMask: [.titled], backing: .buffered, defer: false)
+            window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            window.contentView = host; window.orderFront(nil)
+            defer { window.orderOut(nil) }
+            try await Task.sleep(nanoseconds: 150_000_000); host.layoutSubtreeIfNeeded()
+            func find(_ view: NSView, _ id: String) -> NSView? {
+                if view.identifier?.rawValue == id { return view }
+                return view.subviews.compactMap { find($0, id) }.first
+            }
+            XCTAssertNotNil(find(host, "work-board-entry-wi_20261015_422"))
+            XCTAssertNotNil(find(host, "work-board-main-wi_20261015_422"))
+            XCTAssertNil(find(host, "work-board-entry-op_wait"))
+            XCTAssertNil(find(host, "work-board-entry-wi_20261015_938"))
+            XCTAssertNil(find(host, "work-board-entry-wi_amanda"))
+            XCTAssertEqual(host.fittingSize.width, 420, accuracy: 1)
+        }
+    }
+    func testMainBodyCountMustMatchLabelledRows() {
+        var metrics = workBoardFixture()
+        guard case .rows(var rows) = metrics[0].value else { return XCTFail("fixture") }
+        rows[0]["main_total"] = .number(2)
+        metrics[0] = Metric(id: MetricID.workBoard, capabilityID: "s2.ledger_invariants", status: .available,
+                            value: .rows(rows), unit: "list", window: "current", quality: .validated, scope: "test")
+        XCTAssertNil(WorkBoardViewModel(metrics: SnapshotMetrics(metrics)).groups)
+        rows[0].removeValue(forKey: "main_total")
+        metrics[0] = Metric(id: MetricID.workBoard, capabilityID: "s2.ledger_invariants", status: .available,
+                            value: .rows(rows), unit: "list", window: "current", quality: .validated, scope: "test")
+        let legacy = WorkBoardViewModel(metrics: SnapshotMetrics(metrics))
+        XCTAssertNotNil(legacy.groups)
+        XCTAssertNil(legacy.mainTotal)
+        XCTAssertNil(legacy.groups(for: .main))
+    }
+    /// 快照里两类 act：主身 WI 自己的请求（关联看板主身行）与挂在非主身 WI 上的
+    /// 结构化 owner_decision（无主身行可承接）。形状同 exporter 真实产出，见
+    /// test_work_board.test_act_count_splits_into_main_body_rows_and_standalone_requests。
+    private func mainBodySnapshot(_ metrics: [Metric]) -> PulseSnapshot {
+        let alerts = [
+            Alert(eventID: "mainonly-422", projectionStatus: "event_only", severity: .warning,
+                  capabilityID: "notify.action_package", title: "经营 PULSE 平台", occurredAt: Date(timeIntervalSince1970: 200),
+                  reason: "pulse 名下 · 今天新建 · wi_20261015_422｜pulse 名下,尚未发出 handoff；要动手去开这张 wi",
+                  tier: .act, workItemID: "wi_20261015_422"),
+            // 导出形状：标题是通用模板，首行在 reason，多行原文在 detail，WI 来自 ref_ids。
+            Alert(eventID: "alert-decision", projectionStatus: "event_only", severity: .critical,
+                  capabilityID: "notify.action_package", title: "Monitoring red line was raised",
+                  occurredAt: Date(timeIntervalSince1970: 100),
+                  reason: "07-22 15:00(UTC+8) 起 · wi_20261015_938｜wi_20261015_938 的发布方式需要大鸟拍板", tier: .act,
+                  workItemID: "wi_20261015_938", detail: "wi_20261015_938 的发布方式需要大鸟拍板\nA：今晚原生部署；B：等周末整批部署"),
+            Alert(eventID: "alert-watch", projectionStatus: "event_only", severity: .warning,
+                  capabilityID: "notify.action_package", title: "我在盯", occurredAt: Date(timeIntervalSince1970: 50),
+                  reason: "pulse｜不计入", tier: .watch),
+        ]
+        return PulseSnapshot(schemaVersion: PulseSnapshot.supportedSchemaVersion,
+            generatedAt: Date(timeIntervalSince1970: 1_784_000_000), expiresAt: Date(timeIntervalSince1970: 1_784_000_180),
+            baselineVersion: "test", overall: OverallStatus(runtimeHealth: .ok, coverage: .full, openIncidentCount: 0, headline: "test"),
+            capabilities: [], incidents: [], metrics: metrics, alerts: alerts, alertTiers: AlertTiers(act: 2, watch: 1, done: 0),
+            provenance: Provenance(producer: Producer(name: "pulse-stats-snapshot", version: "0.1.0"), sourceRevisions: [:], sources: []))
+    }
+    private func boardMetrics(mainTotal: Int?, labelled: Bool = true) -> [Metric] {
+        var metrics = workBoardFixture()
+        guard case .rows(var rows) = metrics[0].value else { XCTFail("fixture"); return metrics }
+        if let mainTotal { rows[0]["main_total"] = .number(Double(mainTotal)) } else { rows[0].removeValue(forKey: "main_total") }
+        if !labelled, let index = rows.firstIndex(where: { $0["id"]?.string == "wi_20261015_422" }) {
+            rows[index]["main_only"] = .boolean(false)
+        }
+        metrics[0] = Metric(id: MetricID.workBoard, capabilityID: "s2.ledger_invariants", status: .available,
+                            value: .rows(rows), unit: "list", window: "current", quality: .validated, scope: "test")
+        return metrics
+    }
+    /// 标题入口的主身数只数点进去看得到的主身行；其余 act 作为独立请求逐条列出，
+    /// 主身 + 请求 = 菜单 WI 数，计入的每件都有详情入口。
+    func testHeaderMainBodyCountMatchesRowsAndStandaloneRequestsCoverTheRestOfAct() throws {
+        func board(_ metrics: [Metric]) -> (TriageViewModel, WorkBoardViewModel) {
+            let triage = TriageViewModel(snapshot: mainBodySnapshot(metrics))
+            return (triage, WorkBoardViewModel(metrics: SnapshotMetrics(metrics), actAlerts: triage.act))
+        }
+        let (triage, model) = board(boardMetrics(mainTotal: 1))
+        XCTAssertEqual(triage.actCount, 2)
+        XCTAssertEqual(model.verifiedMainTotal, 1)
+        XCTAssertEqual(model.groups(for: .main)?.flatMap(\.entries).map(\.id), ["wi_20261015_422"])
+        XCTAssertEqual(model.requests.map(\.id), ["alert-decision"])
+        XCTAssertEqual((model.verifiedMainTotal ?? 0) + model.requests.count, triage.actCount)
+        XCTAssertEqual(model.mainEntryText, "在办 · 主身 1 · 请求 1")
+
+        // 审核复现的形状：在办 WI 都不带主身标签，只有一条 owner_decision；主身数不能借 act 说成 1。
+        let (plainTriage, plain) = board(boardMetrics(mainTotal: 0, labelled: false))
+        XCTAssertEqual(plain.verifiedMainTotal, 0)
+        XCTAssertEqual(plain.groups(for: .main)?.isEmpty, true)
+        XCTAssertEqual(plain.requests.map(\.id), ["mainonly-422", "alert-decision"])
+        XCTAssertEqual(plain.requests.count, plainTriage.actCount)
+        XCTAssertEqual(plain.mainEntryText, "在办 · 主身 0 · 请求 2")
+
+        // 看板计数不守恒或旧 exporter：主身数待核验，act 全部作为请求可见。
+        for metrics in [boardMetrics(mainTotal: 2), boardMetrics(mainTotal: nil)] {
+            let (_, unverified) = board(metrics)
+            XCTAssertNil(unverified.verifiedMainTotal)
+            XCTAssertEqual(unverified.requests.count, 2)
+            XCTAssertEqual(unverified.mainEntryText, "在办 · 主身 待核验 · 请求 2")
+        }
+        let quiet = WorkBoardViewModel(metrics: SnapshotMetrics(boardMetrics(mainTotal: 1)), actAlerts: [])
+        XCTAssertEqual(quiet.mainEntryText, "在办 · 主身 1")
+    }
+    @MainActor
+    func testMainBodyFilterShowsStandaloneRequestsWithDetailsAtPanelWidth() async throws {
+        let triage = TriageViewModel(snapshot: mainBodySnapshot(boardMetrics(mainTotal: 1)))
+        let verified = WorkBoardViewModel(metrics: SnapshotMetrics(boardMetrics(mainTotal: 1)), actAlerts: triage.act)
+        let unreadable = WorkBoardViewModel(metrics: SnapshotMetrics([]), actAlerts: triage.act)
+        for (model, expanded) in [(verified, false), (verified, true), (unreadable, false)] {
+            let host = NSHostingView(rootView: ScrollView {
+                WorkBoardSection(model: model, filter: .constant(.main),
+                                 initiallyExpandedEntries: expanded ? ["request:alert-decision"] : []).padding(14)
+            }.frame(width: 420, height: 580).background(Color(nsColor: .windowBackgroundColor)))
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 580), styleMask: [.titled], backing: .buffered, defer: false)
+            window.appearance = NSAppearance(named: .aqua)
+            window.contentView = host; window.orderFront(nil)
+            defer { window.orderOut(nil) }
+            try await Task.sleep(nanoseconds: 150_000_000); host.layoutSubtreeIfNeeded()
+            func find(_ view: NSView, _ id: String) -> NSView? {
+                if view.identifier?.rawValue == id { return view }
+                return view.subviews.compactMap { find($0, id) }.first
+            }
+            XCTAssertNotNil(find(host, "work-board-requests"))
+            let row = try XCTUnwrap(find(host, "work-board-request-alert-decision"))
+            let rect = row.convert(row.bounds, to: host)
+            XCTAssertGreaterThanOrEqual(rect.minX, 14); XCTAssertLessThanOrEqual(rect.maxX, 406)
+            XCTAssertEqual(find(host, "work-board-request-detail-alert-decision") != nil, expanded)
+            XCTAssertNil(find(host, "work-board-request-alert-watch"))
+            if model.groups != nil {
+                // 主身 WI 由看板行承接，不再作为请求重复。
+                XCTAssertNotNil(find(host, "work-board-entry-wi_20261015_422"))
+                XCTAssertNil(find(host, "work-board-request-mainonly-422"))
+            } else {
+                XCTAssertNotNil(find(host, "work-board-request-mainonly-422"))
+            }
+            XCTAssertEqual(host.fittingSize.width, 420, accuracy: 1)
+        }
+    }
+    /// 请求来源（notify.action_package）未读全时，主身 0、请求 0 不能读成“确定没有”；已读项照列。
+    func testUnreadRequestSourceIsMarkedInsteadOfShowingACertainZero() {
+        let empty = WorkBoardViewModel(metrics: SnapshotMetrics(boardMetrics(mainTotal: 0, labelled: false)),
+                                       actAlerts: [], actTotal: 0, requestSourceCurrent: false)
+        XCTAssertEqual(empty.verifiedMainTotal, 0)
+        XCTAssertEqual(empty.mainEntryText, "在办 · 主身 0 · 请求未读全")
+        XCTAssertTrue(empty.mainEntryNeedsAttention)
+        XCTAssertNotNil(empty.unreadNotice)
+        XCTAssertNil(empty.mismatchNotice)
+
+        let triage = TriageViewModel(snapshot: mainBodySnapshot(boardMetrics(mainTotal: 1)))
+        let partial = WorkBoardViewModel(metrics: SnapshotMetrics(boardMetrics(mainTotal: 1)), actAlerts: triage.act,
+                                         actTotal: triage.actCount, requestSourceCurrent: false)
+        XCTAssertEqual(partial.requests.map(\.id), ["alert-decision"])
+        XCTAssertEqual(partial.mainEntryText, "在办 · 主身 1 · 请求 1 未读全")
+        XCTAssertNotNil(partial.unreadNotice)
+
+        let current = WorkBoardViewModel(metrics: SnapshotMetrics(boardMetrics(mainTotal: 0, labelled: false)),
+                                         actAlerts: [], actTotal: 0, requestSourceCurrent: true)
+        XCTAssertEqual(current.mainEntryText, "在办 · 主身 0")
+        XCTAssertFalse(current.mainEntryNeedsAttention)
+        XCTAssertNil(current.unreadNotice)
+    }
+    /// 汇总 alert_tiers.act 与明细分开解码；拆出的 主身 + 请求 与菜单数不符时就地标注。
+    func testDecompositionThatDisagreesWithTheMenuActTotalIsMarked() {
+        let triage = TriageViewModel(snapshot: mainBodySnapshot(boardMetrics(mainTotal: 1)))
+        let short = WorkBoardViewModel(metrics: SnapshotMetrics(boardMetrics(mainTotal: 1)), actAlerts: triage.act,
+                                       actTotal: 3, requestSourceCurrent: true)
+        XCTAssertEqual(short.decomposedTotal, 2)
+        XCTAssertFalse(short.matchesActTotal)
+        XCTAssertEqual(short.mainEntryText, "在办 · 主身 1 · 请求 1 · 菜单计 3")
+        XCTAssertEqual(short.mismatchNotice, "菜单 WI 数为 3，此处 主身 1 + 请求 1 = 2，明细待更新")
+        // 汇总有数、明细一条没到（旧面板的「明细待更新」情形）。
+        let missing = WorkBoardViewModel(metrics: SnapshotMetrics(boardMetrics(mainTotal: 0, labelled: false)),
+                                         actAlerts: [], actTotal: 2, requestSourceCurrent: true)
+        XCTAssertEqual(missing.mainEntryText, "在办 · 主身 0 · 菜单计 2")
+        XCTAssertTrue(missing.mainEntryNeedsAttention)
+        // 看板未验证：act 全在请求里，只与请求数比。
+        let unverified = WorkBoardViewModel(metrics: SnapshotMetrics(boardMetrics(mainTotal: 2)), actAlerts: triage.act,
+                                            actTotal: 2, requestSourceCurrent: true)
+        XCTAssertTrue(unverified.matchesActTotal)
+        XCTAssertNil(unverified.mismatchNotice)
+        let matching = WorkBoardViewModel(metrics: SnapshotMetrics(boardMetrics(mainTotal: 1)), actAlerts: triage.act,
+                                          actTotal: triage.actCount, requestSourceCurrent: true)
+        XCTAssertTrue(matching.matchesActTotal)
+        XCTAssertNil(matching.mismatchNotice)
+        XCTAssertEqual(matching.mainEntryText, "在办 · 主身 1 · 请求 1")
+    }
+    @MainActor
+    func testMainBodyFilterShowsUnreadAndMismatchNoticesInPlace() async throws {
+        let triage = TriageViewModel(snapshot: mainBodySnapshot(boardMetrics(mainTotal: 1)))
+        let metrics = SnapshotMetrics(boardMetrics(mainTotal: 1))
+        let cases: [(WorkBoardViewModel, unread: Bool, mismatch: Bool)] = [
+            (WorkBoardViewModel(metrics: metrics, actAlerts: triage.act, actTotal: 2, requestSourceCurrent: true), false, false),
+            (WorkBoardViewModel(metrics: metrics, actAlerts: triage.act, actTotal: 2, requestSourceCurrent: false), true, false),
+            (WorkBoardViewModel(metrics: metrics, actAlerts: triage.act, actTotal: 3, requestSourceCurrent: true), false, true),
+            (WorkBoardViewModel(metrics: SnapshotMetrics([]), actAlerts: [], actTotal: 0, requestSourceCurrent: false), true, false),
+        ]
+        for (model, unread, mismatch) in cases {
+            let host = NSHostingView(rootView: ScrollView {
+                WorkBoardSection(model: model, filter: .constant(.main)).padding(14)
+            }.frame(width: 420, height: 580).background(Color(nsColor: .windowBackgroundColor)))
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 580), styleMask: [.titled], backing: .buffered, defer: false)
+            window.appearance = NSAppearance(named: .aqua)
+            window.contentView = host; window.orderFront(nil)
+            defer { window.orderOut(nil) }
+            try await Task.sleep(nanoseconds: 150_000_000); host.layoutSubtreeIfNeeded()
+            func find(_ view: NSView, _ id: String) -> NSView? {
+                if view.identifier?.rawValue == id { return view }
+                return view.subviews.compactMap { find($0, id) }.first
+            }
+            XCTAssertEqual(find(host, "work-board-request-unread") != nil, unread)
+            XCTAssertEqual(find(host, "work-board-request-mismatch") != nil, mismatch)
+            // 已读请求照列，降级只加说明、不藏明细。
+            XCTAssertEqual(find(host, "work-board-request-alert-decision") != nil, !model.requests.isEmpty)
+            for id in ["work-board-request-unread", "work-board-request-mismatch"] {
+                if let notice = find(host, id) {
+                    let rect = notice.convert(notice.bounds, to: host)
+                    XCTAssertGreaterThanOrEqual(rect.minX, 14); XCTAssertLessThanOrEqual(rect.maxX, 406)
+                }
+            }
+            XCTAssertEqual(host.fittingSize.width, 420, accuracy: 1)
+        }
+    }
+    /// 由 Python 真实导出链路生成的快照（test_work_board 绑定同一文件，导出一变即红）。
+    private func ownerDecisionExport() throws -> PulseSnapshot {
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("exporter/tests/fixtures/owner-decision-request-snapshot.json")
+        return try SnapshotDecoder().decode(Data(contentsOf: url))
+    }
+    private func exportedBoard(_ snapshot: PulseSnapshot) -> (TriageViewModel, WorkBoardViewModel) {
+        let triage = TriageViewModel(snapshot: snapshot)
+        return (triage, WorkBoardViewModel(metrics: SnapshotMetrics(snapshot), actAlerts: triage.act,
+            actTotal: triage.actCount,
+            requestSourceCurrent: snapshot.capabilities.first(where: { $0.id == "notify.action_package" })?.freshness.state == .fresh))
+    }
+    func testExportedOwnerDecisionKeepsItsDecisionLineAndNamedWorkItem() throws {
+        let (triage, board) = exportedBoard(try ownerDecisionExport())
+        XCTAssertEqual(triage.actCount, 2)
+        XCTAssertEqual(board.verifiedMainTotal, 1)
+        XCTAssertTrue(board.matchesActTotal)
+        XCTAssertEqual(board.mainEntryText, "在办 · 主身 1 · 请求 1")
+        let request = try XCTUnwrap(board.requests.first)
+        XCTAssertEqual(board.requests.count, 1)
+        // 决策在原文第二行；标题只是模板，一行摘要也没有它。
+        XCTAssertTrue(request.originalText.components(separatedBy: "\n").contains("A：今晚原生部署；B：等周末整批部署"))
+        XCTAssertFalse(request.title.contains("A："))
+        XCTAssertFalse(request.body.contains("A："))
+        XCTAssertEqual(request.relatedWorkItemText, "wi_20260720_001")
+    }
+    func testOldExportWithoutDetailOrWorkItemSaysUnknown() {
+        let old = TriagedAlert(Alert(eventID: "old", projectionStatus: "event_only", severity: .critical,
+            capabilityID: "notify.action_package", title: "Monitoring red line was raised", occurredAt: Date(timeIntervalSince1970: 0),
+            reason: "1 次｜只有首行", tier: .act))
+        XCTAssertEqual(old.originalText, "只有首行")
+        XCTAssertEqual(old.relatedWorkItemText, "未知")
+    }
+    /// 主身 WI 上另有一条结构化决策：主身行只承接 WI 自身那条，决策仍作为请求可见，计数对得上菜单。
+    func testStructuredDecisionOnAMainBodyWorkItemStaysAVisibleRequest() {
+        let own = Alert(eventID: "mainonly-422", projectionStatus: "event_only", severity: .warning,
+            capabilityID: "notify.action_package", title: "经营 PULSE 平台", occurredAt: Date(timeIntervalSince1970: 100),
+            reason: "pulse 名下｜/wi wi_20261015_422", tier: .act, workItemID: "wi_20261015_422")
+        let decision = Alert(eventID: "alert-422", projectionStatus: "event_only", severity: .critical,
+            capabilityID: "notify.action_package", title: "Monitoring red line was raised", occurredAt: Date(timeIntervalSince1970: 200),
+            reason: "起｜要拍板", tier: .act, workItemID: "wi_20261015_422", detail: "要拍板\nA 或 B")
+        let board = WorkBoardViewModel(metrics: SnapshotMetrics(boardMetrics(mainTotal: 1)),
+            actAlerts: [TriagedAlert(decision), TriagedAlert(own)], actTotal: 2, requestSourceCurrent: true)
+        XCTAssertEqual(board.requests.map(\.id), ["alert-422"])
+        XCTAssertTrue(board.matchesActTotal)
+        XCTAssertEqual(board.mainEntryText, "在办 · 主身 1 · 请求 1")
+    }
+    @MainActor
+    func testExportedOwnerDecisionShowsDecisionLineAndWorkItemWhenExpanded() async throws {
+        let (_, board) = exportedBoard(try ownerDecisionExport())
+        let id = try XCTUnwrap(board.requests.first?.id)
+        for expanded in [false, true] {
+            let host = NSHostingView(rootView: ScrollView {
+                WorkBoardSection(model: board, filter: .constant(.main),
+                                 initiallyExpandedEntries: expanded ? ["request:" + id] : []).padding(14)
+            }.frame(width: 420, height: 580).background(Color(nsColor: .windowBackgroundColor)))
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 580), styleMask: [.titled], backing: .buffered, defer: false)
+            window.appearance = NSAppearance(named: .aqua)
+            window.contentView = host; window.orderFront(nil)
+            defer { window.orderOut(nil) }
+            try await Task.sleep(nanoseconds: 150_000_000); host.layoutSubtreeIfNeeded()
+            func find(_ view: NSView, _ anchor: String) -> NSView? {
+                if view.identifier?.rawValue == anchor { return view }
+                return view.subviews.compactMap { find($0, anchor) }.first
+            }
+            XCTAssertNotNil(find(host, "work-board-request-" + id))
+            XCTAssertNotNil(find(host, "work-board-entry-wi_20260720_002"))
+            XCTAssertEqual(find(host, "work-board-request-original-" + id) != nil, expanded)
+            XCTAssertEqual(find(host, "work-board-request-wi-" + id) != nil, expanded)
+            if expanded {
+                // 原文块高度至少容纳两行：第二行（A/B 决策）没被截成一行。
+                let original = try XCTUnwrap(find(host, "work-board-request-original-" + id))
+                XCTAssertGreaterThan(original.bounds.height, NSFont.systemFont(ofSize: NSFont.smallSystemFontSize).boundingRectForFont.height * 1.5)
+                let rect = original.convert(original.bounds, to: host)
+                XCTAssertGreaterThanOrEqual(rect.minX, 14); XCTAssertLessThanOrEqual(rect.maxX, 406)
+            }
+            XCTAssertEqual(host.fittingSize.width, 420, accuracy: 1)
         }
     }
     func testWorkBoardSaysUnknownInsteadOfEmptyWhenUnreadable() {
@@ -2658,7 +3159,7 @@ extension CostDashboardTests {
             let relay = RelayViewModel(metrics: metrics, hasSnapshot: true, at: now)
             let context = DashboardStatusContext(authority: GlobalAuthorityViewModel(projection: nil), relay: relay,
                 harness: HarnessViewModel(metrics: SnapshotMetrics([]), hasSnapshot: true), health: .ok, incidents: [],
-                observedAt: now)
+                observedAt: now, runtimeObservations: [now])
             let view = CostDashboardView(document: nil, now: now, initialGrokQuotaExpanded: true,
                                          tablePreferences: nil, statusContext: context)
             let host = NSHostingView(rootView: ScrollView { view.padding(14) }.frame(width: 420, height: 700))
@@ -2716,7 +3217,7 @@ extension CostDashboardTests {
         view.pullRequestOutputs = outputs([merged, only])
         view.pullRequestOnlyGroups = [activityRow("wi_20261019_003", agent: "aki", events: 0)]
         let rows = view.naming([]).presentationRows
-        XCTAssertEqual(rows.map(\.outputText), ["2 个 PR", "0 个 PR", "—", "1 个 PR"])
+        XCTAssertEqual(rows.map(\.outputText), ["2 个 PR · 成果未提供", "0 个 PR · 成果未提供", "—", "1 个 PR · 成果未提供"])
         XCTAssertEqual(rows.first?.pullRequests?.item?.costText, "WI 本期 $3.00 · 每 PR $1.50（已计价部分，完整成本未知）")
         XCTAssertEqual(rows.first?.pullRequests?.item?.pullRequests.map(\.reviewText),
                        ["审核 92 分 · 1 轮", "无审核分 · 1 轮 · 人类确认合并"])
@@ -2724,7 +3225,7 @@ extension CostDashboardTests {
         XCTAssertNil(rows.first?.outcomeCount, "Accepted Outcomes stay a separate measure")
         // Unreadable WI records and an unavailable source are unknown, never zero.
         view.pullRequestOutputs = outputs([merged], status: "partial", unreadable: ["wi_20261019_002"])
-        XCTAssertEqual(view.naming([]).presentationRows.map(\.outputText), ["2 个 PR", "未提供", "—"])
+        XCTAssertEqual(view.naming([]).presentationRows.map(\.outputText), ["2 个 PR · 成果未提供", "未提供", "—"])
         view.pullRequestOutputs = outputs([], status: "unavailable")
         XCTAssertEqual(view.naming([]).presentationRows.map(\.outputText), ["未提供", "未提供", "—"])
         // A PR outside the period or a count that does not conserve is not used.
@@ -2749,6 +3250,14 @@ extension CostDashboardTests {
         let rows = view.naming(items).presentationRows
         XCTAssertEqual(rows.map { CostTableColumn.wi.text($0) }, [parent, "↳ " + child])
         XCTAssertEqual(rows.last?.parentWorkItem?.title, "父事项")
+        // The expanded detail marks the child too: headline, ID line and its own outcomes.
+        XCTAssertEqual(rows.map(\.detailHeadline), ["父事项", "↳ 子事项"])
+        XCTAssertEqual(rows.map(\.detailWorkItemLine), [parent + " · 进行中", "↳ " + child + " · 已完成"])
+        XCTAssertEqual(rows.last?.outcomeWorkItemText(child), "↳ " + child)
+        XCTAssertEqual(rows.last?.outcomeWorkItemText(parent), parent)
+        XCTAssertEqual(rows.first?.outcomeWorkItemText(parent), parent)
+        XCTAssertNil(activityRow(child).detailWorkItemLine)
+        XCTAssertEqual(activityRow(child).detailHeadline, child)
         XCTAssertNil(rows.last?.family)
         XCTAssertEqual(rows.first?.family?.text, "含子 WI 合计（本 WI 与 1 个子 WI）：$6.00（已计价部分） · 3 个 PR")
         // Filtering by the child's identity still finds its row.
@@ -2788,16 +3297,14 @@ extension CostDashboardTests {
         let anomalies = try XCTUnwrap(doc.pullRequestAnomalies)
         XCTAssertEqual(anomalies.headline, "近 7 天 未经内核合并 1 个 · 直接提交 main 0 个")
         XCTAssertTrue(anomalies.needsAttention)
-        XCTAssertNil(anomalies.referenceLine)
         XCTAssertEqual(anomalies.unrecordedMerges?.items.first?.id, "bigbird-online/Oikos#12")
-        // Without an enforcement date GitHub merges are a reference count, not an anomaly.
+        // Without an enforcement date GitHub merges are not an anomaly and are not shown.
         var unset = verified
         unset["enforced_since"] = NSNull()
         unset["unrecorded_merges"] = ["count": 0, "items": []]
         unset["unenforced_merges"] = ["count": 1, "items": [merge]]
         let reference = try XCTUnwrap(try document { $0["pull_request_anomalies"] = unset }.pullRequestAnomalies)
         XCTAssertEqual(reference.headline, "近 7 天 直接提交 main 0 个")
-        XCTAssertEqual(reference.referenceLine, "近 7 天 GitHub 直接合并 1 个（关卡尚未强制）")
         XCTAssertFalse(reference.needsAttention)
         unset["direct_commits"] = ["count": 1, "items": [["repository": "bigbird-online/PULSE",
             "sha": String(repeating: "c", count: 40), "committed_at": "2026-09-12T01:00:00Z", "title": "push", "author": "x"]]]
@@ -2831,13 +3338,12 @@ extension CostDashboardTests {
         let parsed = try XCTUnwrap(doc.pullRequestAnomalies)
         let thisWeek = try XCTUnwrap(parsed.unregistered(from: "2026-11-02", to: "2026-11-05"))
         XCTAssertEqual(thisWeek.tileText, "另 3 个未登记")
-        XCTAssertEqual(thisWeek.headline("本周"), "本周另有 3 个已合并 PR 未经内核登记 · 分支前缀提示（未核实）：hestia 2 · 无提示 1")
-        XCTAssertEqual(thisWeek.items.first?.line, "未登记 · Oikos #189 · hestia/kr1-publish · 提示 hestia · Publish")
+        // The tile opens the list: number and title, no unverified branch hints.
+        XCTAssertEqual(thisWeek.items.first?.line, "Oikos #189 · Publish")
         // Unknown is never zero: no tile text, and the line says why.
         let thisMonth = try XCTUnwrap(parsed.unregistered(from: "2026-11-01", to: "2026-11-05"))
         XCTAssertNil(thisMonth.knownCount)
         XCTAssertNil(thisMonth.tileText)
-        XCTAssertEqual(thisMonth.headline("本月"), "本月未经内核登记的已合并 PR 未核验：GitHub 读取未覆盖本期起点")
         // Hints that do not re-add are not shown as a count.
         var broken = week; broken["unhinted_count"] = 5
         var tampered = anomalies; tampered["unregistered_pull_requests"] = ["week": broken]
@@ -2936,7 +3442,7 @@ extension CostDashboardTests {
 
 
 extension CostDashboardTests {
-    /// The agy row expands to every group's remaining share and reset; without a reading it states the reason.
+    /// One Antigravity row per group expands to its reset times; without a reading one row states the reason.
     @MainActor func testAgyQuotaPanelShowsGroupsOrReason() async throws {
         let now = SnapshotDecoder.parseISO8601("2026-11-20T10:48:24Z")!
         func metrics(available: Bool) -> SnapshotMetrics {
@@ -2956,7 +3462,7 @@ extension CostDashboardTests {
             let relay = RelayViewModel(metrics: metrics(available: !unavailable), hasSnapshot: true, at: now)
             let context = DashboardStatusContext(authority: GlobalAuthorityViewModel(projection: nil), relay: relay,
                 harness: HarnessViewModel(metrics: SnapshotMetrics([]), hasSnapshot: true), health: .ok, incidents: [],
-                observedAt: now)
+                observedAt: now, runtimeObservations: [now])
             let view = CostDashboardView(document: nil, now: now, initialAgyQuotaExpanded: true,
                                          tablePreferences: nil, statusContext: context)
             let host = NSHostingView(rootView: ScrollView { view.padding(14) }.frame(width: 420, height: 700))
@@ -2969,7 +3475,9 @@ extension CostDashboardTests {
             let found = Set(ids(host))
             XCTAssertTrue(found.contains("dashboard-agy-quota"), name)
             XCTAssertTrue(found.contains("agy-quota-observed-detail"), name)
-            XCTAssertEqual(found.contains("agy-quota-groups"), !unavailable, name)
+            XCTAssertEqual(found.contains("dashboard-agy-quota-Gemini"), !unavailable, name)
+            XCTAssertEqual(found.contains("dashboard-agy-quota-Argon"), !unavailable, name)
+            XCTAssertEqual(found.contains("agy-quota-weekly-reset-detail"), !unavailable, name)
             XCTAssertEqual(found.contains("agy-quota-unavailable"), unavailable, name)
             if let folder = Bundle.main.object(forInfoDictionaryKey: "PulseTestRenderDirectory") as? String,
                !folder.isEmpty, let image = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
@@ -2978,5 +3486,1354 @@ extension CostDashboardTests {
                     .appendingPathComponent("agy-quota-\(name)-420.png"))
             }
         }
+    }
+}
+
+
+/// Current, all-ok Oikos resource readings sampled a minute before `now`, from the shared resource table template.
+func currentOikosResources(now: Date) throws -> OikosPlatformViewModel {
+    let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        .appendingPathComponent("exporter/tests/fixtures/resource-evidence-cases.json")
+    let table = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+    let template = try XCTUnwrap(table["template"] as? [[String: Any]])
+    let formatter = ISO8601DateFormatter()
+    let sampled = now.addingTimeInterval(-60)
+    let stamps = ["observed_at": formatter.string(from: sampled), "expires_at": formatter.string(from: sampled.addingTimeInterval(1200))]
+    let rows: [[String: MetricScalar]] = template.map { row in
+        row.merging(stamps) { $1 }.mapValues { value -> MetricScalar in
+            switch value {
+            case let text as String: return .string(text)
+            case let number as NSNumber: return .number(number.doubleValue)
+            default: return .null
+            }
+        }
+    }
+    let metric = Metric(id: "oikos.platform.nodes", capabilityID: "oikos.platform_health", status: .available,
+                        value: .rows(rows), unit: "nodes", window: "current", quality: .validated, scope: "test", observedAt: sampled)
+    let model = OikosPlatformViewModel(metrics: SnapshotMetrics([metric]), now: now)
+    XCTAssertEqual(model.evidence, .current)
+    return model
+}
+
+/// 五无 guards for the 产出与成本 presentation: one row per Agent × WI, one name rule,
+/// no internal value or hash in what a person reads.
+extension CostDashboardTests {
+    private func part(_ agent: String, _ wi: String, entry: String, model: String, amount: String?, events: Int = 2,
+                      reasons: [String] = []) -> CostQueryGroup {
+        let cost = QueryMachineCost(machineCashUsd: reasons.isEmpty ? amount : nil,
+                                    partialMachineCashUsd: reasons.isEmpty ? nil : amount,
+                                    cashBasis: "openrouter_standard_token_cash", reasons: reasons, unpriced: [])
+        let tokens = ["uncached_input": CostTokenQuantity(known: 10, unknownEventCount: 0),
+                      "output": CostTokenQuantity(known: 5, unknownEventCount: 0)]
+        return CostQueryGroup(key: ["tenant": "owner", "agent": agent, "wi": wi, "entrypoint": entry,
+                                    "node": events == 0 ? "not_applicable" : "ownermac",
+                                    "runtime": events == 0 ? "not_applicable" : "cc", "model": model],
+                              cost: cost, usage: CostGroupUsage(tokens: events == 0 ? [:] : tokens, eventCount: events,
+                                                                knownTotalTokens: events == 0 ? nil : 15))
+    }
+
+    func testOneRowPerAgentAndWorkItemKeepsTotalsAndCountsEachOutputOnce() throws {
+        let wi = "wi_20261015_418", ref = "ccf1_" + String(repeating: "a", count: 64)
+        let outcome = WIOutcomeReferences(status: "complete", count: 1, knownCount: 1, refs: [ref],
+                                          metricScope: "wi_reference_not_runtime_allocation")
+        let prs = CostRowPullRequests(count: 5, item: nil)
+        var rows = [part("hestia", wi, entry: "telegram", model: "claude-opus-5-5", amount: "61.58"),
+                    part("hestia", wi, entry: "codex_app", model: "gpt-6.2-sol", amount: "10.15"),
+                    part("hestia", wi, entry: "telegram", model: "claude-fable-5-2", amount: "3", reasons: ["attribution_unknown"]),
+                    part("hestia", wi, entry: "not_applicable", model: "not_applicable", amount: nil, events: 0,
+                         reasons: ["usage_receipt_unavailable"]),
+                    part("pulse", wi, entry: "telegram", model: "claude-opus-5-5", amount: "1"),
+                    part("pulse", "none", entry: "automation", model: "claude-opus-5-5", amount: "2")]
+        for index in rows.indices where rows[index].key["wi"] == wi {
+            rows[index].pullRequests = prs
+            if index == 3 { rows[index].outcomes = outcome }
+        }
+        let merged = CostTableSelection().rows(rows)
+        // Each Agent × WI once; the split never repeats a row.
+        let keys = merged.map { [$0.key["tenant"], $0.key["agent"], $0.key["wi"]].compactMap { $0 }.joined(separator: "|") }
+        XCTAssertEqual(keys.count, Set(keys).count)
+        XCTAssertEqual(merged.count, 3)
+        // Amounts add up to the published rows; the total does not change.
+        let partsTotal = rows.compactMap(\.cost.amount).reduce(0, +)
+        XCTAssertEqual(merged.compactMap(\.cost.amount).reduce(0, +), partsTotal)
+        let hestia = try XCTUnwrap(merged.first { $0.key["agent"] == "hestia" })
+        XCTAssertEqual(hestia.cost.amount, Decimal(string: "74.73"))
+        XCTAssertEqual(CostTableColumn.amount.text(hestia), "$74.73")
+        XCTAssertTrue(hestia.cost.hasAnomaly, "A part's reason stays on the merged row")
+        XCTAssertEqual(hestia.usage?.eventCount, 6)
+        XCTAssertEqual(hestia.usage?.tokens["output"]?.known, 15)
+        // PRs and outcomes once per WI: the other Agent's row of the same WI does not repeat the PRs.
+        XCTAssertEqual(hestia.outputText, "5 个 PR · 1 项成果")
+        let pulse = try XCTUnwrap(merged.first { $0.key["agent"] == "pulse" && $0.key["wi"] == wi })
+        XCTAssertEqual(pulse.outputShownOn, "Hestia")
+        XCTAssertEqual(pulse.outputText, "—")
+        XCTAssertEqual(merged.compactMap(\.outputCount).reduce(0, +), 5)
+        // The split is in the row: the columns summarise, the expansion lists the parts with usage.
+        XCTAssertEqual(CostTableColumn.entrypoint.text(hestia), "Telegram 等 2 种")
+        XCTAssertEqual(CostTableColumn.model.text(hestia), "claude-opus-5-5 等 3 种")
+        XCTAssertEqual(hestia.usageParts.count, 3)
+        XCTAssertEqual(CostTableColumn.agent.text(hestia), "Hestia")
+        // A split-column filter picks published rows before merging; the merged row keeps its identity.
+        var selection = CostTableSelection(); selection.filters[.model] = "fable"
+        let fable = selection.rows(rows)
+        XCTAssertEqual(fable.map(\.id), [hestia.id])
+        XCTAssertEqual(fable.first?.cost.amount, Decimal(3))
+        // Merged rows merge to themselves.
+        XCTAssertEqual(CostTableSelection().rows(merged).map(\.id), merged.map(\.id))
+        // A WI with only an outcome this period shows no amount and no usage warning.
+        let onlyOutcome = CostTableSelection().rows([rows[3]])
+        XCTAssertEqual(CostTableColumn.amount.text(try XCTUnwrap(onlyOutcome.first)), "—")
+        XCTAssertEqual(onlyOutcome.first?.outputText, "5 个 PR · 1 项成果")
+    }
+
+    func testAgentNamesFollowOneRule() {
+        XCTAssertEqual(["hestia", "amanda", "vigil", "pulse", "bb", "steward"].map(StatsFormat.agentName),
+                       ["Hestia", "Amanda", "Vigil", "Pulse", "BB", "Steward"])
+        let cost = QueryMachineCost(machineCashUsd: "1", partialMachineCashUsd: nil,
+                                    cashBasis: "openrouter_standard_token_cash", reasons: [], unpriced: [])
+        for id in ["pulse", "aki", "hestia", "duke", "amanda", "ken", "marsh", "steward", "vigil", "emi", "bb", "asobi"] {
+            XCTAssertEqual(CostQueryGroup(key: ["agent": id], cost: cost).title, StatsFormat.agentName(id))
+        }
+        XCTAssertEqual(CostQueryGroup(key: ["agent": "unassigned"], cost: cost).title, "Agent 未识别")
+    }
+
+    func testPeriodIncludesBothEndsUpToThePublicationDay() {
+        func view(_ from: String, _ to: String) -> CostQueryView {
+            var copy = dashboardView(QueryMachineCost(machineCashUsd: "1", partialMachineCashUsd: nil,
+                                                      cashBasis: "openrouter_standard_token_cash", reasons: [], unpriced: []))
+            copy = CostQueryView(period: copy.period, dimension: copy.dimension, sourceSchema: copy.sourceSchema,
+                                 query: CostQueryScope(fromDate: from, toDate: to, timezone: "Asia/Shanghai",
+                                                       scope: copy.query.scope, groupBy: copy.query.groupBy, watermark: 1),
+                                 watermark: 1, recordedAt: ISO8601DateFormatter().date(from: "2026-11-27T09:50:44Z"),
+                                 catalogSha256: nil, catalogObservedAt: nil, reportSha256: copy.reportSha256,
+                                 summary: copy.summary, groups: [])
+            return copy
+        }
+        // The publisher ends each period the day after the publication day; the ledger entry
+        // time (here 11-27 09:50Z) is not the period's end.
+        XCTAssertEqual(view("2026-11-27", "2026-11-28").periodText, "11-27")
+        XCTAssertEqual(view("2026-11-23", "2026-11-28").periodText, "11-23 — 11-27")
+        XCTAssertEqual(view("2026-11-01", "2026-11-28").periodText, "11-01 — 11-27")
+        // activity-many: published 09-16, query to 09-17 (exclusive), entries booked 09-14.
+        var replay = view("2026-09-14", "2026-09-17")
+        replay = CostQueryView(period: replay.period, dimension: replay.dimension, sourceSchema: replay.sourceSchema,
+                               query: replay.query, watermark: 1,
+                               recordedAt: ISO8601DateFormatter().date(from: "2026-09-14T03:00:00Z"),
+                               catalogSha256: nil, catalogObservedAt: nil, reportSha256: replay.reportSha256,
+                               summary: replay.summary, groups: [])
+        XCTAssertEqual(replay.periodText, "09-14 — 09-16")
+        XCTAssertEqual(view("2026-09-01", "2026-09-17").periodText, "09-01 — 09-16")
+    }
+
+    func testIncompleteTotalSaysItIsThePricedPartAsTheFullWindowDoes() {
+        let partial = QueryMachineCost(machineCashUsd: nil, partialMachineCashUsd: "310.39",
+                                       cashBasis: "openrouter_standard_token_cash",
+                                       reasons: ["attribution_unknown", "incomplete_price_or_quantity"],
+                                       unpriced: [CostUnpriced(factRef: "ccf1_x", reason: "price_unavailable")],
+                                       pricedMachineCashUsd: "310.39", pricedEventCount: 2)
+        let view = dashboardView(partial, events: 3)
+        XCTAssertEqual(view.totalCompletenessText, "已计价部分")
+        XCTAssertEqual(CostQueryView.totalCostNote(completeness: view.totalCompletenessText, adjustment: nil, retained: nil),
+                       "按 API 报价折算 · 已计价部分")
+        let complete = dashboardView(QueryMachineCost(machineCashUsd: "1", partialMachineCashUsd: nil,
+                                                      cashBasis: "openrouter_standard_token_cash", reasons: [], unpriced: []))
+        XCTAssertNil(complete.totalCompletenessText)
+    }
+
+    /// N3: usage without a WI is still fully priced; only a cost reason makes the amount a priced part.
+    @MainActor
+    func testAttributionReasonAloneLeavesTheAmountComplete() async throws {
+        let unlinked = QueryMachineCost(machineCashUsd: nil, partialMachineCashUsd: "15.37",
+                                        cashBasis: "openrouter_standard_token_cash", reasons: ["attribution_unknown"],
+                                        unpriced: [], pricedMachineCashUsd: "15.37", pricedEventCount: 3)
+        XCTAssertFalse(unlinked.amountIsIncomplete)
+        XCTAssertNil(unlinked.partialText)
+        XCTAssertEqual(unlinked.amount, Decimal(string: "15.37"))
+        let view = dashboardView(unlinked, events: 3)
+        XCTAssertNil(view.totalCompletenessText)
+        let row = CostQueryGroup(key: ["agent": "amanda", "wi": "unassigned", "entrypoint": "telegram", "node": "ownermac",
+                                       "runtime": "cc", "model": "claude-opus-5-5"], cost: unlinked,
+                                 usage: CostGroupUsage(tokens: [:], eventCount: 3, knownTotalTokens: 30))
+        let texts = try await renderedTexts(CostRecordDetail(row: row, view: dashboardView(unlinked, events: 3, groups: [row]),
+                                                             onClose: {}))
+        XCTAssertFalse(texts.contains { $0.contains("完整成本未知") || $0.contains("已计价部分") }, texts.joined(separator: "\n"))
+        // A cost reason beside it still makes the amount a priced part.
+        let unpriced = QueryMachineCost(machineCashUsd: nil, partialMachineCashUsd: "15.37",
+                                    cashBasis: "openrouter_standard_token_cash",
+                                    reasons: ["attribution_unknown", "incomplete_price_or_quantity"],
+                                    unpriced: [CostUnpriced(factRef: "ccf1_x", reason: "price_unavailable")],
+                                    pricedMachineCashUsd: "15.37", pricedEventCount: 2)
+        XCTAssertTrue(unpriced.amountIsIncomplete)
+        XCTAssertEqual(unpriced.partialText, "金额为已计价部分，完整成本未知")
+        // Only a proof gap besides the attribution reason: completeness unproved, not a priced part.
+        var gap = QueryMachineCost(machineCashUsd: nil, partialMachineCashUsd: "15.37",
+                                   cashBasis: "openrouter_standard_token_cash",
+                                   reasons: ["attribution_unknown", "source_coverage_unknown"], unpriced: [],
+                                   pricedMachineCashUsd: "15.37", pricedEventCount: 3)
+        gap.anomalies = ["attribution_unknown"]; gap.proofGaps = ["source_coverage_unknown"]
+        XCTAssertEqual(dashboardView(gap, events: 3).totalCompletenessText, "完整性未证明")
+    }
+
+    /// The App and the pulse_stats query judge one publication's completeness alike:
+    /// `test_query.py` runs the query on the same table and expects the same verdicts.
+    /// A collection backlog marks the whole table (banner and 未收齐 total), so every row,
+    /// group, filtered total, parent-WI family total and PR cost is the collected part with it.
+    @MainActor
+    func testCompletenessMatchesThePulseStatsQueryOnTheSharedTable() async throws {
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("exporter/tests/fixtures/cost-completeness-cases.json")
+        let table = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
+        decoder.dateDecodingStrategy = .custom { decoder in
+            let value = try decoder.singleValueContainer().decode(String.self)
+            guard let date = SnapshotDecoder.parseISO8601(value) else {
+                throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: value))
+            }
+            return date
+        }
+        func decode<T: Decodable>(_ type: T.Type, _ value: Any) throws -> T {
+            try decoder.decode(type, from: JSONSerialization.data(withJSONObject: value))
+        }
+        for item in try XCTUnwrap(table["cases"] as? [[String: Any]]) {
+            let name = item["name"] as? String ?? "?"
+            let backlog = try (item["collection_backlog"] as? [String: Any]).map { try decode(CollectionBacklog.self, $0) }
+            let workItems = try decode([CostWorkItem].self, try XCTUnwrap(item["work_items"]))
+            // As CostDashboardDocument.activityView hands the view to both reading surfaces.
+            let view = try decode(CostQueryView.self, try XCTUnwrap(item["view"]))
+                .naming(workItems, collectionBacklog: backlog)
+            let collected = backlog == nil
+            XCTAssertTrue(view.summary.cost.isValid, name)
+            XCTAssertNotNil(view.totalCostAmount, name)
+            XCTAssertEqual(collected && !view.summary.cost.amountIsIncomplete, item["summary_complete"] as? Bool, name)
+            XCTAssertEqual(view.totalCompletenessText, item["total_note"] as? String, name)
+            XCTAssertEqual(view.totalLine(collectionBacklog: backlog), item["total_line"] as? String, name)
+            let rows = try XCTUnwrap(item["rows_complete"] as? [Bool])
+            XCTAssertEqual(view.groups.map { collected && !$0.cost.amountIsIncomplete }, rows, name)
+            if collected { XCTAssertEqual(view.groups.map { $0.cost.partialText == nil }, rows, name) }
+            // Every row is one Agent's: the group and the Agent filter cover the same rows.
+            XCTAssertEqual(rows.allSatisfy { $0 }, item["agent_complete"] as? Bool, name)
+            XCTAssertEqual(rows.allSatisfy { $0 }, item["filtered_complete"] as? Bool, name)
+            guard let family = item["family"] as? [String: Any] else { continue }
+            let parent = try XCTUnwrap(view.groups.first { $0.key["wi"] == family["wi"] as? String }, name)
+            XCTAssertEqual(parent.family?.text, family["text"] as? String, name)
+            XCTAssertEqual(parent.pullRequests?.item?.costText, family["pull_request_cost_text"] as? String, name)
+            let texts = try await renderedTexts(CostRecordDetail(row: parent, view: view, onClose: {}))
+            for expected in [family["text"] as? String, family["pull_request_cost_text"] as? String].compactMap({ $0 }) {
+                XCTAssertTrue(texts.contains { $0.contains(expected) }, name + "\n" + texts.joined(separator: "\n"))
+            }
+            if let note = family["row_note"] as? String {
+                XCTAssertTrue(texts.contains(note), name)
+            } else {
+                XCTAssertFalse(texts.contains { $0.contains("未收齐") || $0.contains("已收部分") }, name)
+            }
+        }
+    }
+
+    /// Every string a person can read on the card, the full window and each row's detail.
+    @MainActor
+    private func visibleTexts(_ root: NSView) -> [String] {
+        var out: [String] = []
+        var seen = Set<ObjectIdentifier>()
+        func text(_ value: Any?) -> String? {
+            if let s = value as? String { return s }
+            if let s = value as? NSAttributedString { return s.string }
+            return nil
+        }
+        func walk(_ object: AnyObject, _ depth: Int) {
+            guard depth < 120, seen.insert(ObjectIdentifier(object)).inserted else { return }
+            if let view = object as? NSView, view.isHiddenOrHasHiddenAncestor { return }
+            if let field = object as? NSTextField { out.append(field.stringValue) }
+            if let button = object as? NSButton { out.append(button.title) }
+            if let element = object as? NSObject {
+                for key in ["accessibilityLabel", "accessibilityValue", "accessibilityTitle"]
+                where element.responds(to: NSSelectorFromString(key)) {
+                    if let s = text(element.value(forKey: key)) { out.append(s) }
+                }
+                if element.responds(to: NSSelectorFromString("accessibilityChildren")),
+                   let children = element.value(forKey: "accessibilityChildren") as? [Any] {
+                    children.forEach { walk($0 as AnyObject, depth + 1) }
+                }
+            }
+            (object as? NSView)?.subviews.forEach { walk($0, depth + 1) }
+        }
+        walk(root, 0)
+        return out.filter { !$0.isEmpty }
+    }
+
+    @MainActor
+    func testNoInternalValueOrHashReachesAnyVisibleText() async throws {
+        NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+        let forbidden = try NSRegularExpression(pattern:
+            "not_applicable|ccf1_|" + Self.hexFragment + Self.runtimeIDFragment
+            + #"|\bunassigned\b|\bundeclared\b|\bautomation\b|结束日不含|不含结束日|全平台 · 已登记活动|分支前缀|关卡尚未强制|：$"#
+            + "|水位|持有补充|精确标准金额|USD [0-9]")
+        let inputs = try replays()
+        for name in ["outcome-dashboard", "activity-many", "activity-today", "stage-outputs"] {
+            let doc = try XCTUnwrap(inputs[name]?.document)
+            for period in CostPeriod.allCases {
+                guard let view = doc.activityView(period: period, at: doc.generatedAt) else { continue }
+                let rows = CostTableSelection().rows(view.presentationRows)
+                var hosts: [NSView] = [
+                    NSHostingView(rootView: CostDashboardView(document: doc, now: doc.generatedAt, initialPeriod: period,
+                                                              tablePreferences: nil).frame(width: 420)),
+                    NSHostingView(rootView: CostStatisticsDetail(document: doc, view: view, refresh: nil, now: doc.generatedAt)
+                        .frame(width: 900))]
+                hosts += rows.map { NSHostingView(rootView: CostRecordDetail(row: $0, view: view, onClose: {}).frame(width: 900)) }
+                let table = CostGridContainer(frame: NSRect(x: 0, y: 0, width: 1200, height: 600))
+                let coordinator = CostActivityTable.Coordinator(preferences: nil)
+                coordinator.connect(table); coordinator.update(view.presentationRows, scope: name + period.rawValue)
+                hosts.append(table)
+                for host in hosts {
+                    host.frame = NSRect(x: 0, y: 0, width: host.frame.width == 0 ? 900 : host.frame.width, height: 2400)
+                    host.layoutSubtreeIfNeeded()
+                }
+                try await Task.sleep(nanoseconds: 120_000_000)
+                var texts: [String] = []
+                for host in hosts { host.layoutSubtreeIfNeeded(); texts += visibleTexts(host) }
+                for row in 0..<table.table.numberOfRows {
+                    for column in 0..<table.table.numberOfColumns {
+                        if let cell = table.table.view(atColumn: column, row: row, makeIfNecessary: true) { texts += visibleTexts(cell) }
+                    }
+                }
+                XCTAssertFalse(texts.isEmpty, name)
+                for text in texts {
+                    let range = NSRange(text.startIndex..., in: text)
+                    XCTAssertNil(forbidden.firstMatch(in: text, range: range), "\(name) \(period): \(text)")
+                }
+            }
+        }
+    }
+
+    /// A runtime id the meter publishes, standing alone (a model name such as gpt-5-codex is not one).
+    static let runtimeIDFragment = "|(?<![0-9A-Za-z_.:-])(?:" + CostRuntime.titles.keys.sorted().joined(separator: "|")
+        + ")(?![0-9A-Za-z_.:-])"
+
+    /// Every published runtime id reads as its product name in the table, the detail and the subcall chain.
+    @MainActor
+    func testEveryRuntimeIdReadsAsItsProductName() async throws {
+        XCTAssertEqual(CostRuntime.titles, ["codex": "Codex", "cc": "Claude Code", "cc_sdk": "Claude Code SDK",
+                                            "pi": "Pi", "agy": "Antigravity"])
+        let cost = QueryMachineCost(machineCashUsd: "1", partialMachineCashUsd: nil,
+                                    cashBasis: "openrouter_standard_token_cash", reasons: [], unpriced: [])
+        let rows = CostRuntime.titles.keys.sorted().map { runtime in
+            CostQueryGroup(key: ["agent": "pulse", "wi": "wi_20261120_666", "entrypoint": "feishu", "node": "oracle",
+                                 "runtime": runtime, "model": "gemini-4-neon-high"], cost: cost,
+                           usage: CostGroupUsage(tokens: [:], eventCount: 1, knownTotalTokens: 1))
+        }
+        for row in rows {
+            XCTAssertEqual(CostTableColumn.runtime.text(row), CostRuntime.titles[row.key["runtime"]!])
+        }
+        XCTAssertEqual(CostRuntime.title("future_runtime"), "future_runtime")
+        let call = CostRuntimeSubcall(parentScopeRef: "ccf1_" + String(repeating: "a", count: 64),
+            childScopeRef: "ccf1_" + String(repeating: "b", count: 64),
+            callRef: "ccf1_" + String(repeating: "c", count: 64), parentRuntime: "cc",
+            childRuntime: "agy", basis: "native_tool_result", eventCount: 1)
+        XCTAssertTrue(call.isValid)
+        XCTAssertEqual(call.chain, "Claude Code → Antigravity")
+        let view = dashboardView(cost, events: rows.count, groups: rows)
+        let forbidden = try NSRegularExpression(pattern: String(Self.runtimeIDFragment.dropFirst()))
+        var texts: [String] = []
+        for row in CostTableSelection().rows(view.presentationRows) {
+            texts += try await renderedTexts(CostRecordDetail(row: row, view: view, onClose: {}))
+        }
+        XCTAssertFalse(texts.isEmpty)
+        for text in texts {
+            XCTAssertNil(forbidden.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)), text)
+        }
+        XCTAssertTrue(texts.contains { $0.contains("Antigravity") }, texts.joined(separator: "\n"))
+    }
+
+    /// N4: a WI summary that only repeats the title is not shown twice.
+    @MainActor
+    func testWorkItemSummaryEqualToTitleIsNotRepeated() async throws {
+        let cost = QueryMachineCost(machineCashUsd: "1", partialMachineCashUsd: nil,
+                                    cashBasis: "openrouter_standard_token_cash", reasons: [], unpriced: [])
+        var row = CostQueryGroup(key: ["agent": "pulse", "wi": "wi_20261030_991", "entrypoint": "feishu", "node": "oracle",
+                                       "runtime": "cc", "model": "claude-opus-5-5"], cost: cost,
+                                 usage: CostGroupUsage(tokens: [:], eventCount: 1, knownTotalTokens: 1))
+        row.workItem = CostWorkItem(id: "wi_20261030_991", title: "Stats 五个板块验收", summary: " Stats 五个板块验收 ",
+                                    status: "in_progress")
+        XCTAssertNil(row.detailSummary)
+        let view = dashboardView(cost, events: 1, groups: [row])
+        let repeated = try await renderedTexts(CostRecordDetail(row: row, view: view, onClose: {}))
+        var bare = row
+        bare.workItem = CostWorkItem(id: "wi_20261030_991", title: "Stats 五个板块验收", summary: nil, status: "in_progress")
+        let alone = try await renderedTexts(CostRecordDetail(row: bare, view: view, onClose: {}))
+        XCTAssertEqual(repeated.filter { $0.contains("Stats 五个板块验收") }.count,
+                       alone.filter { $0.contains("Stats 五个板块验收") }.count, repeated.joined(separator: "\n"))
+        row.workItem = CostWorkItem(id: "wi_20261030_991", title: "Stats 五个板块验收", summary: "逐板块过 AC-6、AC-7",
+                                    status: "in_progress")
+        XCTAssertEqual(row.detailSummary, "逐板块过 AC-6、AC-7")
+    }
+
+    /// N5: the row's evidence names the period, the tokens and the price list, not ledger
+    /// watermarks, exact amounts or attribution layer names; the query keeps those.
+    @MainActor
+    func testRowEvidenceShowsNoForensicFields() async throws {
+        var cost = QueryMachineCost(machineCashUsd: "55.3916236", partialMachineCashUsd: nil,
+                                    cashBasis: "openrouter_standard_token_cash", reasons: [], unpriced: [])
+        cost.pricedMachineCashUsd = "55.3916236"; cost.pricedEventCount = 2
+        var row = CostQueryGroup(key: ["agent": "pulse", "wi": "wi_20261030_991", "entrypoint": "feishu", "node": "oracle",
+                                       "runtime": "cc", "model": "claude-opus-5-5"], cost: cost,
+                                 usage: CostGroupUsage(tokens: ["output": CostTokenQuantity(known: 5, unknownEventCount: 0)],
+                                                       eventCount: 2, knownTotalTokens: 5))
+        row.attribution = CostAttribution(sources: [
+            "declared": CostAttributionSource(eventCount: 1, pricedMachineCashUsd: "50"),
+            "holder_supplement": CostAttributionSource(eventCount: 1, pricedMachineCashUsd: "5.3916236")])
+        let view = dashboardView(cost, events: 2, groups: [row])
+        XCTAssertEqual(view.watermark, 1)
+        XCTAssertEqual(row.cost.exactAmount, "55.3916236", "The exact amount stays in the query")
+        let texts = try await renderedTexts(CostRecordDetail(row: row, view: view, showsEvidence: true, onClose: {}))
+        XCTAssertTrue(texts.contains { $0.hasPrefix("期间 ") }, texts.joined(separator: "\n"))
+        // The holder supplement is told once, by the ● sentence; 归属方式 keeps the other layers.
+        XCTAssertTrue(texts.contains { $0.contains("其中 1 条用量按该会话写入内核的 WI 归入") }, texts.joined(separator: "\n"))
+        XCTAssertTrue(texts.contains("归属方式：声明 1 条"), texts.joined(separator: "\n"))
+        XCTAssertFalse(texts.contains { $0.contains("按会话写入归入") }, texts.joined(separator: "\n"))
+        // F9 (walkthrough 12-03): the price catalog time is the same on every row; it is told once,
+        // as 价格目录 under 统计详情 › 技术凭据.
+        XCTAssertFalse(texts.contains { $0.contains("价表") || $0.contains("价格目录") }, texts.joined(separator: "\n"))
+        let forbidden = try NSRegularExpression(pattern: "水位|持有补充|精确标准金额|USD [0-9]|55\\.3916236")
+        for text in texts {
+            XCTAssertNil(forbidden.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)), text)
+        }
+    }
+
+    /// N6: an outcome-only row says once that no PR merged, and its "—" amount is not an anomaly.
+    @MainActor
+    func testOutcomeOnlyRowSaysNoPullRequestOnceAndItsDashIsPlain() async throws {
+        var only = part("emi", "wi_20261121_002", entry: "not_applicable", model: "not_applicable", amount: nil, events: 0,
+                        reasons: ["no_usage_observations"])
+        only.pullRequests = CostRowPullRequests(count: 0, item: nil)
+        only.outcomes = WIOutcomeReferences(status: "complete", count: 1, knownCount: 1,
+                                            refs: ["ccf1_" + String(repeating: "e", count: 64)],
+                                            metricScope: "wi_reference_not_runtime_allocation")
+        let row = try XCTUnwrap(CostTableSelection().rows([only]).first)
+        XCTAssertEqual(row.outputText, "1 项成果")
+        XCTAssertEqual(CostTableColumn.amount.text(row), "—")
+        XCTAssertTrue(row.cost.hasAnomaly)
+        XCTAssertFalse(row.amountNeedsAttention)
+        let used = part("emi", "wi_20261121_002", entry: "telegram", model: "claude-opus-5-5", amount: "3",
+                        reasons: ["incomplete_price_or_quantity"])
+        XCTAssertTrue(used.amountNeedsAttention)
+        let view = dashboardView(only.cost, events: 0, groups: [only])
+        let texts = try await renderedTexts(CostRecordDetail(row: row, view: view, onClose: {}))
+        XCTAssertFalse(texts.contains { $0.contains("合并 PR 0 个") }, texts.joined(separator: "\n"))
+        XCTAssertTrue(texts.contains { $0.contains("本期没有经内核合并的 PR") }, texts.joined(separator: "\n"))
+    }
+
+    /// A hexadecimal run of any length from 7, with a letter: a commit SHA or its abbreviation.
+    static let hexFragment = #"(?<![0-9A-Za-z_])(?=[0-9a-f]*[a-f])[0-9a-f]{7,}(?![0-9A-Za-z_])"#
+
+    /// The texts a person can read in a rendered view.
+    @MainActor
+    private func renderedTexts<V: View>(_ view: V, width: CGFloat = 900) async throws -> [String] {
+        NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+        let host = NSHostingView(rootView: view.frame(width: width))
+        host.frame = NSRect(x: 0, y: 0, width: width, height: 2400)
+        host.layoutSubtreeIfNeeded()
+        try await Task.sleep(nanoseconds: 150_000_000)
+        host.layoutSubtreeIfNeeded()
+        return visibleTexts(host)
+    }
+
+    /// P1-1: a part withheld for a join conflict does not erase the other parts' priced amount.
+    func testMergedRowKeepsThePricedPartBesideAJoinConflict() throws {
+        let wi = "wi_20261019_001"
+        let priced = part("hestia", wi, entry: "telegram", model: "claude-opus-5-5", amount: "12")
+        let conflict = part("hestia", wi, entry: "codex_app", model: "gpt-6.2-sol", amount: nil, reasons: ["join_conflict"])
+        let other = part("pulse", "wi_20261019_002", entry: "telegram", model: "claude-opus-5-5", amount: "5")
+        let rows = CostTableSelection().rows([priced, conflict, other])
+        let row = try XCTUnwrap(rows.first { $0.key["agent"] == "hestia" })
+        XCTAssertTrue(row.cost.isValid)
+        XCTAssertEqual(row.cost.amount, Decimal(12))
+        XCTAssertEqual(CostTableColumn.amount.text(row), "$12.00")
+        XCTAssertTrue(row.cost.hasAnomaly, "The conflict stays a reason of the merged row")
+        XCTAssertEqual(row.cost.partialText, "金额为已计价部分，完整成本未知；另有 1 组用量因来源冲突未计金额")
+        // The split lists the conflict part on its own.
+        XCTAssertEqual(row.usageParts.map { CostTableColumn.amount.text($0) }, ["$12.00", "冲突"])
+        // The priced part sorts and filters with the known amounts.
+        var selection = CostTableSelection(); selection.filters[.amount] = ">=10"
+        XCTAssertEqual(selection.rows([priced, conflict, other]).map(\.id), [row.id])
+        selection = CostTableSelection(); selection.ascending = true
+        XCTAssertEqual(selection.rows([priced, conflict, other]).map { $0.key["agent"] }, ["pulse", "hestia"])
+        // Only conflict parts: no amount.
+        let both = try XCTUnwrap(CostTableSelection().rows([conflict, part("hestia", wi, entry: "feishu", model: "m",
+                                                                           amount: nil, reasons: ["join_conflict"])]).first)
+        XCTAssertNil(both.cost.amount)
+        XCTAssertEqual(CostTableColumn.amount.text(both), "冲突")
+        // A published row still withholds its whole amount on a join conflict; the merge mark is never decoded.
+        let published = QueryMachineCost(machineCashUsd: nil, partialMachineCashUsd: "12",
+                                         cashBasis: "openrouter_standard_token_cash", reasons: ["join_conflict"], unpriced: [])
+        XCTAssertFalse(published.isValid)
+        let json = #"{"machine_cash_usd":null,"partial_machine_cash_usd":"12","cash_basis":"openrouter_standard_token_cash","reasons":["join_conflict"],"unpriced":[],"withheld_conflict_parts":2}"#
+        let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let decoded = try decoder.decode(QueryMachineCost.self, from: Data(json.utf8))
+        XCTAssertEqual(decoded.withheldConflictParts, 0)
+        XCTAssertFalse(decoded.isValid)
+    }
+
+    private func outcomeItem(_ ref: String, _ wi: String, _ status: String, responsible: String = "hestia") -> WIOutcomeItem {
+        WIOutcomeItem(outcomeRef: ref, factRef: "f-" + ref, wi: wi, responsible: responsible, status: status,
+                      counted: status != "unknown", occurredAt: SnapshotDecoder.parseISO8601("2026-10-19T02:00:00Z"),
+                      candidateRef: "c", artifactRef: "a", acceptanceRef: "r", reviewDecisions: [], reviewRefs: [],
+                      evidenceRefs: [], title: "成果 " + ref, summary: nil)
+    }
+
+    private func outcomeRefs(_ refs: [String], status: String = "complete", count: Int? = -1) -> WIOutcomeReferences {
+        WIOutcomeReferences(status: status, count: count == -1 ? refs.count : count, knownCount: refs.count, refs: refs,
+                            metricScope: "wi_reference_not_runtime_allocation")
+    }
+
+    /// P1-2: each accepted outcome is shown once per WI; submitted and rejected ones are not output.
+    func testOutcomesCountOncePerWorkItemAndOnlyWhenAccepted() throws {
+        let wi = "wi_20261019_001", other = "wi_20261019_002"
+        let items = [outcomeItem("o-accepted", wi, "accepted"), outcomeItem("o-submitted", wi, "submitted"),
+                     outcomeItem("o-rejected", wi, "rejected"), outcomeItem("o-other", other, "submitted", responsible: "aki")]
+        let refs = outcomeRefs(["o-accepted", "o-submitted", "o-rejected"])
+        // The older publisher repeats the WI's deliveries on every executor's rows.
+        var groups = [part("hestia", wi, entry: "telegram", model: "claude-opus-5-5", amount: "5"),
+                      part("hestia", wi, entry: "codex_app", model: "gpt-6.2-sol", amount: "2"),
+                      part("pulse", wi, entry: "telegram", model: "claude-opus-5-5", amount: "1")]
+        for index in groups.indices { groups[index].outcomes = refs }
+        var onlyOutcome = CostQueryGroup(key: ["tenant": "owner", "agent": "aki", "wi": other, "entrypoint": "not_applicable",
+                                               "node": "not_applicable", "runtime": "not_applicable", "model": "not_applicable"],
+            cost: QueryMachineCost(machineCashUsd: nil, partialMachineCashUsd: nil, cashBasis: "openrouter_standard_token_cash",
+                                   reasons: ["no_usage_observations"], unpriced: []),
+            usage: CostGroupUsage(tokens: [:], eventCount: 0, knownTotalTokens: nil))
+        onlyOutcome.outcomes = outcomeRefs(["o-other"])
+        var view = dashboardView(cost(partial: "8", priced: "8", count: 6), events: 6, groups: groups)
+        view.outcomeOnlyGroups = [onlyOutcome]
+        view.outcomes = WIOutcomeResult(status: "complete", count: 4, knownCount: 4, metricScope: "wi_outcomes_in_period",
+                                        items: items, unallocatedRefs: [], conflictRefs: [], coverage: "complete")
+        view.pullRequestOutputs = outputs([])
+        XCTAssertNotNil(view.validOutcomes)
+        let rows = CostTableSelection().rows(view.naming([]).presentationRows)
+        XCTAssertEqual(rows.count, 2, "The WI with only a submitted outcome has no output row")
+        let hestia = try XCTUnwrap(rows.first { $0.key["agent"] == "hestia" })
+        let pulse = try XCTUnwrap(rows.first { $0.key["agent"] == "pulse" })
+        XCTAssertEqual(hestia.outputText, "1 项成果")
+        XCTAssertEqual(hestia.outcomes?.refs, ["o-accepted"])
+        XCTAssertEqual(pulse.outputText, "—")
+        XCTAssertEqual(pulse.outputShownOn, "Hestia")
+        XCTAssertNil(pulse.outcomeCount)
+        XCTAssertEqual(rows.compactMap(\.outcomeCount).reduce(0, +), 1)
+        // Each Agent's record of the WI joins on its stable reference.
+        let union = CostQueryGroup.mergedOutcomes([outcomeRefs(["a"]), outcomeRefs(["a", "b"]), nil])
+        XCTAssertEqual(union?.refs, ["a", "b"])
+        XCTAssertEqual(union?.count, 2)
+        let unproven = CostQueryGroup.mergedOutcomes([outcomeRefs(["a"]), outcomeRefs([], status: "unavailable", count: nil)])
+        XCTAssertNil(unproven?.count)
+        XCTAssertEqual(unproven?.knownCount, 1)
+    }
+
+    /// P1-3: a missing or unproven Outcome record is unknown, never "none".
+    @MainActor
+    func testUnknownOutcomesAreNotCalledNoneAndVerifiedZeroIsSaid() async throws {
+        let wi = "wi_20261019_001"
+        var row = activityRow(wi); row.pullRequests = CostRowPullRequests(count: 0, item: nil)
+        XCTAssertEqual(row.outputText, "0 个 PR · 成果未提供")
+        XCTAssertEqual(row.outcomeAbsenceText, "成果未提供，不等于 0 项")
+        row.outcomes = outcomeRefs([], status: "unavailable", count: nil)
+        XCTAssertEqual(row.outputText, "0 个 PR · 成果未提供")
+        XCTAssertEqual(row.outcomeAbsenceText, "成果未提供，不等于 0 项")
+        XCTAssertNil(row.outcomeKnownCount)
+        row.outcomes = outcomeRefs([], status: "complete", count: 0)
+        XCTAssertEqual(row.outputText, "0 个 PR")
+        XCTAssertEqual(row.outcomeAbsenceText, "本期没有已验收成果（已核验）")
+        row.outcomes = outcomeRefs(["a", "b"], status: "partial", count: nil)
+        XCTAssertEqual(row.outputText, "≥2 项成果")
+        XCTAssertNil(row.outcomeAbsenceText)
+        row.pullRequests = nil
+        XCTAssertEqual(row.outputText, "PR 未提供 · ≥2 项成果")
+        row.outcomes = nil
+        XCTAssertEqual(row.outputText, "未提供")
+        XCTAssertEqual(activityRow("cron").outputText, "—")
+        XCTAssertEqual(activityRow("ambiguous").outputText, "—")
+        // The expansion of a row without an Outcome record says it is unknown, not that there is none.
+        var unknown = activityRow(wi); unknown.pullRequests = CostRowPullRequests(count: 0, item: nil)
+        let view = dashboardView(cost(partial: "3", priced: "3", count: 1), events: 1, groups: [unknown])
+        let texts = try await renderedTexts(CostRecordDetail(row: unknown, view: view, onClose: {}))
+        XCTAssertTrue(texts.contains("成果未提供，不等于 0 项"), texts.joined(separator: " | "))
+        XCTAssertFalse(texts.contains { $0.contains("没有成果") || $0.contains("没有已验收成果") })
+        var zero = unknown; zero.outcomes = outcomeRefs([], status: "complete", count: 0)
+        let zeroTexts = try await renderedTexts(CostRecordDetail(row: zero, view: view, onClose: {}))
+        XCTAssertTrue(zeroTexts.contains("本期没有已验收成果（已核验）"), zeroTexts.joined(separator: " | "))
+    }
+
+    /// P1-5: the output column filters by the words it shows and sorts by PRs plus outcomes.
+    func testOutputColumnFiltersAndSortsByWhatItShows() {
+        func row(_ n: Int, prs: Int?, outcomes: Int?) -> CostQueryGroup {
+            var row = activityRow("wi_20261019_00\(n)")
+            row.pullRequests = prs.map { CostRowPullRequests(count: $0, item: nil) }
+            row.outcomes = outcomes.map { outcomeRefs((0..<$0).map { "o\(n)-\($0)" }) }
+            return row
+        }
+        let rows = [row(1, prs: 2, outcomes: 1), row(2, prs: 0, outcomes: 3), row(3, prs: 5, outcomes: 0), row(4, prs: nil, outcomes: nil)]
+        XCTAssertEqual(rows.map(\.outputText), ["2 个 PR · 1 项成果", "3 项成果", "5 个 PR", "未提供"])
+        func filtered(_ text: String) -> [String] {
+            var selection = CostTableSelection(); selection.filters[.outcome] = text
+            return selection.rows(rows).compactMap { $0.key["wi"] }.sorted()
+        }
+        XCTAssertEqual(filtered("1 项成果"), ["wi_20261019_001"])
+        XCTAssertEqual(filtered("成果 >=1"), ["wi_20261019_001", "wi_20261019_002"])
+        XCTAssertEqual(filtered("2 个 PR"), ["wi_20261019_001"])
+        XCTAssertEqual(filtered("PR >=1"), ["wi_20261019_001", "wi_20261019_003"])
+        XCTAssertEqual(filtered(">=4"), ["wi_20261019_003"])
+        XCTAssertEqual(filtered("3"), ["wi_20261019_001", "wi_20261019_002"])
+        XCTAssertEqual(filtered("未提供"), ["wi_20261019_004"])
+        XCTAssertEqual(filtered("2 个 PR · 1 项成果"), ["wi_20261019_001"])
+        var selection = CostTableSelection(); selection.sortColumn = .outcome
+        XCTAssertEqual(selection.rows(rows).map(\.outputSortValue), [5, 3, 3, nil])
+        selection.ascending = true
+        XCTAssertEqual(selection.rows(rows).map(\.outputSortValue), [3, 3, 5, nil])
+    }
+
+    /// P1-6: no commit hash of any length reaches a PR or commit text a person reads.
+    @MainActor
+    func testNoCommitHashReachesPullRequestOrCommitTexts() async throws {
+        let hex = try NSRegularExpression(pattern: Self.hexFragment)
+        func hasHash(_ text: String) -> Bool { hex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil }
+        XCTAssertTrue(hasHash("合并于 10-19 10:00 · 3fa9c2e"), "The pattern catches a short SHA")
+        XCTAssertFalse(hasHash("wi_20261019_001 · 10-19 10:00（北京） · $12.00"))
+        let sha = "3fa9c2e1b70d4c8e9a1b2c3d4e5f60718293a4b5"
+        let pr = WIPullRequest(repository: "bigbird-online/PULSE", number: 1417, mergeCommit: sha,
+                               mergedAt: SnapshotDecoder.parseISO8601("2026-10-19T02:00:00Z"), score: 92, reviewedRounds: 1,
+                               decision: "review")
+        XCTAssertEqual(pr.mergedText, "合并于 10-19 10:00（北京）")
+        let commit = PullRequestAnomalies.Commit(repository: "bigbird-online/PULSE", sha: sha,
+                                                 committedAt: SnapshotDecoder.parseISO8601("2026-10-19T02:00:00Z"),
+                                                 title: "push", author: "x")
+        XCTAssertEqual(commit.line, "直接提交 main · PULSE · 10-19 10:00（北京） · push · x")
+        var row = activityRow("wi_20261019_001")
+        row.pullRequests = CostRowPullRequests(count: 1, item: WIPullRequestWorkItem(wi: "wi_20261019_001", count: 1, costUsd: "3",
+            costComplete: true, costPerPullRequestUsd: "3", pullRequests: [pr]))
+        let view = dashboardView(cost(partial: "3", priced: "3", count: 1), events: 1, groups: [row])
+        var texts = try await renderedTexts(CostRecordDetail(row: row, view: view, onClose: {}))
+        XCTAssertTrue(texts.contains("合并于 10-19 10:00（北京）"), texts.joined(separator: " | "))
+        let anomalies: [String: Any] = [
+            "status": "verified", "reason": NSNull(), "observed_at": "2026-10-19T03:00:00Z",
+            "since": "2026-10-12T01:00:00Z", "window_days": 7, "enforced_since": "2026-10-01", "repositories": [],
+            "unrecorded_merges": ["count": 0, "items": []], "unenforced_merges": ["count": 0, "items": []],
+            "direct_commits": ["count": 1, "items": [["repository": "bigbird-online/PULSE", "sha": sha,
+                "committed_at": "2026-10-19T02:00:00Z", "title": "push", "author": "x"]]]]
+        let list = try XCTUnwrap(try document { $0["pull_request_anomalies"] = anomalies }.pullRequestAnomalies)
+        texts += try await renderedTexts(CostDetailContent.anomalyList(list))
+        XCTAssertTrue(texts.contains(commit.line), texts.joined(separator: " | "))
+        for text in texts { XCTAssertFalse(hasHash(text), text) }
+    }
+
+    /// F9 (walkthrough 12-03): 技术凭据 does not repeat the publication time the window's footer
+    /// gives (发布于), and names the price catalog once, as 价格目录.
+    @MainActor
+    func testTechnicalEvidenceNamesEachTimeOnce() async throws {
+        let doc = try document()
+        let cost = QueryMachineCost(machineCashUsd: "4", partialMachineCashUsd: nil, cashBasis: "openrouter_standard_token_cash",
+                                    reasons: [], unpriced: [])
+        let view = dashboardView(cost)
+        XCTAssertEqual(CostStatisticsDetail.technicalEvidence(view).map { $0.label }, ["凭据入账", "价格目录"])
+        let texts = try await renderedTexts(CostStatisticsDetail(document: doc, view: view, refresh: nil, now: doc.generatedAt))
+        XCTAssertFalse(texts.contains("数据发布"), texts.joined(separator: " | "))
+        XCTAssertFalse(texts.contains { $0.contains("价表") }, texts.joined(separator: " | "))
+    }
+
+    /// P1-7: the statistics detail says why the total is partial or its completeness unproven.
+    @MainActor
+    func testStatisticsDetailExplainsTheTotalsReasons() async throws {
+        let doc = try document()
+        let proofGaps = QueryMachineCost(machineCashUsd: nil, partialMachineCashUsd: "4", cashBasis: "openrouter_standard_token_cash",
+            reasons: ["source_coverage_unknown", "wi_execution_inventory_unknown"], unpriced: [],
+            anomalies: [], proofGaps: ["source_coverage_unknown", "wi_execution_inventory_unknown"])
+        var texts = try await renderedTexts(CostStatisticsDetail(document: doc, view: dashboardView(proofGaps), refresh: nil,
+                                                                 now: doc.generatedAt))
+        XCTAssertTrue(texts.contains("完整性未证明：" + CostText.reason("source_coverage_unknown")), texts.joined(separator: " | "))
+        let anomaly = QueryMachineCost(machineCashUsd: nil, partialMachineCashUsd: "4", cashBasis: "openrouter_standard_token_cash",
+                                       reasons: ["attribution_unknown"], unpriced: [])
+        texts = try await renderedTexts(CostStatisticsDetail(document: doc, view: dashboardView(anomaly), refresh: nil,
+                                                             now: doc.generatedAt))
+        XCTAssertTrue(texts.contains("需处理：" + CostText.reason("attribution_unknown")), texts.joined(separator: " | "))
+    }
+
+    /// P1-8: a WI label's sentence states the attribution state; a cause only with its evidence.
+    func testWorkItemLabelsExplainOnlyTheProvenState() throws {
+        let cost = QueryMachineCost(machineCashUsd: "1", partialMachineCashUsd: nil,
+                                    cashBasis: "openrouter_standard_token_cash", reasons: [], unpriced: [])
+        let ambiguous = CostQueryGroup(key: ["wi": "ambiguous"], cost: cost)
+        let plain = try XCTUnwrap(ambiguous.workItemMeaning)
+        XCTAssertEqual(plain, "现有证据不能确定这部分用量属于哪一个 WI，待核对。")
+        XCTAssertFalse(plain.contains("冲突"))
+        var held = ambiguous
+        held.attribution = CostAttribution(sources: ["holder_supplement": CostAttributionSource(eventCount: 2, pricedMachineCashUsd: "1")])
+        XCTAssertEqual(held.workItemMeaning, plain + "其中 2 条用量所在请求期间，会话写过多个 WI。")
+        let undeclared = CostQueryGroup(key: ["wi": "undeclared"], cost: cost)
+        XCTAssertEqual(undeclared.workItemMeaning, "会话没有声明所属 WI，也不是定时任务；金额照计，需补上声明。")
+        // An older publication's 非 WI 工作 (`none`) row reads as 未声明 WI; its `classified`
+        // layer keeps the words it was published with.
+        var none = CostQueryGroup(key: ["wi": "none"], cost: cost)
+        none.attribution = CostAttribution(sources: ["classified": CostAttributionSource(eventCount: 3, pricedMachineCashUsd: "1")])
+        XCTAssertEqual(none.workItemMeaning, undeclared.workItemMeaning)
+        XCTAssertEqual(none.attribution?.summary(wi: "none"), "确认非 WI 3 条")
+        XCTAssertFalse(none.attribution?.summary(wi: "none").contains("已审") ?? true)
+        XCTAssertEqual(CostQueryGroup(key: ["wi": "unassigned"], cost: cost).workItemMeaning, "有用量，但现有证据判不出属于哪个 WI。")
+    }
+
+    /// F1 (walkthrough 12-03): 归属方式 names each layer by the row it sits on. A named WI's
+    /// `classified` usage came from a launch record naming it, never "确认非 WI"; the 非 WI 工作 row's declaration
+    /// is a declared none, never a bare "声明" that reads like a WI declaration.
+    func testAttributionSummaryWordsFollowTheRow() {
+        let sources = CostAttribution(sources: [
+            "declared": CostAttributionSource(eventCount: 3542, pricedMachineCashUsd: "1"),
+            "holder_supplement": CostAttributionSource(eventCount: 1538, pricedMachineCashUsd: "1"),
+            "classified": CostAttributionSource(eventCount: 134, pricedMachineCashUsd: "1")])
+        XCTAssertEqual(sources.summary(wi: "wi_20261015_418"), "声明 3542 条 · 按会话写入归入 1538 条 · 按启动记录归入 134 条")
+        XCTAssertFalse(sources.summary(wi: "wi_20261015_418").contains("确认非 WI"))
+        let declaredNone = CostAttribution(sources: ["declared": CostAttributionSource(eventCount: 68, pricedMachineCashUsd: "1")])
+        XCTAssertEqual(declaredNone.summary(wi: "none"), "声明非 WI 68 条")
+        // Rows without a named WI keep the plain words.
+        for wi in ["none", "cron", "cron:hestia-triage", "undeclared", "unassigned", "ambiguous"] {
+            XCTAssertFalse(sources.summary(wi: wi).contains("按启动记录归入"), wi)
+        }
+        XCTAssertEqual(declaredNone.summary(wi: "wi_20261015_418"), "声明 68 条")
+    }
+
+    /// The snapshot keeps v1 source values: the meter's launch records and managed-workspace usage
+    /// publish as `classified`, and the row detail's `attribution_sources` keeps them apart. A row
+    /// with that field reads 按启动记录归入 / 受管工作区; without it `classified` keeps its words: a
+    /// launch record on a named WI's row, confirmed non-WI work on an older `none` row.
+    @MainActor
+    func testLaunchRecordsAndOlderClassifiedUsageReadApartInTheDetail() async throws {
+        func row(_ wi: String, _ exact: String?) throws -> CostQueryGroup {
+            let source = #"{"event_count":2,"priced_machine_cash_usd":"2"}"#
+            let detail = exact.map { #","detail":{"first_usage_at":null,"last_usage_at":null,"fact_refs":[],"fact_ref_count":2,"#
+                + #""attribution_refs":[],"attribution_ref_count":0,"attribution_sources":{"\#($0)":\#(source)}}"# } ?? ""
+            let json = #"{"key":{"agent":"aki","wi":"\#(wi)","entrypoint":"feishu","node":"ownermac","runtime":"agy","model":"m"},"#
+                + #""cost":{"machine_cash_usd":"2","partial_machine_cash_usd":null,"priced_machine_cash_usd":"2","priced_event_count":2,"#
+                + #""cash_basis":"openrouter_standard_token_cash","reasons":[],"unpriced":[]},"#
+                + #""usage":{"tokens":{"output":{"known":5,"unknown_event_count":0}},"event_count":2,"known_total_tokens":5},"#
+                + #""attribution":{"sources":{"classified":\#(source)}}\#(detail)}"#
+            let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
+            return try decoder.decode(CostQueryGroup.self, from: Data(json.utf8))
+        }
+        let expected: [(String, String?, String)] = [
+            ("wi_20261112_293", "launch", "归属方式：按启动记录归入 2 条"),
+            ("wi_20261112_293", "workspace", "归属方式：受管工作区 2 条"),
+            ("wi_20261112_293", nil, "归属方式：按启动记录归入 2 条"),
+            ("none", nil, "归属方式：确认非 WI 2 条")]
+        for (wi, exact, line) in expected {
+            let item = try row(wi, exact)
+            XCTAssertEqual("归属方式：" + (item.detailAttributionSummary ?? ""), line, "\(wi) \(exact ?? "-")")
+            let texts = try await renderedTexts(CostRecordDetail(row: item, view: dashboardView(item.cost, events: 2, groups: [item]),
+                                                                 showsEvidence: true, onClose: {}))
+            XCTAssertTrue(texts.contains(line), "\(wi) \(exact ?? "-"): " + texts.joined(separator: "\n"))
+        }
+    }
+
+    /// F10 (walkthrough 12-03): the footer legend's ● is the same purple as the mark in the WI cells.
+    func testTableLegendMarkHasTheCellsColor() throws {
+        let hint = CostMarks.tableHint(filtered: false, showsLegend: true)
+        XCTAssertEqual(hint.string, "点行展开 · 横向查看更多列 · ● 部分用量按会话写入内核的 WI 归入")
+        let dot = (hint.string as NSString).range(of: "●")
+        XCTAssertNotEqual(dot.location, NSNotFound)
+        XCTAssertEqual(hint.attribute(.foregroundColor, at: dot.location, effectiveRange: nil) as? NSColor, CostMarks.holderSupplement)
+        XCTAssertEqual(hint.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor, NSColor.secondaryLabelColor)
+        XCTAssertEqual(CostMarks.tableHint(filtered: true, showsLegend: false).string, "上方合计不随筛选改变")
+    }
+
+    /// F7 (walkthrough 12-03): the holder supplement is told once in a row's detail, by the ●
+    /// sentence; 归属方式 does not repeat it.
+    func testDetailTellsTheHolderSupplementOnce() {
+        let cost = QueryMachineCost(machineCashUsd: "1", partialMachineCashUsd: nil,
+                                    cashBasis: "openrouter_standard_token_cash", reasons: [], unpriced: [])
+        var row = CostQueryGroup(key: ["agent": "hestia", "wi": "wi_20261015_418"], cost: cost)
+        row.attribution = CostAttribution(sources: [
+            "declared": CostAttributionSource(eventCount: 3542, pricedMachineCashUsd: "1"),
+            "holder_supplement": CostAttributionSource(eventCount: 1538, pricedMachineCashUsd: "1")])
+        XCTAssertTrue(row.hasHolderSupplement)
+        XCTAssertEqual(row.holderSupplementCount, 1538)
+        XCTAssertEqual(row.detailAttributionSummary, "声明 3542 条")
+        // Only the supplement: no 归属方式 line at all.
+        row.attribution = CostAttribution(sources: ["holder_supplement": CostAttributionSource(eventCount: 2, pricedMachineCashUsd: "1")])
+        XCTAssertNil(row.detailAttributionSummary)
+        row.attribution = nil
+        XCTAssertNil(row.detailAttributionSummary)
+    }
+
+    /// Round 2 P1-1: a WI without usage whose only Outcome is submitted keeps its row for the
+    /// verified merged PR, through the real publisher (the replay case `outcome-submitted-pr`).
+    func testRowWithoutUsageStaysForItsMergedPullRequestBesideASubmittedOutcome() throws {
+        let doc = try XCTUnwrap(replays()["outcome-submitted-pr"]?.document)
+        let view = try XCTUnwrap(doc.activityView(period: .today, at: doc.generatedAt)).naming([])
+        let wi = "wi_20260916_778"
+        XCTAssertNotNil(view.validOutcomes)
+        XCTAssertEqual(view.validOutcomes?.items.filter { $0.wi == wi }.map(\.status), ["submitted"])
+        XCTAssertEqual(view.validPullRequests?.summary(for: wi).count, 1)
+        XCTAssertFalse((view.pullRequestOnlyGroups ?? []).contains { $0.key["wi"] == wi })
+        let rows = CostTableSelection().rows(view.presentationRows)
+        let row = try XCTUnwrap(rows.first { $0.key["wi"] == wi }, "The WI's merged PR keeps its row")
+        XCTAssertEqual(row.outputCount, 1)
+        XCTAssertEqual(row.outputText, "1 个 PR · 成果未提供", "A submitted Outcome is not output and not a proven zero")
+        XCTAssertEqual(CostTableColumn.amount.text(row), "—")
+        XCTAssertEqual(rows.compactMap(\.outputCount).reduce(0, +), view.validPullRequests?.count)
+        // A row with neither output stays out; a broken Outcome extension does not drop the PR.
+        var noPR = view; noPR.pullRequestOutputs = nil
+        XCTAssertFalse(noPR.presentationRows.contains { $0.key["wi"] == wi })
+        var broken = view; broken.outcomes = nil
+        XCTAssertEqual(broken.presentationRows.first { $0.key["wi"] == wi }?.outputText, "1 个 PR · 成果未提供")
+    }
+
+    /// Round 2 P1-2: only a complete projection makes a count exact; merging keeps the weakest coverage.
+    func testObservedOutcomeCountIsALowerBound() {
+        var row = activityRow("wi_20261019_001"); row.pullRequests = CostRowPullRequests(count: 0, item: nil)
+        row.outcomes = outcomeRefs(["a"], status: "observed", count: 1)
+        XCTAssertNil(row.outcomeCount)
+        XCTAssertEqual(row.outcomeKnownCount, 1)
+        XCTAssertEqual(row.outputText, "≥1 项成果")
+        XCTAssertNil(row.outcomeAbsenceText)
+        row.outcomes = outcomeRefs(["a"], status: "partial", count: 1)
+        XCTAssertEqual(row.outputText, "≥1 项成果")
+        row.outcomes = outcomeRefs(["a"])
+        XCTAssertEqual(row.outputText, "1 项成果")
+        let merged = CostQueryGroup.mergedOutcomes([outcomeRefs(["a"]), outcomeRefs(["a", "b"], status: "observed", count: 2)])
+        XCTAssertEqual(merged?.status, "observed")
+        XCTAssertNil(merged?.exactCount)
+        XCTAssertEqual(merged?.knownCount, 2)
+        let complete = CostQueryGroup.mergedOutcomes([outcomeRefs(["a"]), outcomeRefs(["a", "b"])])
+        XCTAssertEqual(complete?.exactCount, 2)
+        // Filters: a lower bound meets only ">=" and ">" conditions it already satisfies.
+        row.outcomes = outcomeRefs(["a"], status: "observed", count: 1)
+        let selection = CostTableSelection()
+        XCTAssertFalse(selection.outputMatches(row, text: "1 项成果"))
+        XCTAssertFalse(selection.outputMatches(row, text: "成果 <=1"))
+        XCTAssertTrue(selection.outputMatches(row, text: "成果 >=1"))
+        XCTAssertFalse(selection.outputMatches(row, text: "成果 >1"))
+        XCTAssertFalse(selection.outputMatches(row, text: "1"))
+        XCTAssertTrue(selection.outputMatches(row, text: ">=1"))
+        XCTAssertTrue(selection.outputMatches(row, text: "0 个 PR"))
+    }
+
+    /// Round 3 P1-1: each WI without usage carries its own Outcome coverage. In the
+    /// `outcome-mixed-coverage` replay only wi_20260916_721 has complete quality coverage.
+    func testOutcomeOnlyRowsUseTheirOwnWorkItemCoverage() throws {
+        let doc = try XCTUnwrap(replays()["outcome-mixed-coverage"]?.document)
+        for period in CostPeriod.allCases {
+            let view = try XCTUnwrap(doc.activityView(period: period, at: doc.generatedAt)).naming([])
+            XCTAssertNotEqual(view.validOutcomes?.status, "complete", "The view as a whole is not covered")
+            let rows = CostTableSelection().rows(view.presentationRows)
+            let covered = try XCTUnwrap(rows.first { $0.key["wi"] == "wi_20260916_721" })
+            let uncovered = try XCTUnwrap(rows.first { $0.key["wi"] == "wi_20260916_722" })
+            XCTAssertEqual(covered.outcomes?.status, "complete")
+            XCTAssertEqual(covered.outcomeCount, 1)
+            XCTAssertEqual(covered.outputText, "1 项成果")
+            XCTAssertNil(uncovered.outcomeCount)
+            XCTAssertEqual(uncovered.outcomeKnownCount, 1)
+            XCTAssertEqual(uncovered.outputText, "≥1 项成果")
+            var selection = CostTableSelection(); selection.filters[.outcome] = "1 项成果"
+            XCTAssertEqual(selection.rows(view.presentationRows).map { $0.key["wi"] }, ["wi_20260916_721"])
+            selection.filters[.outcome] = "成果 >=1"
+            XCTAssertEqual(Set(selection.rows(view.presentationRows).compactMap { $0.key["wi"] }),
+                           ["wi_20260916_721", "wi_20260916_722"])
+        }
+    }
+
+    /// Round 3 P1-2: exact counts and lower bounds read one normalized number condition.
+    func testLowerBoundFilterReadsThousandsSeparatorsLikeExactCounts() {
+        var row = activityRow("wi_20261019_001"); row.pullRequests = CostRowPullRequests(count: 0, item: nil)
+        let refs = (0..<1000).map { "o-\($0)" }
+        let selection = CostTableSelection()
+        for status in ["complete", "observed", "partial"] {
+            row.outcomes = outcomeRefs(refs, status: status, count: status == "partial" ? nil : 1000)
+            for text in ["成果 >=1,000", "成果 >= 1,000", "成果 >=1000", "成果 >999", ">=1,000", "成果 >= $1,000"] {
+                XCTAssertTrue(selection.outputMatches(row, text: text), "\(status) \(text)")
+            }
+            XCTAssertFalse(selection.outputMatches(row, text: "成果 >1,000"), status)
+            XCTAssertEqual(selection.outputMatches(row, text: "1,000 项成果"), status == "complete", status)
+            XCTAssertEqual(selection.outputMatches(row, text: "成果 <=1,000"), status == "complete", status)
+        }
+        XCTAssertEqual(CostTableSelection.numericCondition(" >= 1,000 "), .compare(">=", 1000))
+        XCTAssertEqual(CostTableSelection.numericCondition("1,000..2,000"), .range(1000, 2000))
+        XCTAssertEqual(CostTableSelection.numericCondition("$1,000"), .equal(1000))
+        XCTAssertNil(CostTableSelection.numericCondition("未提供"))
+        // The amount column reads the same conditions.
+        var amount = CostTableSelection(); amount.filters[.amount] = ">= $1,000"
+        XCTAssertTrue(amount.rows([part("hestia", "wi_20261019_001", entry: "telegram", model: "m", amount: "1200")]).count == 1)
+    }
+}
+
+/// The card's one line per Agent: outputs and amounts added up from the full table's rows.
+extension CostDashboardTests {
+    private func agentFixture() -> [CostQueryGroup] {
+        let shared = "wi_20261204_001", small = "wi_20261204_002", unknownPRs = "wi_20261204_003",
+            knownPRs = "wi_20261204_004", outputsOnly = "wi_20261204_005"
+        func with(_ row: CostQueryGroup, prs: Int?, outcomes: WIOutcomeReferences? = nil) -> CostQueryGroup {
+            var copy = row
+            copy.pullRequests = CostRowPullRequests(count: prs, item: nil)
+            copy.outcomes = outcomes
+            return copy
+        }
+        return [
+            // Hestia: two WIs, the larger share of a WI Pulse also worked on, a scheduled job and undeclared usage.
+            with(part("hestia", shared, entry: "telegram", model: "claude-opus-5-5", amount: "7"), prs: 3,
+                 outcomes: outcomeRefs(["o-1"])),
+            with(part("hestia", shared, entry: "codex_app", model: "gpt-6.2-sol", amount: "3"), prs: 3,
+                 outcomes: outcomeRefs(["o-1"])),
+            with(part("hestia", small, entry: "telegram", model: "claude-opus-5-5", amount: "5"), prs: 2,
+                 outcomes: outcomeRefs([], status: "complete", count: 0)),
+            part("hestia", "cron:daily-digest", entry: "automation", model: "claude-opus-5-5", amount: "1"),
+            part("hestia", "undeclared", entry: "telegram", model: "claude-opus-5-5", amount: "2"),
+            // Pulse: the smaller share of the shared WI, a WI whose PRs are unknown and an incomplete amount.
+            with(part("pulse", shared, entry: "telegram", model: "claude-opus-5-5", amount: "1"), prs: 3,
+                 outcomes: outcomeRefs(["o-1"])),
+            with(part("pulse", unknownPRs, entry: "telegram", model: "claude-opus-5-5", amount: "4",
+                      reasons: ["missing_or_invalid_price"]), prs: nil,
+                 outcomes: outcomeRefs(["o-2", "o-3"], status: "partial", count: nil)),
+            with(part("pulse", knownPRs, entry: "feishu", model: "claude-opus-5-5", amount: "3"), prs: 2),
+            // Duke: usage without a price.
+            part("duke", "undeclared", entry: "telegram", model: "m", amount: nil, reasons: ["missing_or_invalid_price"]),
+            // Emi: outputs only, no usage this period.
+            with(part("emi", outputsOnly, entry: "not_applicable", model: "not_applicable", amount: nil, events: 0,
+                      reasons: ["no_usage_observations"]), prs: 1),
+        ]
+    }
+
+    func testAgentSummaryAddsUpEachAgentsRowsAndCountsSharedOutputOnce() throws {
+        let parts = agentFixture()
+        let rows = CostTableSelection().rows(parts)
+        let agents = CostAgentSummary.summaries(rows)
+        // Every Agent, highest amount first; unpriced after known amounts; outputs only last.
+        XCTAssertEqual(agents.map(\.name), ["Hestia", "Pulse", "Duke", "Emi"])
+        XCTAssertEqual(agents.map(\.amountText), ["$18.00", "$8.00", "未计价", "—"])
+        XCTAssertEqual(agents.map(\.outputText),
+                       ["5 个 PR · 1 项成果", "≥2 个 PR · ≥2 项成果", "—", "1 个 PR · 成果未提供"])
+        // The amounts add up to the full table: scheduled jobs and undeclared usage included.
+        XCTAssertEqual(agents.compactMap(\.total.cost.amount).reduce(0, +), rows.compactMap(\.cost.amount).reduce(0, +))
+        XCTAssertEqual(agents.compactMap(\.total.cost.amount).reduce(0, +), parts.compactMap(\.cost.amount).reduce(0, +))
+        let hestia = agents[0], pulse = agents[1], duke = agents[2], emi = agents[3]
+        XCTAssertEqual(hestia.rows.count, 4, "Two WIs, the scheduled job and the undeclared row")
+        XCTAssertFalse(hestia.amountNeedsAttention)
+        // The shared WI's 3 PRs and its outcome count once, on Hestia, the larger share.
+        XCTAssertEqual(rows.compactMap(\.outputCount).reduce(0, +), 3 + 2 + 2 + 1)
+        // An incomplete amount reads like the 金额 cell: orange, the priced part only.
+        XCTAssertTrue(pulse.amountNeedsAttention)
+        XCTAssertEqual(pulse.total.cost.partialText, "金额为已计价部分，完整成本未知")
+        XCTAssertTrue(duke.amountNeedsAttention)
+        XCTAssertFalse(emi.amountNeedsAttention, "No usage is not an anomaly")
+    }
+
+    func testAgentSummaryKeepsTheRowWordingAndTheWeakestCoverage() {
+        // One row: the Agent's line reads exactly like its 产出 cell.
+        let variants: [(Int?, WIOutcomeReferences?)] = [
+            (0, nil), (2, nil), (nil, nil), (0, outcomeRefs([], status: "complete", count: 0)),
+            (1, outcomeRefs(["a"])), (nil, outcomeRefs(["a", "b"], status: "partial", count: nil)),
+            (0, outcomeRefs([], status: "unavailable", count: nil)),
+        ]
+        for (prs, outcomes) in variants {
+            var row = activityRow("wi_20261204_010")
+            row.pullRequests = prs.map { CostRowPullRequests(count: $0, item: nil) }
+            row.outcomes = outcomes
+            let rows = CostTableSelection().rows([row])
+            XCTAssertEqual(CostAgentSummary.summaries(rows).first?.outputText, rows.first?.outputText)
+        }
+        // Two rows: an exact count stays exact only when both are; nothing known is "未提供".
+        func agent(_ a: (Int?, WIOutcomeReferences?), _ b: (Int?, WIOutcomeReferences?)) -> String? {
+            let rows = [a, b].enumerated().map { index, value -> CostQueryGroup in
+                var row = activityRow("wi_20261204_02\(index)")
+                row.pullRequests = value.0.map { CostRowPullRequests(count: $0, item: nil) }
+                row.outcomes = value.1
+                return row
+            }
+            return CostAgentSummary.summaries(CostTableSelection().rows(rows)).first?.outputText
+        }
+        XCTAssertEqual(agent((1, outcomeRefs(["a"])), (2, outcomeRefs(["b", "c"]))), "3 个 PR · 3 项成果")
+        XCTAssertEqual(agent((1, outcomeRefs(["a"])), (2, outcomeRefs(["b"], status: "observed"))), "3 个 PR · ≥2 项成果")
+        XCTAssertEqual(agent((1, outcomeRefs(["a"])), (nil, nil)), "≥1 个 PR · ≥1 项成果")
+        XCTAssertEqual(agent((0, nil), (nil, nil)), "未提供", "Nothing known beyond a zero")
+        XCTAssertEqual(agent((nil, nil), (nil, nil)), "未提供")
+        XCTAssertEqual(agent((0, outcomeRefs([], status: "complete", count: 0)), (0, outcomeRefs([], status: "complete", count: 0))),
+                       "0 个 PR")
+        // Only non-WI rows: no output to count.
+        let cron = CostTableSelection().rows([activityRow("cron"), activityRow("undeclared")])
+        XCTAssertEqual(CostAgentSummary.summaries(cron).map(\.outputText), ["—"])
+    }
+
+    /// The card follows the dashboard's period; a line opens the unchanged full window filtered to its Agent.
+    @MainActor
+    func testAgentCardFollowsThePeriodAndOpensTheFullWindowFiltered() async throws {
+        NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+        let replay = try XCTUnwrap(replays()["activity-many"])
+        let doc = replay.document
+        let transport = CostCountingTransport(payload: replay.payload)
+        let store = SnapshotStore(transport: transport, cache: MemorySnapshotCache(), now: { doc.generatedAt })
+        await store.refresh()
+        let browser = CostBrowserState(period: .week)
+        let host = NSHostingView(rootView: CostDashboardView(document: doc, now: doc.generatedAt, tablePreferences: nil,
+            browser: browser, onOpenDetails: { browser.openDetails(store: store, preferences: nil) }).frame(width: 392))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 392, height: 1400), styleMask: [.titled],
+                              backing: .buffered, defer: false)
+        window.contentView = host; window.orderFront(nil)
+        defer { window.orderOut(nil); browser.window?.close() }
+        func ids(_ v: NSView) -> [String] { [v.identifier?.rawValue].compactMap { $0 } + v.subviews.flatMap(ids) }
+        var lines: [CostPeriod: [String]] = [:]
+        for period in [CostPeriod.week, .today, .month] {
+            browser.period = period
+            try await Task.sleep(nanoseconds: 150_000_000); host.layoutSubtreeIfNeeded()
+            let rows = try XCTUnwrap(doc.activityView(period: period, at: doc.generatedAt)).presentationRows
+            let agents = CostAgentSummary.summaries(CostTableSelection().rows(rows))
+            XCTAssertEqual(ids(host).filter { $0.hasPrefix("cost-agent-row-") }, agents.map { "cost-agent-row-" + $0.id },
+                           "\(period): one line per Agent, in amount order")
+            let texts = visibleTexts(host)
+            for agent in agents {
+                let tenant = CostTableColumn.available(in: rows).contains(.tenant) ? (agent.tenantText ?? "") + " · " : ""
+                XCTAssertTrue(texts.contains(tenant + agent.name + "：" + agent.outputText + "，" + agent.amountText + agent.completenessSuffix), "\(period) \(agent.name)")
+            }
+            XCTAssertTrue(texts.contains { $0.hasPrefix("查看全部 \(CostTableSelection().rows(rows).count) 行") }, "\(period)")
+            lines[period] = agents.map { $0.name + $0.amountText }
+        }
+        XCTAssertNotEqual(lines[.today], lines[.month], "The periods are not shown side by side; each has its own figures")
+        // A line opens the full window filtered to that Agent; the window keeps its eight columns.
+        browser.period = .week
+        let rows = try XCTUnwrap(doc.activityView(period: .week, at: doc.generatedAt)).presentationRows
+        for agent in CostAgentSummary.summaries(CostTableSelection().rows(rows)) {
+            browser.filter(to: agent)
+            XCTAssertEqual(Set(browser.selection.rows(rows).map(\.id)), Set(agent.rows.map(\.id)), agent.name)
+        }
+        let first = try XCTUnwrap(CostAgentSummary.summaries(CostTableSelection().rows(rows)).first)
+        browser.filter(to: first)
+        browser.openDetails(store: store, preferences: nil)
+        let full = try XCTUnwrap(browser.window?.contentView)
+        try await Task.sleep(nanoseconds: 150_000_000); full.layoutSubtreeIfNeeded()
+        func grid(_ v: NSView) -> CostGridContainer? { (v as? CostGridContainer) ?? v.subviews.compactMap(grid).first }
+        let table = try XCTUnwrap(grid(full))
+        XCTAssertEqual(table.table.numberOfColumns, 9)
+        XCTAssertEqual(table.table.numberOfRows, first.rows.count)
+        XCTAssertFalse(table.clear.isHidden, "The card line's filter can be cleared in the window")
+        let fetches = await transport.calls
+        XCTAssertEqual(fetches, 1, "Opening from the card never fetches")
+    }
+}
+
+extension CostDashboardTests {
+    private func agents(_ amounts: [String?]) -> [CostQueryGroup] {
+        amounts.enumerated().map { index, amount in
+            part("agent\(index)", "wi_20261204_1\(index)", entry: "telegram", model: "m", amount: amount,
+                 reasons: amount == nil ? ["missing_or_invalid_price"] : [])
+        }
+    }
+
+    @MainActor
+    private func previewHost(_ rows: [CostQueryGroup], _ browser: CostBrowserState) async throws -> NSHostingView<AnyView> {
+        NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+        let host = NSHostingView(rootView: AnyView(CostCompactPreview(rows: rows, browser: browser, onOpenDetails: {}).frame(width: 392)))
+        host.frame = NSRect(x: 0, y: 0, width: 392, height: 900)
+        try await Task.sleep(nanoseconds: 150_000_000); host.layoutSubtreeIfNeeded()
+        return host
+    }
+
+    private func anchorIDs(_ v: NSView) -> [String] { [v.identifier?.rawValue].compactMap { $0 } + v.subviews.flatMap(anchorIDs) }
+
+    @MainActor
+    func testAgentCardShowsAllAgentsInDescendingCostOrder() async throws {
+        let rows = agents(["30", "60", "50", "40", "70", "2", nil])
+        let host = try await previewHost(rows, CostBrowserState())
+        let shown = anchorIDs(host).filter { $0.hasPrefix("cost-agent-row-") }
+        XCTAssertEqual(shown, [4, 1, 2, 3, 0, 5, 6].map { "cost-agent-row-owner/agent\($0)" })
+        XCTAssertTrue(visibleTexts(host).contains { $0.hasPrefix("查看全部 7 行") })
+    }
+
+    @MainActor
+    func testAgentCardShowsAllAgentsWithSparseOrEmptyData() async throws {
+        for amounts in [["5", "4", "3", "2", "1"], ["3", nil], [String?]()] {
+            let rows = agents(amounts)
+            let host = try await previewHost(rows, CostBrowserState())
+            XCTAssertEqual(anchorIDs(host).filter { $0.hasPrefix("cost-agent-row-") }.count, amounts.count)
+            XCTAssertFalse(anchorIDs(host).contains("cost-agent-rest"), "\(amounts.count) Agents")
+            XCTAssertFalse(visibleTexts(host).contains { $0.hasPrefix("其余") })
+        }
+    }
+}
+
+extension CostDashboardTests {
+    func testAgentCardCreditsSharedWorkItemByCrossTenantAmount() {
+        let wi = "wi_20261204_201"
+        func row(_ tenant: String, _ agent: String, _ amount: String) -> CostQueryGroup {
+            let base = part(agent, wi, entry: "telegram", model: "m", amount: amount)
+            var key = base.key
+            key["tenant"] = tenant
+            var row = CostQueryGroup(key: key, cost: base.cost, usage: base.usage)
+            row.pullRequests = CostRowPullRequests(count: 2, item: nil)
+            row.outcomes = WIOutcomeReferences(status: "complete", count: 1, knownCount: 1,
+                                               refs: ["ccf1_" + String(repeating: "a", count: 64)],
+                                               metricScope: "wi_reference_not_runtime_allocation")
+            return row
+        }
+        let source = [row("owner", "hestia", "6"), row("team-b", "hestia", "6"),
+                      row("owner", "pulse", "10")]
+        let lines = CostAgentSummary.summaries(CostQueryGroup.workItemRows(source))
+        XCTAssertEqual(lines.map(\.agent), ["hestia", "pulse"])
+        XCTAssertEqual(lines.map(\.amountText), ["$12.00", "$10.00"])
+        XCTAssertEqual(lines.map(\.outputText), ["2 个 PR · 1 项成果", "—"])
+    }
+
+    /// An Agent active under two tenants gets one total and a shared WI counts once.
+    @MainActor
+    func testAgentCardCombinesAnAgentAcrossTenants() async throws {
+        let wi = "wi_20261204_201"
+        func under(_ tenant: String, _ row: CostQueryGroup, prs: Int?) -> CostQueryGroup {
+            var key = row.key; key["tenant"] = tenant
+            var copy = CostQueryGroup(key: key, cost: row.cost, usage: row.usage)
+            copy.pullRequests = CostRowPullRequests(count: prs, item: nil)
+            copy.tenant = CostTenantIdentity(id: tenant, name: tenant == "team-b" ? "Declared team B" : "owner",
+                                             bindingRefs: ["ccf1_" + String(repeating: tenant == "team-b" ? "b" : "a", count: 64)])
+            return copy
+        }
+        let rows = [under("owner", part("hestia", wi, entry: "telegram", model: "m", amount: "9"), prs: 4),
+                    under("team-b", part("hestia", wi, entry: "telegram", model: "m", amount: "3"), prs: 4),
+                    under("team-b", part("pulse", "wi_20261204_202", entry: "feishu", model: "m", amount: "5"), prs: 1)]
+        let merged = CostTableSelection().rows(rows)
+        let lines = CostAgentSummary.summaries(merged)
+        XCTAssertEqual(lines.map(\.id), ["hestia", "team-b/pulse"])
+        XCTAssertEqual(lines.map(\.tenantText), ["Declared team B、owner", "Declared team B"])
+        // The shared WI's 4 PRs count once, on the larger line.
+        XCTAssertEqual(lines.map(\.outputText), ["4 个 PR · 成果未提供", "1 个 PR · 成果未提供"])
+        XCTAssertEqual(lines.map(\.amountText), ["$12.00", "$5.00"])
+        // A line filters the full table by its Agent and tenant: exactly its rows.
+        let browser = CostBrowserState()
+        for line in lines {
+            browser.filter(to: line)
+            XCTAssertEqual(browser.selection.exact?.keys, line.tenant.map { ["agent": line.agent, "tenant": $0] } ?? ["agent": line.agent])
+            XCTAssertTrue(browser.selection.filters.isEmpty)
+            XCTAssertEqual(Set(browser.selection.rows(rows).map(\.id)), Set(line.rows.map(\.id)), line.id)
+        }
+        // The card's header and lines carry the tenant.
+        let host = try await previewHost(rows, CostBrowserState())
+        XCTAssertEqual(anchorIDs(host).filter { $0.hasPrefix("cost-agent-row-") }, lines.map { "cost-agent-row-" + $0.id })
+        let texts = visibleTexts(host)
+        XCTAssertTrue(texts.contains("租户"), texts.joined(separator: " | "))
+        XCTAssertTrue(texts.contains("Declared team B、owner · Hestia：4 个 PR · 成果未提供，$12.00"), texts.joined(separator: " | "))
+    }
+}
+
+extension CostDashboardTests {
+    /// A card line filters the full window by its published tenant and agent values exactly:
+    /// one display name shared by two tenants, or one name inside another, adds no rows.
+    /// Typed filters keep matching the text a cell contains.
+    @MainActor
+    func testCardLineFiltersByExactTenantAndAgent() {
+        func row(_ tenant: String, _ name: String, _ agent: String, _ amount: String) -> CostQueryGroup {
+            let base = part(agent, "wi_20261204_30\(amount)", entry: "telegram", model: "m", amount: amount)
+            var key = base.key; key["tenant"] = tenant
+            var copy = CostQueryGroup(key: key, cost: base.cost, usage: base.usage)
+            copy.tenant = CostTenantIdentity(id: tenant, name: name, bindingRefs: ["ccf1_" + String(repeating: "c", count: 64)])
+            return copy
+        }
+        let rows = [row("team", "Team", "pulse", "9"), row("team-b", "Team B", "pulse", "8"),
+                    row("team", "Team", "pulse-ops", "7"), row("team2", "Team", "pulse", "6")]
+        let lines = CostAgentSummary.summaries(CostTableSelection().rows(rows))
+        XCTAssertEqual(lines.map(\.id), ["pulse", "team/pulse-ops"])
+        let browser = CostBrowserState()
+        for line in lines {
+            browser.filter(to: line)
+            let shown = browser.selection.rows(rows)
+            XCTAssertEqual(shown.count, line.rows.count, line.id)
+            XCTAssertEqual(Set(shown.map(\.id)), Set(line.rows.map(\.id)), line.id)
+            XCTAssertTrue(browser.selection.isFiltered)
+        }
+        browser.filter(to: lines[0])
+        XCTAssertEqual(browser.selection.filterText, "Agent Pulse")
+        // Clearing drops the card line with the typed filters; a changed period does too.
+        browser.selection.clearFilters()
+        XCTAssertNil(browser.selection.exact)
+        XCTAssertEqual(browser.selection.rows(rows).count, 4)
+        browser.filter(to: lines[0]); browser.period = .week
+        XCTAssertNil(browser.selection.exact)
+        // A typed filter still matches what a cell contains.
+        var typed = CostTableSelection(); typed.filters[.agent] = "pulse"
+        XCTAssertEqual(typed.rows(rows).count, 4)
+        typed.filters[.tenant] = "Team"
+        XCTAssertEqual(typed.rows(rows).count, 4)
+    }
+}
+
+extension CostDashboardTests {
+    /// Seven Agents with known outputs: 产出 is PRs plus accepted outcomes, compared as numbers.
+    private func sortFixture() -> [CostQueryGroup] {
+        let outputs: [(Int?, WIOutcomeReferences?)] = [
+            (1, outcomeRefs((1...9).map { "o\($0)" })), (3, nil), (nil, nil),
+            (0, outcomeRefs([], status: "complete", count: 0)), (12, nil), (5, nil), (1, nil),
+        ]
+        return zip(agents(["70", "60", "50", "40", "30", "2", nil]), outputs).map { row, output in
+            var copy = row
+            copy.pullRequests = output.0.map { CostRowPullRequests(count: $0, item: nil) }
+            copy.outcomes = output.1
+            return copy
+        }
+    }
+
+    /// Presses the control whose spoken label passes `matches`, as VoiceOver would.
+    @MainActor
+    private func pressControl(_ host: NSView, _ name: String, matches: @escaping (String) -> Bool) async throws {
+        var target: NSObject?
+        func find(_ object: AnyObject, _ depth: Int) {
+            guard target == nil, depth < 60, let element = object as? NSObject else { return }
+            if element.responds(to: NSSelectorFromString("accessibilityLabel")),
+               (element.value(forKey: "accessibilityLabel") as? String).map(matches) == true,
+               element.responds(to: NSSelectorFromString("accessibilityPerformPress")) { target = element; return }
+            if element.responds(to: NSSelectorFromString("accessibilityChildren")) {
+                for child in (element.value(forKey: "accessibilityChildren") as? [Any]) ?? [] { find(child as AnyObject, depth + 1) }
+            }
+            (element as? NSView)?.subviews.forEach { find($0, depth + 1) }
+        }
+        find(host, 0)
+        let control = try XCTUnwrap(target, "A pressable control: \(name)")
+        _ = control.perform(NSSelectorFromString("accessibilityPerformPress"))
+        try await Task.sleep(nanoseconds: 150_000_000); host.layoutSubtreeIfNeeded()
+    }
+
+    /// The card's lines sort by any of its columns like the full table's rows: 金额 and 产出 by number
+    /// with unknowns last either way, text by what is shown; a header click flips or starts the direction.
+    func testCardLinesSortByEachColumn() {
+        let lines = CostAgentSummary.summaries(CostTableSelection().rows(sortFixture()))
+        func ids(_ column: CostTableColumn, _ ascending: Bool) -> [String] {
+            CostAgentSummary.sorted(lines, by: column, ascending: ascending).map(\.agent)
+        }
+        XCTAssertEqual(lines.map(\.agent), ["agent0", "agent1", "agent2", "agent3", "agent4", "agent5", "agent6"],
+                       "Default: 金额 descending, unpriced last")
+        XCTAssertEqual(ids(.amount, false), lines.map(\.agent))
+        XCTAssertEqual(ids(.amount, true), ["agent5", "agent4", "agent3", "agent2", "agent1", "agent0", "agent6"])
+        // 产出 by PRs plus outcomes: "1 个 PR · 9 项成果" (10) ranks above "3 个 PR"; a verified 0 is a number.
+        XCTAssertEqual(lines.map(\.outputSortValue), [10, 3, nil, 0, 12, 5, 1])
+        XCTAssertEqual(ids(.outcome, false), ["agent4", "agent0", "agent5", "agent1", "agent6", "agent3", "agent2"])
+        XCTAssertEqual(ids(.outcome, true), ["agent3", "agent6", "agent1", "agent5", "agent0", "agent4", "agent2"])
+        XCTAssertEqual(ids(.agent, true), lines.map(\.agent).sorted())
+        XCTAssertEqual(ids(.agent, false), Array(lines.map(\.agent).sorted().reversed()))
+        // A line with output but no usage stays after the unpriced one in either direction.
+        var idleRow = part("idle", "wi_20261204_400", entry: "telegram", model: "m", amount: "0", events: 0)
+        idleRow.pullRequests = CostRowPullRequests(count: 1, item: nil)
+        let idle = CostAgentSummary.summaries(CostTableSelection().rows([idleRow] + sortFixture()))
+        XCTAssertEqual(idle.count, 8)
+        XCTAssertEqual(CostAgentSummary.sorted(idle, by: .amount, ascending: true).suffix(2).map(\.agent), ["agent6", "idle"])
+        XCTAssertEqual(CostAgentSummary.sorted(idle, by: .amount, ascending: false).suffix(2).map(\.agent), ["agent6", "idle"])
+        // A click on another header starts descending for numbers, ascending for text; again flips it.
+        var selection = CostTableSelection()
+        XCTAssertEqual([selection.sortColumn: selection.ascending], [.amount: false])
+        selection.sort(by: .amount); XCTAssertEqual([selection.sortColumn: selection.ascending], [.amount: true])
+        selection.sort(by: .outcome); XCTAssertEqual([selection.sortColumn: selection.ascending], [.outcome: false])
+        selection.sort(by: .outcome); XCTAssertEqual([selection.sortColumn: selection.ascending], [.outcome: true])
+        selection.sort(by: .agent); XCTAssertEqual([selection.sortColumn: selection.ascending], [.agent: true])
+        selection.sort(by: .tenant); XCTAssertEqual([selection.sortColumn: selection.ascending], [.tenant: true])
+    }
+
+    /// Clicking the card headers sorts all Agent rows and shares the sort with the full window.
+    @MainActor
+    func testCardHeaderClickSortsAllLines() async throws {
+        let rows = sortFixture()
+        let lines = CostAgentSummary.summaries(CostTableSelection().rows(rows))
+        let browser = CostBrowserState()
+        let host = try await previewHost(rows, browser)
+        func shown() -> [String] { anchorIDs(host).filter { $0.hasPrefix("cost-agent-row-") } }
+        /// A header reads its title, with " ↑" or " ↓" when it is the sorted column.
+        func header(_ title: String) async throws {
+            try await pressControl(host, title) { $0 == title || $0 == title + " ↑" || $0 == title + " ↓" }
+        }
+        func expect(_ column: CostTableColumn, _ ascending: Bool, _ marker: String, line: UInt = #line) {
+            let order = CostAgentSummary.sorted(lines, by: column, ascending: ascending)
+            XCTAssertEqual(shown(), order.map { "cost-agent-row-" + $0.id }, line: line)
+            let texts = visibleTexts(host)
+            XCTAssertTrue(texts.contains(marker), texts.joined(separator: " | "), line: line)
+            XCTAssertEqual(browser.selection.sortColumn, column, line: line)
+            XCTAssertEqual(browser.selection.ascending, ascending, line: line)
+        }
+        expect(.amount, false, "金额 ↓")
+        XCTAssertTrue(visibleTexts(host).contains("产出"), "Only the sorted column carries a marker")
+        try await header("金额")
+        expect(.amount, true, "金额 ↑")
+        try await header("产出")
+        expect(.outcome, false, "产出 ↓")
+        try await header("产出")
+        expect(.outcome, true, "产出 ↑")
+        try await header("Agent")
+        expect(.agent, true, "Agent ↑")
+        // The full window reads the same sort.
+        XCTAssertEqual(browser.selection.rows(rows).map { $0.key["agent"] }, lines.map(\.agent).sorted())
+        // A full-window sort on a column the card lacks shows here as 金额 ↓; a click on 金额 flips it.
+        browser.selection.sortColumn = .wi; browser.selection.ascending = true
+        try await Task.sleep(nanoseconds: 150_000_000); host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(shown(), lines.map { "cost-agent-row-" + $0.id })
+        XCTAssertTrue(visibleTexts(host).contains("金额 ↓"))
+        try await header("金额")
+        expect(.amount, true, "金额 ↑")
+        // A line still opens the full window filtered to its tenant and Agent.
+        let first = CostAgentSummary.sorted(lines, by: .amount, ascending: true)[0]
+        try await pressControl(host, first.name) { $0.contains(first.name + "：") }
+        XCTAssertEqual(browser.selection.exact?.keys["agent"], first.agent)
+        XCTAssertEqual(browser.selection.sortColumn, .amount, "Opening a line keeps the sort")
+    }
+}
+
+extension CostDashboardTests {
+    /// An Agent whose WIs read "0 个 PR" verified on one and nothing known on the other shows
+    /// "未提供", and sorts as unknown: after every known output in both directions, never as 0.
+    /// A verified zero alone still sorts as 0.
+    func testCardOutputSortKeyFollowsTheCellAcrossWorkItems() {
+        func row(_ agent: String, _ wi: String, prs: Int?, outcomes: WIOutcomeReferences?, amount: String) -> CostQueryGroup {
+            var copy = part(agent, wi, entry: "telegram", model: "m", amount: amount)
+            copy.pullRequests = prs.map { CostRowPullRequests(count: $0, item: nil) }
+            copy.outcomes = outcomes
+            return copy
+        }
+        let zero = outcomeRefs([], status: "complete", count: 0)
+        let rows = [row("mixed", "wi_20261204_501", prs: 0, outcomes: zero, amount: "9"),
+                    row("mixed", "wi_20261204_502", prs: nil, outcomes: nil, amount: "8"),
+                    row("one", "wi_20261204_503", prs: 1, outcomes: nil, amount: "7"),
+                    row("zero", "wi_20261204_504", prs: 0, outcomes: zero, amount: "6")]
+        let lines = CostAgentSummary.summaries(CostTableSelection().rows(rows))
+        let byAgent = Dictionary(uniqueKeysWithValues: lines.map { ($0.agent, $0) })
+        XCTAssertEqual(byAgent["mixed"]?.outputText, "未提供")
+        XCTAssertNil(byAgent["mixed"]?.outputSortValue, "未提供 is unknown, not 0")
+        XCTAssertEqual(byAgent["zero"]?.outputText, "0 个 PR")
+        XCTAssertEqual(byAgent["zero"]?.outputSortValue, 0)
+        XCTAssertEqual(byAgent["one"]?.outputSortValue, 1)
+        func order(_ ascending: Bool) -> [String] {
+            CostAgentSummary.summaries(CostTableSelection().rows(rows), by: .outcome, ascending: ascending).map(\.agent)
+        }
+        XCTAssertEqual(order(true), ["zero", "one", "mixed"])
+        XCTAssertEqual(order(false), ["one", "zero", "mixed"])
+        // Every line: the key is nil exactly when the cell has nothing known.
+        for line in lines { XCTAssertEqual(line.outputSortValue == nil, ["—", "未提供"].contains(line.outputText), line.agent) }
+    }
+
+    /// The 租户 header sorts by the tenant name shown, not the published value, both ways; the
+    /// full window reads the same sort.
+    @MainActor
+    func testCardTenantHeaderSortsByTheShownNameAndSharesTheSort() async throws {
+        func row(_ tenant: String, _ name: String, _ agent: String, _ amount: String) -> CostQueryGroup {
+            let base = part(agent, "wi_20261204_6\(amount)", entry: "telegram", model: "m", amount: amount)
+            var key = base.key; key["tenant"] = tenant
+            var copy = CostQueryGroup(key: key, cost: base.cost, usage: base.usage)
+            copy.tenant = CostTenantIdentity(id: tenant, name: name, bindingRefs: ["ccf1_" + String(repeating: "d", count: 64)])
+            return copy
+        }
+        // Raw values a < m < z; shown names Zeta > Mid > Alpha.
+        let rows = [row("a-team", "Zeta", "pulse", "9"), row("z-team", "Alpha", "hestia", "8"),
+                    row("m-team", "Mid", "duke", "7"), row("a-team", "Zeta", "emi", "6")]
+        let browser = CostBrowserState()
+        let host = try await previewHost(rows, browser)
+        func shownTenants() -> [String] {
+            anchorIDs(host).filter { $0.hasPrefix("cost-agent-row-") }.map { String($0.dropFirst("cost-agent-row-".count).prefix { $0 != "/" }) }
+        }
+        func detailTenants() -> [String] { browser.selection.rows(rows).compactMap { $0.key["tenant"] } }
+        func press(_ title: String) async throws {
+            try await pressControl(host, title) { $0 == title || $0 == title + " ↑" || $0 == title + " ↓" }
+        }
+        try await press("租户")
+        XCTAssertEqual([browser.selection.sortColumn: browser.selection.ascending], [.tenant: true])
+        XCTAssertTrue(visibleTexts(host).contains("租户 ↑"), visibleTexts(host).joined(separator: " | "))
+        XCTAssertEqual(shownTenants(), ["z-team", "m-team", "a-team", "a-team"], "Alpha, Mid, Zeta")
+        XCTAssertEqual(detailTenants(), ["z-team", "m-team", "a-team", "a-team"], "The full window sorts the same way")
+        try await press("租户")
+        XCTAssertEqual([browser.selection.sortColumn: browser.selection.ascending], [.tenant: false])
+        XCTAssertTrue(visibleTexts(host).contains("租户 ↓"))
+        XCTAssertEqual(Array(shownTenants().prefix(2)), ["a-team", "a-team"])
+        XCTAssertEqual(Array(shownTenants().suffix(2)), ["m-team", "z-team"], "Zeta, Mid, Alpha")
+        XCTAssertEqual(Array(detailTenants().suffix(2)), ["m-team", "z-team"])
+        XCTAssertEqual(Set(detailTenants().prefix(2)), ["a-team"])
     }
 }

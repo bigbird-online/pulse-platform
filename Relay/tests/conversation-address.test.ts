@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { formatConversationPoolKey, parseConversationPoolKey } from '../src/conversation-address.js';
+import { conversationAddressChannel, conversationAddressInUse, formatConversationPoolKey, parseConversationPoolKey } from '../src/conversation-address.js';
 
 describe('persisted conversation pool keys', () => {
   it.each([
@@ -26,5 +26,16 @@ describe('persisted conversation pool keys', () => {
     const key = formatConversationPoolKey({ userId: 'eric', agentId: 'a:b' });
     expect(key).toBe('eric:a:b');
     expect(parseConversationPoolKey(key)).toBeUndefined();
+  });
+
+  it.each([
+    ['feishu-only unscoped', {}, undefined, 'feishu', true],
+    ['feishu-only stale suffix', {}, 'feishu', 'feishu', false],
+    ['dual-channel unscoped', { botToken: 't' }, undefined, 'telegram', true],
+    ['dual-channel suffix', { botToken: 't' }, 'feishu', 'feishu', true],
+  ] as const)('resolves the %s address to its channel and consumer', (_name, agent, channelScope, channel, inUse) => {
+    const address = { userId: 'owner', agentId: 'pulse', ...(channelScope ? { channelScope } : {}) };
+    expect(conversationAddressChannel(address, agent)).toBe(channel);
+    expect(conversationAddressInUse(address, agent)).toBe(inUse);
   });
 });

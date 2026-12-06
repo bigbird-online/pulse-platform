@@ -288,6 +288,8 @@ def _alert_dict(alert: AlertProjection) -> dict[str, object]:
         # lets the App filter them out of the main view without a second array.
         "tier": alert.tier,
         **({"work_item_id": alert.work_item_id} if alert.work_item_id is not None else {}),
+        # Owner-action alerts only: bounded multi-line original (newlines kept).
+        **({"detail": alert.detail} if alert.detail is not None else {}),
     }
 
 

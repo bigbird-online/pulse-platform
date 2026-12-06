@@ -23,17 +23,24 @@ class Invalid(ValueError):
 
 
 def evaluate(
-    record: Json, policy: Json | None, admission: Json | None, *, default_eligible: bool = False
+    record: Json, policy: Json | None, admission: Json | None, *, default_eligible: bool = False,
+    present: bool = False,
 ) -> Json:
+    """The WI's affiliation under `policy`. No policy at all admits; a policy
+    file that exists (`present`) but holds null fails the shape check."""
     result: Json = {
         "state": "admitted",
         "execution_authority": False,
         "reason": "no_affiliation_policy",
         "candidates": [],
     }
-    if policy is None:
+    if policy is None and not present:
         return result
     try:
+        # The same shape check as a write: a malformed policy reads as unavailable.
+        broken = malformed_choice(policy)
+        if broken is not None or not isinstance(policy, dict):
+            raise Invalid("policy_invalid", malformed_reason(broken or "policy"))
         required = policy.get("required_result_refs", [])
         areas = policy.get("registered_operating_area_refs", [])
         classes = policy.get("registered_operating_area_work_classes", [])
@@ -167,8 +174,51 @@ def registered(policy: Json, kind: str, ref: str, work_class: str | None) -> boo
     )
 
 
+CHOICE_LISTS = ("required_result_refs", "registered_operating_area_refs",
+                "registered_operating_area_work_classes")
+
+
+def malformed_choice(policy: object) -> str | None:
+    """The first policy field a choice is read from that has the wrong shape:
+    the policy root that is not a mapping (`policy`), a list field that is not a
+    list of strings, or a default portfolio that is present but not a string."""
+    if not isinstance(policy, dict):
+        return "policy"
+    for name in CHOICE_LISTS:
+        value = policy.get(name, [])
+        if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+            return name
+    # Omitted is allowed; present (an explicit null included) must be a string.
+    if "default_portfolio_ref" in policy and not isinstance(policy["default_portfolio_ref"], str):
+        return "default_portfolio_ref"
+    return None
+
+
+def malformed_reason(field: str) -> str:
+    return (f"The platform policy field {field} is malformed: expected a list of strings "
+            "(default_portfolio_ref: a string; policy: a mapping); repair the production "
+            "policy, then retry")
+
+
+def choices(policy: Json) -> str:
+    """Every combination the platform policy registers, for a refused choice."""
+
+    def listed(name: str) -> str:
+        values = policy.get(name) or []
+        return ", ".join(str(v) for v in values) if values else "(none registered)"
+
+    text = ("Registered choices: type current_result with ref one of "
+            + listed("required_result_refs") + " and no work_class; type operating_area"
+            + " with ref one of " + listed("registered_operating_area_refs")
+            + " and work_class one of " + listed("registered_operating_area_work_classes"))
+    default = policy.get("default_portfolio_ref")
+    if default:
+        text += "; type portfolio_default with ref " + str(default) + " and no work_class"
+    return text + "."
+
+
 def observation(state: Json, context: HostContext) -> Json | None:
-    if context.admission_policy is None:
+    if context.admission_policy is None and not context.admission_policy_present:
         return None
     record = state.get("production", {}).get("record", {})
     if not record:
@@ -181,6 +231,7 @@ def observation(state: Json, context: HostContext) -> Json | None:
         }
     return evaluate(
         record, context.admission_policy, state.get("affiliation"),
+        present=context.admission_policy_present,
         default_eligible=(
             state["profile"] == "lightweight" and state["status"] == "draft"
             and state.get("holder") is None and not state.get("production")
@@ -217,10 +268,16 @@ def default_events(state: Json, context: HostContext, wi: str, at: str) -> list[
 def decide(state: Json, data: Json, context: HostContext, wi: str, at: str,
            intent: str = "record_affiliation") -> Decision:
     fields(data, {"type", "ref", "reason"}, {"work_class"})
-    if context.admission_policy is None:
+    if context.admission_policy is None and not context.admission_policy_present:
         raise Rejected("policy_unavailable", "The production registry is unavailable")
-    if not registered(context.admission_policy, data["type"], data["ref"], data.get("work_class")):
-        raise Rejected("invalid_input", "Choose a registered business affiliation and work class")
+    policy = context.admission_policy
+    broken = malformed_choice(policy)
+    if broken is not None or not isinstance(policy, dict):
+        raise Rejected("policy_invalid", malformed_reason(broken or "policy"))
+    if not registered(policy, data["type"], data["ref"], data.get("work_class")):
+        raise Rejected("invalid_input", "Not registered: type " + str(data["type"]) + ", ref "
+                       + str(data["ref"]) + ", work_class " + str(data.get("work_class"))
+                       + ". " + choices(policy))
     if context.actor != state["definition"]["owner"]:
         raise Rejected("authority_denied", "Only the responsible agent may record affiliation")
     if not isinstance(data["reason"], str) or not data["reason"].strip():

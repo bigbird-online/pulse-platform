@@ -1,11 +1,12 @@
-import { replayPendingTurns } from '../shutdown-interrupts.js';
+import type { RecoveryTaskRunner, RecoveryTicket, ChannelIntakeRecord } from '../types.js';
+import { replayPendingTurns, awaitRecoveryAdmission } from '../shutdown-interrupts.js';
 import { createChatLanes, type ChatLanes } from './chat-lanes.js';
 import { createChannelIntakeJournal, intakeAwareRuntime, replayIntakeJournal, runJournaled, type ChannelIntakeJournal } from './intake-journal.js';
 import { dispatchNativeWorkItemCommand, NATIVE_WI_UNAVAILABLE } from '../native-work-item-command.js';
 import { WorkProcessView, workProcessEnabled } from '../work-process-view.js';
 import { feishuProcessWriter } from '../work-process-transports.js';
 import type { WorkProcessEvent } from '../work-process-events.js';
-import {annotatedHumanMessage, invalidateHumanInput, readHumanInput, latestHumanInput, recordHumanInput, restoreHumanInputBoundary} from '../scl-human-decision.js';
+import {invalidateHumanInput, isCcCompact, provenancedHumanMessage, readHumanInput, latestHumanInput, recordHumanInput, restoreHumanInputBoundary} from '../scl-human-decision.js';
 import {runtimeEntryFailureMessage} from '../runtime-entry-error.js';
 import lark from '@larksuiteoapi/node-sdk';
 import type { StreamJsonMessage, AgentConfig, SessionEndReason, StateManager, UserConfig, RelayConfig, ConversationRuntimeId, RoutePolicyResult, ChannelBindingRecord, PoolExitMeta, Scheduler, BusyProgressEvent, PersistedSession, TurnSubmitOptions } from '../types.js';
@@ -30,7 +31,7 @@ import { assertAdoptedConversationRuntime } from '../runtime-usage-binding.js';
 import { conversationLaunch } from '../conversation-launch.js';
 import { acquireConversation, conversationConsumerProjection } from '../conversation-acquisition.js';
 import { collectRichDocCodeBlocks, compileRichDoc } from '../rich-doc.js';
-import { formatConversationPoolKey, parseConversationPoolKey } from '../conversation-address.js';
+import { conversationAddressChannel, conversationAddressInUse, formatConversationPoolKey, parseConversationPoolKey } from '../conversation-address.js';
 import { FeishuInboundRecovery, FeishuRecoveryError, feishuRecoveryBoundaryToken, feishuRecoveryControlCommand, latestDurableFeishuInput, platformProvesStartupRejection, readFeishuRecoveryHistory, recordFeishuRecoveryBoundary, type FeishuInboundRecoveryRequest } from '../feishu-inbound-recovery.js';
 import { existingPiSessionFile, loadPiRuntimeManifest } from '../pi-runtime-config.js';
 import { managedRelayPath, RELAY_PATHS_ENV } from '../managed-paths.js';
@@ -169,6 +170,7 @@ import { transcribeAudio } from '../stt.js';
 import { internalDeliveryPrompt } from '../collaboration-capture.js';
 import { namesConversation, type NativeIdSource } from '../session-identity.js';
 import { fencedInternalTurn } from '../internal-turn-fence.js';
+import { namingRequestWi } from '../session-wi-guard.js';
 import { collabTurnHeadline, feishuTurnNoticeCard, type CollabTurnNotice } from '../collab-progress-notice.js';
 import {
   FeishuStreamingCardSession,
@@ -253,9 +255,7 @@ function feishuPoolKey(router: Router, userId: string, agent: AgentConfig): stri
 function isFeishuDeliveryPoolKey(agent: AgentConfig, poolKey: string): boolean {
   const address = parseConversationPoolKey(poolKey);
   if (!address || address.agentId !== agent.id) return false;
-
-  const dualChannelFeishu = !!agent.botToken && !!agent.feishu;
-  return dualChannelFeishu ? address.channelScope === 'feishu' : !address.channelScope;
+  return conversationAddressChannel(address, agent) === 'feishu' && conversationAddressInUse(address, agent);
 }
 
 function feishuRecoveryUserId(agent: AgentConfig, poolKey: string): string {
@@ -272,6 +272,13 @@ function targetsPiRuntime(ctx: MessageHandlerContext, userId: string): boolean {
   return proc && 'runtime' in proc
     ? proc.runtime === 'pi'
     : routing.conversationRuntime?.runtime === 'pi';
+}
+
+/** The runtime a conversation's turn goes to: the live process's, else the route's. */
+function runtimeOf(ctx: MessageHandlerContext, poolKey: string, routing: AgentConfig): ConversationRuntimeId {
+  const proc = ctx.pool.get(poolKey);
+  return (proc && 'runtime' in proc ? proc.runtime : undefined)
+    ?? routing.conversationRuntime?.runtime ?? routing.runtime ?? 'cc';
 }
 
 function scopedFeishuCommandRouter(router: Router, agent: AgentConfig): Router {
@@ -765,10 +772,11 @@ export interface FeishuBotInstance {
   /** Broadcast restart notice to Feishu users not already notified via pool session-end. */
   notifyShutdown(excludePoolKeys?: Set<string>): Promise<void>;
   /** After Relay has fully started, wake up recently active Feishu CC sessions to notify users. */
-  notifyResumed(): Promise<void>;
+  notifyResumed(run?: RecoveryTaskRunner): Promise<void>;
+  registerResumed(run:RecoveryTaskRunner):void;
   /** Start one internal turn in an existing conversation this bot owns
    * (collaboration delivery). False when not owned or its native session changed. */
-  deliverInternalTurn(poolKey: string, prompt: string, expectNativeIds: string[], notice?: CollabTurnNotice, deliveryRef?: string): Promise<boolean>;
+  deliverInternalTurn(poolKey: string, prompt: string, expectNativeIds: string[], notice?: CollabTurnNotice, deliveryRef?: string, namedWi?: string): Promise<boolean>;
 }
 
 export interface ReconcileClient {
@@ -1567,14 +1575,15 @@ export async function handleFeishuMessage(
 }
 
 /** Commands answered at once, never queued behind the sender's earlier messages. */
-const FEISHU_IMMEDIATE_COMMANDS: ReadonlySet<string> = new Set(['stop', 'kill', 'status', 'help']);
+const FEISHU_IMMEDIATE_COMMANDS: ReadonlySet<string> = new Set(['stop', 'kill', 'reset', 'restart', 'status', 'help']);
 
 function feishuImmediateCommand(message: any): boolean {
   if (message?.message_type !== 'text') return false;
   let text: unknown;
   try { text = (JSON.parse(message.content ?? '') as { text?: unknown }).text; } catch { return false; }
   const match = typeof text === 'string' ? /^\/([A-Za-z0-9_]+)(?:\s|$)/.exec(text.trim()) : null;
-  return !!match && FEISHU_IMMEDIATE_COMMANDS.has(match[1]!.toLowerCase());
+  return !!match && (FEISHU_IMMEDIATE_COMMANDS.has(match[1]!.toLowerCase())
+    || match[1]!.toLowerCase()==='wi' && /^\/wi\s+rollover(?:\s|$)/i.test(String(text).trim()));
 }
 
 /**
@@ -1593,7 +1602,7 @@ function feishuImmediateCommand(message: any): boolean {
  * A failed write throws: the SDK answers with an error and Feishu redelivers.
  * A restarted bot replays what is left, in order (see replayIntakeJournal).
  */
-export function createFeishuIntake(ctx: MessageHandlerContext, lanes: ChatLanes, journal: ChannelIntakeJournal): (data: { message: any; sender: any }) => void {
+export function createFeishuIntake(ctx: MessageHandlerContext, lanes: ChatLanes, journal: ChannelIntakeJournal, ready?:(openId:string)=>Promise<void>): (data: { message: any; sender: any }) => void {
   return data => {
     const msgId = typeof data.message?.message_id === 'string' && data.message.message_id.trim()
       ? data.message.message_id.trim() as string : undefined;
@@ -1616,7 +1625,7 @@ export function createFeishuIntake(ctx: MessageHandlerContext, lanes: ChatLanes,
       feishuIntakeFailed(ctx.agent.id, openId, error);
       throw error;
     }
-    lanes.run(openId, () => runJournaled(journal, record, () => processFeishuMessage(ctx, event)));
+    lanes.run(openId, () => runJournaled(journal, record, async()=>{await ready?.(openId);if(!journal.closed)await processFeishuMessage(ctx,event);}));
   };
 }
 
@@ -1625,7 +1634,7 @@ export function createFeishuIntake(ctx: MessageHandlerContext, lanes: ChatLanes,
  * sender's lane behind `ready` (see replayIntakeJournal). They passed the
  * arrival gates before; time spent waiting for the restart is no staleness.
  */
-export function replayFeishuIntake(ctx: MessageHandlerContext, lanes: ChatLanes, journal: ChannelIntakeJournal, ready: Promise<void>): number {
+export function replayFeishuIntake(ctx: MessageHandlerContext, lanes: ChatLanes, journal: ChannelIntakeJournal, ready: Promise<void> | ((record: ChannelIntakeRecord) => Promise<void>)): number {
   return replayIntakeJournal(lanes, journal, ready,
     record => processFeishuMessage(ctx, record.payload as { message: any; sender: any }));
 }
@@ -1754,32 +1763,34 @@ async function processFeishuMessage(
     const parsed = JSON.parse(contentStr);
     const text = parsed.text ?? '';
 
-    // Auto-detect Feishu Minutes URL and fetch transcript
-    const minutesMatch = text.match(FEISHU_MINUTES_URL_RE);
-    if (minutesMatch) {
-      await handleMinutesTranscript(ctx, openId, minutesMatch[1], resolved, message);
-      return;
-    }
-
     const route = resolveGatewayRoute(ctx, openId, resolved.user.userId, text);
 
+    // A runtime command passed through goes as the human wrote it: a quoted
+    // reply would push the command off the start of the text.
+    let passthroughCommand = false;
     if (text.startsWith('/')) {
       const cmd = text.slice(1).split(/\s+/)[0];
       // Keep legacy runtimes on their existing passthrough path. Pi RPC needs
       // explicit native commands; sending these strings as prompts is not equivalent.
       if ((cmd === 'compact' || cmd === 'context') && !targetsPiRuntime(ctx, resolved.user.userId)) {
-        // fall through to normal CC message flow below
+        passthroughCommand = true; // fall through to normal CC message flow below
       } else {
         await handleCommand(ctx, text, openId, resolved,typeof msgId==='string'?msgId:undefined);
         return;
       }
     }
 
+    // Only an ordinary message expands a Minutes link: a command's argument goes as written.
+    const minutesMatch = passthroughCommand ? null : text.match(FEISHU_MINUTES_URL_RE);
+    if (minutesMatch) {
+      await handleMinutesTranscript(ctx, openId, minutesMatch[1], resolved, message);
+      return;
+    }
+
     // Save before startup; enrichment can await I/O without changing this
     // input's authenticated proof or taking the next input's WI assignment.
     const source = typeof msgId === 'string' && msgId ? {channel:'feishu' as const,eventId:msgId,humanRef:resolved.user.userId,message:text} : undefined;
-    const outgoing = annotatedHumanMessage('',source,feishuPoolKey(router,resolved.user.userId,routing));
-    const provenanceSuffix = outgoing.content ?? '';
+    const {message:outgoing,annotation} = provenancedHumanMessage('',source,feishuPoolKey(router,resolved.user.userId,routing));
     const originalInputRef=latestHumanInput(feishuPoolKey(router,resolved.user.userId,routing));
 
     let startupError:unknown;
@@ -1800,7 +1811,9 @@ async function processFeishuMessage(
 
     try {
       ctx.startTyping?.(msgId);
-      outgoing.content = await buildFeishuRuntimeText(ctx,message,text,resolveCurrentSessionId(ctx,poolKey)) + provenanceSuffix;
+      outgoing.content = passthroughCommand
+        ? text + (isCcCompact(runtimeOf(ctx, poolKey, routing), text) ? '' : annotation)
+        : await buildFeishuRuntimeText(ctx,message,text,resolveCurrentSessionId(ctx,poolKey)) + annotation;
       submitFeishuTurn(sendCurrent(outgoing), () => persistFeishuSession(ctx, poolKey, routing), failed);
     } catch (err) {
       await failed(err);
@@ -1826,10 +1839,11 @@ async function processFeishuMessage(
     const postText = text ?? '';
     const route = resolveGatewayRoute(ctx, openId, resolved.user.userId, postText);
 
+    let passthroughCommand = false;
     if (postText.startsWith('/')) {
       const cmd = postText.slice(1).split(/\s+/)[0];
       if ((cmd === 'compact' || cmd === 'context') && !targetsPiRuntime(ctx, resolved.user.userId)) {
-        // fall through
+        passthroughCommand = true; // fall through, as the human wrote it (see text above)
       } else {
         await handleCommand(ctx, postText, openId, resolved,typeof msgId==='string'?msgId:undefined);
         return;
@@ -1841,8 +1855,7 @@ async function processFeishuMessage(
     const source = postText.trim() && typeof msgId === 'string' && msgId
       ? {channel:'feishu' as const,eventId:msgId,humanRef:resolved.user.userId,message:postText}
       : undefined;
-    const outgoing = annotatedHumanMessage('',source,feishuPoolKey(router,resolved.user.userId,routing));
-    const provenanceSuffix = outgoing.content ?? '';
+    const {message:outgoing,annotation} = provenancedHumanMessage('',source,feishuPoolKey(router,resolved.user.userId,routing));
 
     let startupError:unknown;
     const poolKey = await ensureProcess(ctx, resolved, route,error=>{startupError=error;});
@@ -1856,13 +1869,17 @@ async function processFeishuMessage(
 
     try {
       ctx.startTyping?.(msgId);
-      const runtimeText = await buildFeishuRuntimeText(
-        ctx,
-        message,
-        postText,
-        resolveCurrentSessionId(ctx, poolKey),
-      ) + provenanceSuffix;
-      if (postImageKeys.length === 0) {
+      // A CC /compact is the command and its words: inline images are dropped, never fetched.
+      const ccCompact = passthroughCommand && isCcCompact(runtimeOf(ctx, poolKey, routing), postText);
+      const runtimeText = passthroughCommand
+        ? postText + (ccCompact ? '' : annotation)
+        : await buildFeishuRuntimeText(
+          ctx,
+          message,
+          postText,
+          resolveCurrentSessionId(ctx, poolKey),
+        ) + annotation;
+      if (postImageKeys.length === 0 || ccCompact) {
         outgoing.content = runtimeText;
         submitFeishuTurn(sendCurrent(outgoing), () => persistFeishuSession(ctx, poolKey, routing), failed);
       } else {
@@ -3793,6 +3810,7 @@ export function createFeishuBots(deps: FeishuBotDeps): FeishuBotInstance {
   const running = new Map<string, SingleBotInstance>();
   let reloadChain: Promise<unknown> = Promise.resolve();
   let resumePassed = false;
+  let resumeRunner:RecoveryTaskRunner|undefined;
 
   function snapshotFeishuAgents(): { agent: AgentConfig; authorizedOpenIds: string[] }[] {
     return router.getAllFeishuBots();
@@ -3802,7 +3820,7 @@ export function createFeishuBots(deps: FeishuBotDeps): FeishuBotInstance {
     const desired = new Map(snapshotFeishuAgents().map(spec => [spec.agent.id, spec]));
     return reconcileFeishuClientRegistry(running, desired, (id, spec) => {
       if (!spec.agent.feishu) throw new Error(`Agent "${id}" has no feishu credentials`);
-      return createSingleFeishuBot(spec.agent, new Set(spec.authorizedOpenIds), deps, resumePassed);
+      return createSingleFeishuBot(spec.agent, new Set(spec.authorizedOpenIds), deps, resumePassed,resumeRunner);
     });
   }
 
@@ -3818,13 +3836,22 @@ export function createFeishuBots(deps: FeishuBotDeps): FeishuBotInstance {
     async notifyShutdown(excludePoolKeys?: Set<string>): Promise<void> {
       await Promise.all(Array.from(running.values()).map(inst => inst.notifyShutdown(excludePoolKeys)));
     },
-    async notifyResumed(): Promise<void> {
-      resumePassed = true;
-      await Promise.all(Array.from(running.values()).map(inst => inst.notifyResumed()));
+    registerResumed(run:RecoveryTaskRunner):void {
+      resumeRunner=run;
+      resumePassed=true;
+      for(const [id,inst] of running){
+        try{inst.registerResumed(run);}catch(error){console.error({ts:new Date().toISOString(),level:'error',agent:id,
+          msg:'Feishu bot recovery registration failed',error:String(error)});}
+      }
     },
-    async deliverInternalTurn(poolKey: string, prompt: string, expectNativeIds: string[], notice?: CollabTurnNotice, deliveryRef?: string): Promise<boolean> {
+    async notifyResumed(run?: RecoveryTaskRunner): Promise<void> {
+      resumeRunner=run;
+      resumePassed = true;
+      await Promise.all(Array.from(running.values()).map(inst => inst.notifyResumed(run)));
+    },
+    async deliverInternalTurn(poolKey: string, prompt: string, expectNativeIds: string[], notice?: CollabTurnNotice, deliveryRef?: string, namedWi?: string): Promise<boolean> {
       for (const inst of running.values()) {
-        if (await inst.deliverInternalTurn(poolKey, prompt, expectNativeIds, notice, deliveryRef)) return true;
+        if (await inst.deliverInternalTurn(poolKey, prompt, expectNativeIds, notice, deliveryRef, namedWi)) return true;
       }
       return false;
     },
@@ -3849,7 +3876,7 @@ export function createFeishuBots(deps: FeishuBotDeps): FeishuBotInstance {
 
 // --- Internal: Single Feishu Bot (Lark SDK wiring) ---
 
-interface SingleBotInstance { start(): Promise<void>; stop(): void; messageClient(): FeishuMessageClient; sendText(openId:string,text:string):Promise<void>; notifyShutdown(excludePoolKeys?: Set<string>): Promise<void>; notifyResumed(): Promise<void>; deliverInternalTurn(poolKey: string, prompt: string, expectNativeIds: string[], notice?: CollabTurnNotice, deliveryRef?: string): Promise<boolean>; }
+interface SingleBotInstance { start(): Promise<void>; stop(): void; messageClient(): FeishuMessageClient; sendText(openId:string,text:string):Promise<void>; notifyShutdown(excludePoolKeys?: Set<string>): Promise<void>; notifyResumed(run?: RecoveryTaskRunner): Promise<void>; registerResumed(run:RecoveryTaskRunner):void; deliverInternalTurn(poolKey: string, prompt: string, expectNativeIds: string[], notice?: CollabTurnNotice, deliveryRef?: string, namedWi?: string): Promise<boolean>; }
 
 /** Announce a delivered collaboration contract: a card with folded details,
  * its headline as text when the card fails, a generic line without a notice. */
@@ -3864,12 +3891,13 @@ export async function sendCollabTurnNotice(
 
 function createSingleFeishuBot(agent: AgentConfig, _authorizedOpenIds: Set<string>, deps: FeishuBotDeps,
   /** Created after the Relay's resume pass (a reload): nothing to wait for. */
-  afterResume = false): SingleBotInstance {
+  afterResume = false,resumeRunner?:RecoveryTaskRunner): SingleBotInstance {
   if (!agent.feishu) throw new Error(`Agent "${agent.id}" has no feishu credentials`);
 
   const client = new lark.Client({ appId: agent.feishu.appId, appSecret: agent.feishu.appSecret });
   const wsClient = new lark.WSClient({ appId: agent.feishu.appId, appSecret: agent.feishu.appSecret, loggerLevel: lark.LoggerLevel.warn });
   let active = false;
+  const recoveryOwner={isCurrent:()=>active};
 
   const poolKeyToOpenId = new Map<string, string>();
   for (const user of deps.router.getAllUsers()) {
@@ -4084,8 +4112,18 @@ function createSingleFeishuBot(agent: AgentConfig, _authorizedOpenIds: Set<strin
   const intake = createChannelIntakeJournal(deps.stateManager, `feishu:${agent.id}`);
   let resumeDone!: () => void;
   const resumed = new Promise<void>(resolve => { resumeDone = resolve; });
-  if (afterResume) resumeDone();
-  const receiveMessage = createFeishuIntake(handlerCtx, lanes, intake);
+  let resumeRegistered!:()=>void;
+  const registrationReady=new Promise<void>(resolve=>{resumeRegistered=resolve;});
+  let keyedResume=false,registrationFailed=false;
+  if(afterResume&&!resumeRunner){resumeDone();resumeRegistered();}
+  const receiveMessage = createFeishuIntake(handlerCtx,lanes,intake,openId=>{
+    const resolved=deps.router.resolveByFeishuAgent(agent.id,openId);
+    if(!resolved||!deps.pool.waitForRecovery)return Promise.resolve();
+    const routing=resolveInboundRoutingAgent(deps.router,resolved.user.userId,agent,FEISHU_INBOUND_ROUTING);
+    return deps.pool.waitForRecovery(feishuPoolKey(deps.router,resolved.user.userId,routing)).then(async()=>{
+      if(registrationFailed)await registrationReady;
+    });
+  });
   const eventDispatcher = new lark.EventDispatcher({}).register({
       // Returns at once, the message recorded: the SDK acknowledges the event
       // when this handler returns.
@@ -4150,16 +4188,135 @@ function createSingleFeishuBot(agent: AgentConfig, _authorizedOpenIds: Set<strin
     sendTextMessage(openId, text);
   });
 
+  function registerResumeTasks(run?:RecoveryTaskRunner):Promise<unknown>[]{
+      const work:Promise<unknown>[]=[];
+      registrationFailed=false;
+      // Active wake-up ONLY for sessions that were busy when Relay shut down,
+      // i.e. the user was waiting for an agent reply. Idle agents stay quiet.
+      //
+      // Signal: pool.onShutdownInterrupt sets session.wasBusyAtShutdown=true
+      // for every CC process whose state==='busy' at SIGTERM, regardless of
+      // whether Relay still held a fresh in-flight send (long-thinking / 429
+      // paths clear lastInFlight before SIGTERM). interruptedUserMessage is
+      // best-effort context — when present we inject it on resume; when
+      // absent we still wake the session and let the agent continue from
+      // its own context.
+      //
+      // Cost guard: in-memory per-openId same-storm suppression (3min) + maxTurns
+      // inherits agent default (so the resume turn can naturally finish the
+      // interrupted work — see 2e92836).
+      try{for (const [poolKey, openId] of poolKeyToOpenId) {
+        try{
+        if (!isFeishuDeliveryPoolKey(agent, poolKey)) continue;
+        const recover=async(ticket?:RecoveryTicket)=>{
+          const current=()=>!ticket||(active&&ticket.canSubmit());
+          const check=()=>{if(!current())throw new FeishuRecoveryError('recovery_session_changed');};
+          check();
+          // A retry re-reads the current identity, flags and pending records.
+          const now=Date.now(),session=deps.stateManager?.getSession(poolKey);
+          if(!session)return;
+          const pending=session.pendingMaintenanceTurns?.length??0;
+          if(!session.wasBusyAtShutdown&&!pending)return;
+          if(!pending&&now-(session.shutdownInterruptedAt??session.lastActivity)>FEISHU_RESUME_ACTIVE_WINDOW_MS)return;
+          let resume=session.wasBusyAtShutdown===true;
+          if(resume&&!ticket&&!_shouldEmitFeishuResume(openId,now))resume=false;
+          if(!resume&&!pending)return;
+        const interrupted = session.interruptedUserMessage?.trim();
+        // Note: by the time we get here, the CC SDK has been re-spawned with
+        // --resume and replayed the prior jsonl. If shutdown was graceful
+        // (pool.writeUnfinishedTurnMarker fired), the jsonl tail carries a
+        // `summary` record explaining the gap. We still inject this active
+        // prompt to (a) wake the agent so it sends a reply, and (b) call out
+        // the channel-vs-jsonl divergence explicitly so the agent doesn't
+        // pretend it never said anything if the user references "the message
+        // you just sent" (memo 2026-06-24).
+        const resumePrompt = interrupted
+          ? `[系统提示：Relay 刚重启恢复。重启前用户最后这条消息可能未完整处理：${interrupted}\n注意：重启时你可能正在生成回复——已发出的部分文本可能已落到飞书卡片但未写入你的 jsonl，因此你看不到自己说过什么。如果用户引用"你刚才说的话"和你的记忆对不上，请承认并请用户复述。请优先继续这条消息；若上下文不足，请简短说明需要用户重发。]`
+          : '[系统提示：Relay 刚重启恢复。重启时你正在处理一个用户回合（具体内容未被 Relay 记录）。已发出的部分文本可能落到飞书卡片但未写入 jsonl，因此你可能看不到自己说过什么——如果用户引用"你刚才说的话"和你的记忆对不上，请承认并请用户复述。请用一句话告诉用户已回来，然后基于会话上下文继续未完成的工作。]';
+
+        // Spawn CC (resume) for this session and inject the resume prompt.
+        const resumeBoundary=feishuRecoveryBoundaryToken(poolKey);
+        try {
+          let proc = deps.pool.get(poolKey);
+          if (!proc || proc.state === 'dead') {
+            const token=feishuRecoveryBoundaryToken(poolKey);
+            proc=await acquireConversation({agent,runtime:deps.pool,stateManager:deps.stateManager,
+              poolKey,channel:'feishu',intent:'recovery',
+              recovery:{poolKey:ticket?.poolKey,boundaryToken:token,signal:ticket?.signal,canSubmit:()=>current(),isCurrent:()=>current()&&feishuRecoveryBoundaryToken(poolKey)===token}});
+            if(!proc||!['ready','idle'].includes(proc.state)||proc.sessionId!==session.sessionId)
+              throw new FeishuRecoveryError('recovery_session_changed');
+            assertAdoptedConversationRuntime(deps.stateManager?.getSession(poolKey),proc);
+          }
+          check();
+          const dispatch=captureFeishuBusinessDispatch(deps,poolKey,resumeBoundary);
+          if (resume) {
+            const clearWake=()=>{
+              check();
+              const before=deps.stateManager?.getSession(poolKey);
+              deps.stateManager?.updateSession(poolKey,{wasBusyAtShutdown:false,interruptedUserMessage:undefined,lastActivity:now});
+              try{deps.stateManager?.flushStrict();}catch(error){
+                deps.stateManager?.updateSession(poolKey,{wasBusyAtShutdown:before?.wasBusyAtShutdown,interruptedUserMessage:before?.interruptedUserMessage});
+                throw error;
+              }
+            };
+            if(ticket)await awaitRecoveryAdmission(async submit=>{
+              if(!await dispatch({type:'human',content:resumePrompt},submit))throw new FeishuRecoveryError('pending_turn_not_accepted');
+            },{resume:true,recovery:ticket},clearWake);
+            else {if(!await dispatch({type:'human',content:resumePrompt},{resume:true}))throw new FeishuRecoveryError('pending_turn_not_accepted');clearWake();}
+            check();
+          }
+          if (deps.stateManager) {
+            await replayPendingTurns(deps.stateManager, poolKey, async (message, submit) => {
+              check();
+              if (!await dispatch(message, {...submit,recovery:ticket})) throw new FeishuRecoveryError('pending_turn_not_accepted');
+            },ticket);
+          }
+          check();
+          deps.stateManager?.updateSession(poolKey, { shutdownInterruptedAt: undefined, lastActivity: now });
+        } catch (err) {
+          console.error({
+            ts: new Date().toISOString(),
+            level: 'error',
+            agent: agent.id,
+            msg: 'Feishu notifyResumed failed; falling back to static text',
+            poolKey,
+            error: String(err),
+          });
+          if(current())await sendTextMessage(openId,'⚠️ 本会话恢复尚未完成，原消息保留。其他会话可继续使用。').catch(()=>{});
+          if(ticket)throw err;
+        }
+        };
+        work.push(run?run(poolKey,recover,recoveryOwner):recover());}
+        catch(error){
+          console.error({ts:new Date().toISOString(),level:'error',agent:agent.id,poolKey,
+            msg:'Feishu recovery registration failed',error:String(error)});
+          if(run){try{work.push(run(poolKey,async()=>{throw error;},recoveryOwner));}catch{registrationFailed=true;}}
+          else registrationFailed=true;
+        }
+      }}catch(error){
+        registrationFailed=true;
+        console.error({ts:new Date().toISOString(),level:'error',agent:agent.id,
+          msg:'Feishu bot recovery enumeration failed',error:String(error)});
+      }
+      return work;
+  }
+
   const instance: SingleBotInstance = {
     messageClient(): FeishuMessageClient { return client as unknown as FeishuMessageClient; },
     async sendText(openId:string,text:string):Promise<void>{await sendTextMessage(openId,text);},
     async start(): Promise<void> {
       // Messages the last process acknowledged but did not hand over run
       // first, each behind its sender's resumed turns.
-      const replayed = replayFeishuIntake(handlerCtx, lanes, intake, resumed);
+      const replayed = replayFeishuIntake(handlerCtx, lanes, intake, record => {
+        const resolved=deps.router.resolveByFeishuAgent(agent.id,record.lane);
+        if(!resolved||!deps.pool.waitForRecovery)return resumed;
+        const routing=resolveInboundRoutingAgent(deps.router,resolved.user.userId,agent,FEISHU_INBOUND_ROUTING);
+        return registrationReady.then(()=>keyedResume?deps.pool.waitForRecovery!(feishuPoolKey(deps.router,resolved.user.userId,routing)):resumed);
+      });
       if (replayed > 0) console.log({ ts: new Date().toISOString(), level: 'info', agent: agent.id, msg: 'Replaying Feishu messages recorded before restart', count: replayed });
-      await wsLifecycle.start();
       active = true;
+      if(resumeRunner){keyedResume=true;const work=registerResumeTasks(resumeRunner);if(!registrationFailed){resumeRegistered();void Promise.allSettled(work).then(resumeDone);}}
+      await wsLifecycle.start();
       recoveryTimer=setInterval(resumeRecoveries,5_000);recoveryTimer.unref?.();resumeRecoveries();
       console.log({ ts: new Date().toISOString(), level: 'info', msg: `${agent.emoji} ${agent.name} feishu WSClient started` });
     },
@@ -4167,6 +4324,7 @@ function createSingleFeishuBot(agent: AgentConfig, _authorizedOpenIds: Set<strin
       active = false;
       // Queued messages stay in the journal for the next process.
       intake.close();
+      resumeRegistered();
       resumeDone();
       if(recoveryTimer)clearInterval(recoveryTimer);
       wsLifecycle.stop();
@@ -4187,7 +4345,7 @@ function createSingleFeishuBot(agent: AgentConfig, _authorizedOpenIds: Set<strin
         await sendTextMessage(openId, `⚩／ Relay 正在重启，几秒后恢复。`).catch(() => {});
       }
     },
-    async deliverInternalTurn(poolKey: string, prompt: string, expectNativeIds: string[], notice?: CollabTurnNotice, deliveryRef?: string): Promise<boolean> {
+    async deliverInternalTurn(poolKey: string, prompt: string, expectNativeIds: string[], notice?: CollabTurnNotice, deliveryRef?: string, namedWi?: string): Promise<boolean> {
       const openId = poolKeyToOpenId.get(poolKey);
       const session = deps.stateManager?.getSession(poolKey);
       if (!openId || !session || !isFeishuDeliveryPoolKey(agent, poolKey)) return false;
@@ -4210,120 +4368,20 @@ function createSingleFeishuBot(agent: AgentConfig, _authorizedOpenIds: Set<strin
       // Fenced: the runtime runs it only in the conversation it was routed to, checked where the
       // turn starts (internal-turn-fence.ts); the check above only spares a notice.
       return captureFeishuBusinessDispatch(deps, poolKey, boundary)(
-        fencedInternalTurn({ type: 'human', content }, expectNativeIds, deliveryRef));
+        fencedInternalTurn(namingRequestWi({ type: 'human', content }, namedWi), expectNativeIds, deliveryRef));
     },
-    async notifyResumed(): Promise<void> {
-      // Active wake-up ONLY for sessions that were busy when Relay shut down,
-      // i.e. the user was waiting for an agent reply. Idle agents stay quiet.
-      //
-      // Signal: pool.onShutdownInterrupt sets session.wasBusyAtShutdown=true
-      // for every CC process whose state==='busy' at SIGTERM, regardless of
-      // whether Relay still held a fresh in-flight send (long-thinking / 429
-      // paths clear lastInFlight before SIGTERM). interruptedUserMessage is
-      // best-effort context — when present we inject it on resume; when
-      // absent we still wake the session and let the agent continue from
-      // its own context.
-      //
-      // Cost guard: in-memory per-openId same-storm suppression (3min) + maxTurns
-      // inherits agent default (so the resume turn can naturally finish the
-      // interrupted work — see 2e92836).
-      const now = Date.now();
-      const sessions = deps.stateManager?.getAllSessions() ?? {};
-      const seenOpenIds = new Set<string>();
-      for (const [poolKey, openId] of poolKeyToOpenId) {
-        if (!isFeishuDeliveryPoolKey(agent, poolKey)) continue;
-        const session = sessions[poolKey];
-        if (!session) continue;
-        // Turns accepted during the shutdown and never dispatched; replayed
-        // after the interrupted turn's resume, in arrival order.
-        const pending = session.pendingMaintenanceTurns?.length ?? 0;
-        // Skip sessions where the user was not waiting at shutdown.
-        if (!session.wasBusyAtShutdown && !pending) continue;
-        // Belt-and-suspenders: very old state is stale even with the flag.
-        const since = session.shutdownInterruptedAt ?? session.lastActivity;
-        if (now - since > FEISHU_RESUME_ACTIVE_WINDOW_MS) continue;
-
-        // Same-restart-wave suppression (per openId) applies to the resume
-        // prompt only. Each restart wave fires notifyResumed once across all
-        // agents; within FEISHU_RESUME_SAME_STORM_MS we deliver to a given
-        // openId at most once. User turns waiting in pending are never dropped.
-        let resume = session.wasBusyAtShutdown === true && !seenOpenIds.has(openId);
-        if (resume) {
-          seenOpenIds.add(openId);
-          if (!_shouldEmitFeishuResume(openId, now)) {
-            console.log({
-              ts: new Date().toISOString(),
-              level: 'info',
-              agent: agent.id,
-              msg: 'Feishu resume notice suppressed (same-storm window)',
-              poolKey,
-            });
-            resume = false;
-          }
-        }
-        if (!resume && !pending) continue;
-
-        const interrupted = session.interruptedUserMessage?.trim();
-        // Note: by the time we get here, the CC SDK has been re-spawned with
-        // --resume and replayed the prior jsonl. If shutdown was graceful
-        // (pool.writeUnfinishedTurnMarker fired), the jsonl tail carries a
-        // `summary` record explaining the gap. We still inject this active
-        // prompt to (a) wake the agent so it sends a reply, and (b) call out
-        // the channel-vs-jsonl divergence explicitly so the agent doesn't
-        // pretend it never said anything if the user references "the message
-        // you just sent" (memo 2026-06-24).
-        const resumePrompt = interrupted
-          ? `[系统提示：Relay 刚重启恢复。重启前用户最后这条消息可能未完整处理：${interrupted}\n注意：重启时你可能正在生成回复——已发出的部分文本可能已落到飞书卡片但未写入你的 jsonl，因此你看不到自己说过什么。如果用户引用"你刚才说的话"和你的记忆对不上，请承认并请用户复述。请优先继续这条消息；若上下文不足，请简短说明需要用户重发。]`
-          : '[系统提示：Relay 刚重启恢复。重启时你正在处理一个用户回合（具体内容未被 Relay 记录）。已发出的部分文本可能落到飞书卡片但未写入 jsonl，因此你可能看不到自己说过什么——如果用户引用"你刚才说的话"和你的记忆对不上，请承认并请用户复述。请用一句话告诉用户已回来，然后基于会话上下文继续未完成的工作。]';
-
-        // Spawn CC (resume) for this session and inject the resume prompt.
-        const resumeBoundary=feishuRecoveryBoundaryToken(poolKey);
-        try {
-          let proc = deps.pool.get(poolKey);
-          if (!proc || proc.state === 'dead') {
-            const token=feishuRecoveryBoundaryToken(poolKey);
-            proc=await acquireConversation({agent,runtime:deps.pool,stateManager:deps.stateManager,
-              poolKey,channel:'feishu',intent:'recovery',
-              recovery:{boundaryToken:token,isCurrent:()=>feishuRecoveryBoundaryToken(poolKey)===token}});
-            if(!proc||!['ready','idle'].includes(proc.state)||proc.sessionId!==session.sessionId)
-              throw new FeishuRecoveryError('recovery_session_changed');
-            assertAdoptedConversationRuntime(deps.stateManager?.getSession(poolKey),proc);
-          }
-          const dispatch=captureFeishuBusinessDispatch(deps,poolKey,resumeBoundary);
-          if (resume) {
-            if(!await dispatch({
-              type: 'human',
-              content: resumePrompt,
-            },{resume:true}))continue;
-            // Clear wake signals atomically — both flag and best-effort text.
-            deps.stateManager?.updateSession(poolKey, {
-              wasBusyAtShutdown: false,
-              interruptedUserMessage: undefined,
-              lastActivity: now,
-            });
-          }
-          if (deps.stateManager) {
-            await replayPendingTurns(deps.stateManager, poolKey, async (message, submit) => {
-              if (!await dispatch(message, submit)) throw new FeishuRecoveryError('pending_turn_not_accepted');
-            });
-          }
-          deps.stateManager?.updateSession(poolKey, { shutdownInterruptedAt: undefined, lastActivity: now });
-        } catch (err) {
-          console.error({
-            ts: new Date().toISOString(),
-            level: 'error',
-            agent: agent.id,
-            msg: 'Feishu notifyResumed failed; falling back to static text',
-            poolKey,
-            error: String(err),
-          });
-          await sendTextMessage(openId, '⚡ Relay 已重启恢复，可继续对话。').catch(() => {});
-        }
-      }
+    registerResumed(run:RecoveryTaskRunner):void{
+      keyedResume=true;
+      const work=registerResumeTasks(run);
+      if(!registrationFailed){resumeRegistered();void Promise.allSettled(work).then(()=>resumeDone());}
+    },
+    async notifyResumed(run?:RecoveryTaskRunner):Promise<void>{
+      keyedResume=Boolean(run);
+      const work=registerResumeTasks(run);
+      if(!registrationFailed)resumeRegistered();
+      await Promise.allSettled(work);
+      if(!registrationFailed)resumeDone();
     },
   };
-  // Replayed messages wait for this bot's resume pass, however it ends.
-  const notifyResumed = instance.notifyResumed.bind(instance);
-  instance.notifyResumed = async () => { try { await notifyResumed(); } finally { resumeDone(); } };
   return instance;
 }

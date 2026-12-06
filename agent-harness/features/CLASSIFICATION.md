@@ -1,7 +1,7 @@
 # 存量 spec 分类台账（2026-08-09 · wi_20260804_070 全面 spec 化）
 
 > 判据来源：spec-anchor 装备版 2026-08-09 全量体检（features/ 42 份 + project-specs/ 5 份，
-> 读数存 vultr-pulse-space memo 2026-08-09-wi070-kr2b）。**计数口径**：份数与
+> 读数存 pulse-space memo 2026-08-09-wi070-kr2b）。**计数口径**：份数与
 > 声明/锚点/broken 均按体检 JSON 逐文件复算，分档之和必须等于目录实测总数
 > （heartbeat-runtime 实测 7 份 / 54 声明 / 37 锚点 / 1 broken = 4+3 拆分之和）。分类三档：
 > **契约**＝仍约束现行行为，authority 归 specs/ 维护期文档；**记事**＝历史设计稿冻结保留，

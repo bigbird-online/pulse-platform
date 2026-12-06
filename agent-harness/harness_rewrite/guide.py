@@ -138,16 +138,43 @@ GUIDES: dict[str, Json] = {
         "rejections": CREATE_REJECTIONS,
     },
     "create_draft": {
-        "purpose": "Create a standard WI draft: adopt_plan (human-confirmed), then start_work {graph_revision: 1}.",
+        "purpose": "Create a draft. Standard (no profile): adopt_plan (human-confirmed), then start_work "
+                   "{graph_revision: 1}. Exploratory (profile \"exploratory\"): a draft on one operating "
+                   "area whose current owner is you, acceptance may be []; start_work {} with the human's "
+                   "latest message approving the start as human_input_ref. It completes by complete_lightweight "
+                   "once amend_definition (human-confirmed) has given it acceptance criteria.",
         "work_item_id": "omit: the result returns the new WI ID",
         "human_input_ref": NO_HUMAN, "files": NO_FILES,
-        "required": CREATE_FIELDS, "optional": {},
+        "required": {**CREATE_FIELDS, "acceptance": (
+            "[text]: acceptance criteria, numbered AC-1, AC-2, … in order; nonempty for standard, "
+            "may be [] for exploratory")},
+        "optional": {
+            "profile": '"exploratory" for exploratory work; omit for standard (no other value)',
+            "operating_area": "exploratory only, then required: a registered OA (operating area) whose "
+                              "current owner in the platform policy is you",
+            "work_class": "exploratory only, then required: a registered operating-area work class",
+        },
         "host_filled": {"owner": "omit: the CLI fills your own actor"},
         "example": {"intent": "create_draft", "input": {
             "summary": "Write the quarterly report the team agreed on",
             "why": "The team needs the agreed report", "what": "The report",
             "acceptance": ["The report is published"], "resources": ["repo"]}},
-        "rejections": CREATE_REJECTIONS,
+        "exploratory_example": {"intent": "create_draft", "input": {
+            "profile": "exploratory", "operating_area": "<OA>", "work_class": "<WORK_CLASS>",
+            "summary": "Find out which reminders actually help the household",
+            "why": "Nobody knows yet which reminders are read", "what": "A map of what was tried and learned",
+            "acceptance": [], "resources": ["repo"]}},
+        "rejections": CREATE_REJECTIONS + [
+            {"reason": "Unsupported business input field: profile",
+             "fix": 'only "profile": "exploratory" is accepted; a standard draft omits profile, operating_area and work_class'},
+            {"reason": "is not a registered operating area / work class",
+             "fix": "choose one of the registered values the refusal lists"},
+            {"reason": "belongs to <agent>; only its current owner creates, starts or takes over exploratory work on it",
+             "fix": "create exploratory work only on an operating area you own"},
+            {"reason": "already has exploratory work <WI> in progress on <OA>",
+             "fix": "continue that WI, or have the human terminate it first; one per Agent per OA"},
+            {"reason": "The platform policy registers no owner for <OA>",
+             "fix": "the area's owner is not synced into the platform policy yet; ask Pulse"}],
     },
     "create_child": {
         "purpose": "Create a lightweight child of the WI this session holds; it is active at once (no start_work).",
@@ -163,16 +190,60 @@ GUIDES: dict[str, Json] = {
             {"reason": "Unsupported business input field: owner", "fix": "a child takes its parent's owner; omit owner"},
             {"reason": "one level", "fix": "a child cannot have children; create it under the parent WI"}],
     },
+    "launch_project": {
+        "purpose": "Launch a standard project from an active stone of the exploratory WI this session holds. "
+                   "It is a standard draft, not a child: its origin names the exploratory WI, the stone and "
+                   "the map version; it takes the exploratory WI's owner and OA, then plans, is adopted and "
+                   "starts like any standard draft.",
+        "work_item_id": "omit: the result returns the project WI ID",
+        "human_input_ref": HUMAN_REF + ". Call first without it: the answer is needs_confirmation with a "
+                           "```pulse-confirm block (code: launch-<12 hex>, then exploratory WI, stone, goal "
+                           "map version, summary, why, what, each acceptance, resources). Paste the block "
+                           "unchanged in your reply and ask the human to reply with the confirmation code alone (or "
+                           "确认 <code>); a refusal, a question or other words around the code approve "
+                           "nothing. Their reply is the reference",
+        "files": NO_FILES,
+        "required": {"origin": "{work_item_id, stone, version}: the exploratory WI this session holds, an active "
+                               "stone and the latest goal-map version", **CREATE_FIELDS},
+        "optional": {},
+        "example": {"intent": "launch_project", "human_input_ref": "<HUMAN_REF>", "input": {
+            "origin": {"work_item_id": "<EXPLORATORY_WI>", "stone": "S2", "version": 3},
+            "summary": "Split one week of cost by WI", "why": "Stone S2 needs a real split",
+            "what": "A split that matches the bill", "acceptance": ["The split matches the bill"],
+            "resources": ["repo"]}},
+        "rejections": CREATE_REJECTIONS + [
+            {"reason": "needs_confirmation",
+             "fix": "paste the ```pulse-confirm block unchanged, ask the human to reply with its code alone, "
+                    "then repeat the same command with their reply as top-level human_input_ref"},
+            {"reason": "The human's latest message is not an explicit approval of this launch",
+             "fix": "only a reply of the code alone (or 确认 <code>) approves; ask again with the block"},
+            {"reason": "The ```pulse-confirm block you showed differs from this launch / is for another launch",
+             "fix": "paste the block of this exact command unchanged, and ask again"},
+            {"reason": "The goal map is at version N, not M", "fix": "read the latest version and launch from it"},
+            {"reason": "Projects are launched from an active stone",
+             "fix": "write a map version that makes the stone active first"},
+            {"reason": "project … is in progress / waits for its write-back",
+             "fix": "one stone has one project in progress; write the ended one back (write_goal_map "
+                    "written_back) before launching another"}],
+    },
     "start_work": {
-        "purpose": "The owner starts a draft and becomes its holder.",
+        "purpose": "The owner starts a draft and becomes its holder. An exploratory draft starts only with "
+                   "the human's approval; /wi switch, /wi continue and /wi <WI> only read it.",
         "work_item_id": "required: the draft WI",
-        "human_input_ref": NO_HUMAN, "files": NO_FILES,
+        "human_input_ref": "lightweight and standard: not used. Exploratory: " + HUMAN_REF,
+        "files": NO_FILES,
         "required": {}, "optional": {"graph_revision": "int: standard WI only, the adopted plan revision (1)"},
         "example": {"intent": "start_work", "work_item_id": "<WI>", "input": {}},
         "rejections": [
             {"reason": "Standard work requires the current adopted plan",
              "fix": "adopt_plan first, then pass graph_revision: <adopted revision>"},
-            {"reason": "Only the designated owner may start a draft", "fix": "start it from the owner Agent"}],
+            {"reason": "Only the designated owner may start a draft", "fix": "start it from the owner Agent"},
+            {"reason": "Starting exploratory work needs the human's approval",
+             "fix": "ask the human to approve the start, then pass that latest message as top-level "
+                    "human_input_ref with input {}"},
+            {"reason": "Command is not the latest native human input",
+             "fix": "a later human message withdrew the approval; ask the human to approve again"},
+            {"reason": "Exploratory work has no plan graph", "fix": "start it with input {}"}],
     },
     "adopt_plan": {
         "purpose": "Adopt the first human-confirmed plan of a standard WI.",
@@ -254,9 +325,37 @@ GUIDES: dict[str, Json] = {
             {"reason": "Current execution holder is required", "fix": "only the holder session switches"},
             {"reason": "is a child of", "fix": "switch to its parent WI"},
             {"reason": "Another Agent", "fix": "another Agent's work is offered by collaboration, not switched to"},
-            {"reason": "No session holds", "fix": "ask the human for /wi continue <target>"},
+            {"reason": "No session holds", "fix": "ask the human for /wi reinit <target> REASON (assume_control) in the "
+                                                 "session that continues it; /wi continue moves only work another session holds"},
             {"reason": "only active work or your draft", "fix": "ended or stopped work needs the human's reopen"},
             {"reason": "Relay conversation", "fix": "outside Relay the human uses /new and /wi continue"}],
+    },
+    "continue_here": {
+        "purpose": "Move the active WI another session of your own Agent holds to this session, as the "
+                   "human's /wi continue does: the generation advances and the old session's attempts "
+                   "stop counting. Already held here answers already_holder.",
+        "work_item_id": "required: the active WI your Agent holds in another session "
+                        "(local_work held_by_same_agent_in_another_session); for a child, its parent: "
+                        "the child follows, then check the child's local_work",
+        "human_input_ref": "required: top-level human_input_ref, the 64-hex reference of the human's message "
+                           "in this conversation asking to continue the WI here (identity action returns "
+                           "latest_human_input_ref); never inside input",
+        "files": NO_FILES,
+        "required": {"reason": "text"}, "optional": {},
+        "example": {"intent": "continue_here", "work_item_id": "<WI>", "human_input_ref": "<HUMAN_REF>",
+                    "input": {"reason": "The human asked to continue this WI here"}},
+        "rejections": [
+            {"reason": "An authenticated decision for this content is required",
+             "fix": "pass the human's message from this conversation as top-level human_input_ref, "
+                    "or ask the human to send /wi continue <WI> here"},
+            {"reason": "Only active work held by a session can continue here",
+             "fix": "a draft is started with start_work (standard: adopt_plan first, then "
+                    "graph_revision, see start_work); stopped or ended work needs the human's reopen; "
+                    "active work no session holds needs the human's /wi reinit <WI> REASON (assume_control)"},
+            {"reason": "Another Agent holds this work",
+             "fix": "offer_collaboration to its holder; a takeover is the human's /wi reinit"},
+            {"reason": "A child follows its parent's holder",
+             "fix": "continue_here on the parent WI, then check the child's local_work"}],
     },
     "record_work": {
         "purpose": "Record a work result with its files; complete_lightweight needs these record_ids.",
@@ -276,23 +375,83 @@ GUIDES: dict[str, Json] = {
              "fix": 'use {"file": name} placeholders with files, never hand-written references'}],
     },
     "complete_lightweight": {
-        "purpose": "Close a lightweight WI after the human accepts it.",
-        "work_item_id": "required: the lightweight WI you hold",
-        "human_input_ref": HUMAN_REF + " (the acceptance message)", "files": NO_FILES,
+        "purpose": "Close a lightweight or exploratory WI after the human accepts it.",
+        "work_item_id": "required: the lightweight or exploratory WI you hold",
+        "human_input_ref": HUMAN_REF + " (the acceptance message). Exploratory: call first without it; the "
+                           "answer is needs_confirmation with a ```pulse-confirm block (code: accept-…, WI, "
+                           "then AC-n: records). Paste the block unchanged and ask the human to reply with "
+                           "the confirmation code alone (or 确认 <code>); their reply is the reference",
+        "files": NO_FILES,
         "required": {"record_ids": "[record_id]: exactly every WorkRecorded record_id (not checkpoints)",
                      "acceptance_refs": '["AC-1", … "AC-n"]: every criterion, in definition order'},
-        "optional": {},
+        "optional": {"evidence": 'exploratory only, then required: {"AC-n": [record_id]} for every criterion; '
+                                 "each record_id one of record_ids, each record cited by some criterion"},
         "example": {"intent": "complete_lightweight", "work_item_id": "<WI>", "human_input_ref": "<HUMAN_REF>",
                     "input": {"record_ids": ["<RECORD_ID>"], "acceptance_refs": ["AC-1"]}},
         "rejections": [HUMAN_REJECTION, {"reason": "Fixed work records and all criteria are required",
-                                         "fix": "the reason lists the exact record_ids and acceptance_refs"}],
+                                         "fix": "the reason lists the exact record_ids and acceptance_refs"},
+                       {"reason": "Exploratory work without acceptance criteria cannot complete",
+                        "fix": "amend_definition with the criteria the human confirms, or terminate it"},
+                       {"reason": "<AC-n> has no evidence / <record> is evidence of no criterion",
+                        "fix": "evidence cites, for every criterion, the records that meet it"},
+                       {"reason": "needs the human's acceptance of this evidence mapping",
+                        "fix": "paste the ```pulse-confirm block the refusal carries, ask the human to reply "
+                               "with its code alone, then pass that reply as human_input_ref"},
+                       {"reason": "not an explicit approval / the ```pulse-confirm block you showed differs",
+                        "fix": "only a reply of the code alone (or 确认 <code>) accepts, answering this exact "
+                               "block; show it unchanged and ask again"}],
+    },
+    "write_goal_map": {
+        "purpose": "Write a new version of an exploratory WI's goal map: stones, edges, next steps and the "
+                   "round log as data; the kernel keeps every version and renders it on the project page. "
+                   "Only the human decides on a stone: when you ask them to, give the whole command to send, "
+                   "/wi decide <WI> v<N> <STONE> <CONCLUSION>, with the WI, the version and the stone filled in.",
+        "work_item_id": "required: a started exploratory WI this session holds at its current generation "
+                        "(a scope grant or another session of your Agent does not carry this right)",
+        "human_input_ref": NO_HUMAN, "files": NO_FILES,
+        "required": {
+            "based_on": "int: the latest version you read (0 before the first map); "
+                        "read result.current_observation.exploratory.goal_maps",
+            "map": "{stones, edges, next_steps, log}, the whole map. stones: 1 to 100 of {id: 1 to 32 of "
+                   "A-Z a-z 0-9 _ -, text, purpose, status: candidate|active|stood|sank|retired|promoted, "
+                   "round: int >= 1, falsifies: bool, refs: [source] up to 10, result?: text up to 600}; "
+                   "edges: up to 300 of {from, to, note} between two different stones; next_steps: up to 10 "
+                   "of {stone, text}, one per stone; log: up to 50 of {round, text up to 600}. Texts are "
+                   "plain one-line text of at most 300 characters unless noted; the whole map is at "
+                   "most 64 KiB encoded",
+        },
+        "optional": {"written_back": "[WI]: ended projects launched from this map that this version writes "
+                                     "back; set each one's stone status in map (the outcome is read from the "
+                                     "project itself)"},
+        "example": {"intent": "write_goal_map", "work_item_id": "<WI>", "input": {"based_on": 0, "map": {
+            "stones": [{"id": "S1", "text": "Read one week of cost", "purpose": "build_base",
+                        "status": "active", "round": 1, "falsifies": False, "refs": []}],
+            "edges": [], "next_steps": [{"stone": "S1", "text": "Read the bill and compare"}],
+            "log": [{"round": 1, "text": "Chose S1: nothing is readable yet"}]}}},
+        "rejections": [
+            {"reason": "The goal map is at version N, not M", "fix": "read the latest version and write on it"},
+            {"reason": "stone <id>: … / edge <from>→<to>: … / next step for <id>: …",
+             "fix": "fix that stone, edge or next step as the reason says"},
+            {"reason": "stone <id>: project <WI> is in progress / waits for its write-back",
+             "fix": "keep that stone (active while its project is in progress); list an ended project in "
+                    "written_back to settle it"},
+            {"reason": "stone <id>: has a recorded decision and stays on the map",
+             "fix": "keep the stone; to retire it, change its status (e.g. retired or sank) so its "
+                    "decision turns historical, and ask the human for a new /wi decide if needed"},
+            {"reason": "Write the goal map on started, active exploratory work",
+             "fix": "start the exploratory WI with the human's approval first"},
+            {"reason": "A decision dependency changed; retry the same original request",
+             "fix": "another write landed first: retry the same request (same request_id); it then "
+                    "answers The goal map is at version N, not M if your based_on is no longer the latest"}],
     },
     "submit_pull_request": {
         "purpose": "Register an open PR to main for review and kernel merge; never merge it yourself.",
         "work_item_id": "required: a WI your Agent holds",
         "human_input_ref": NO_HUMAN, "files": NO_FILES,
         "required": {"repository": "owner/name, exact case", "number": "int: PR number",
-                     "head_sha": "40-hex head commit, made by this session or a sub-agent it spawned"},
+                     "head_sha": "40-hex head commit, made by this session, a sub-agent it spawned or a "
+                                 "former holder session of this same WI (a child keeps none of its "
+                                 "parent's: register such a head on the parent)"},
         "optional": {"immediately": "bool: dispatch review now (default false)"},
         "example": {"intent": "submit_pull_request", "work_item_id": "<WI>",
                     "input": {"repository": "<OWNER/REPO>", "number": 7, "head_sha": "<HEAD_SHA>", "immediately": True}},
@@ -318,7 +477,8 @@ GUIDES: dict[str, Json] = {
         "rejections": [
             {"reason": "Declare main_only", "fix": "add main_only: true or false"},
             {"reason": "Contract exceeds current resource scope", "fix": "recipient resources lie within this WI's resources"},
-            {"reason": "target_work_item_id", "fix": "a main_only Agent recipient names the WI it handles the contract on; the refusal lists candidates"}],
+            {"reason": "target_work_item_id", "fix": "a main_only Agent recipient names the WI it handles the contract on; the refusal lists candidates"},
+            {"reason": "Current responsible owner/holder is required", "fix": "offer from the holding session (on a draft, any session of the owner Agent); on an active WI a scheduler run of the owner only escalates: kind request, main_only true, recipient its own Agent, target_work_item_id this WI"}],
     },
     "respond_collaboration": {
         "purpose": "Answer a contract offered to you: accept or reject, then return or complete.",
@@ -332,7 +492,44 @@ GUIDES: dict[str, Json] = {
         "rejections": [
             {"reason": "Only an accepted responsibility may be returned/completed", "fix": "answer accept first"},
             {"reason": "Evidence belongs to the actual completion decision", "fix": "evidence only with decision complete"},
+            {"reason": "An escalation from a scheduler run is answered only by the session holding this WI", "fix": "answer from the holding session (after a rollover, its successor)"},
             FILE_REJECTION],
+    },
+    "withdraw_collaboration": {
+        "purpose": "Settle a contract you offered by ending it: withdraw it, or adopt the answer "
+                   "(adopt, adopt_partial) with the reason naming what was adopted. The next_action "
+                   "intent settle_collaboration is this step's name, not an intent to execute.",
+        "work_item_id": "required: the WI you hold, which the contract serves",
+        "human_input_ref": NO_HUMAN, "files": NO_FILES,
+        "required": {"contract_id": "the offered contract_id", "reason": "text: for adopt, what was adopted"},
+        "optional": {},
+        "example": {"intent": "withdraw_collaboration", "work_item_id": "<WI>",
+                    "input": {"contract_id": "<CONTRACT_ID>", "reason": "Adopted: the review of the export fix"}},
+        "rejections": [
+            {"reason": "Current responsible owner/holder is required", "fix": "settle from the session holding the WI"},
+            {"reason": "Accepted responsibility needs a new successor contract",
+             "fix": "nothing to settle: the accepted transfer is done. To move the WI again, its current holder "
+                    "offers a new responsibility contract (offer_collaboration); within one Agent, request_rollover"}],
+    },
+    "reassign_collaboration": {
+        "purpose": "Settle a contract you offered by sending it again: withdraw it and offer the same terms "
+                   "to the same or new recipients (resend, reassign). It withdraws first, so it is refused "
+                   "wherever withdraw_collaboration is: an accepted responsibility cannot be resent or reassigned.",
+        "work_item_id": "required: the WI you hold, which the contract serves",
+        "human_input_ref": NO_HUMAN, "files": NO_FILES,
+        "required": {"contract_id": "the offered contract_id", "recipients": "same shape as in offer_collaboration",
+                     "reason": "text: what was missing"},
+        "optional": {"main_only": "bool: restate to change; default keeps the original"},
+        "example": {"intent": "reassign_collaboration", "work_item_id": "<WI>", "input": {
+            "contract_id": "<CONTRACT_ID>", "reason": "The evidence lacks the tenant case",
+            "recipients": [{"principal": {"actor": "<AGENT>"}, "resources": ["repo"],
+                            "target_work_item_id": "<TARGET_WI>"}]}},
+        "rejections": [
+            {"reason": "Current responsible owner/holder is required", "fix": "settle from the session holding the WI"},
+            {"reason": "Contract exceeds current resource scope", "fix": "recipient resources lie within this WI's resources"},
+            {"reason": "Accepted responsibility needs a new successor contract",
+             "fix": "as for withdraw_collaboration: the WI's current holder offers a new responsibility contract "
+                    "(offer_collaboration); within one Agent, request_rollover"}],
     },
     "review_child": {
         "purpose": "The parent's holder approves (closes) or returns a child WI.",

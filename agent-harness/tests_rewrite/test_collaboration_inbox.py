@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 import json
 import sys
 from types import SimpleNamespace
 
+import pytest
+
 from harness_rewrite import cli, collaboration_inbox
+from harness_rewrite.model import Rejected
 from tests_rewrite.test_collaboration import respond
 from tests_rewrite.test_cross_node_collaboration import cross as cross, offer  # noqa: F401
 from tests_rewrite.test_collaboration import rig as rig  # noqa: F401
@@ -14,6 +19,26 @@ from tests_rewrite.test_effect_service import installed
 from tests_rewrite.test_production_ledger import Rig as ProductionRig, git
 from tests_rewrite.test_review import PROOF
 from tests_rewrite.test_workflow import error, graph, original
+
+
+@pytest.fixture(autouse=True)
+def every_agent_from_one_read(monkeypatch):
+    """Every inbox a test here reads is checked against the shared read: for the
+    Agent asked, every Agent the read names and one it does not, the inbox
+    taken from one read of all Agents (through its JSON index form) equals
+    that Agent's own read."""
+    own = collaboration_inbox.inbox
+
+    def checked(storage, namespace, actor, surface=None, now=None):
+        now = now or datetime.now(timezone.utc).isoformat()
+        everyone = json.loads(json.dumps(
+            collaboration_inbox.read(storage, namespace, None, surface, now)))
+        for name in sorted({actor, "nobody", *everyone["inboxes"]}):
+            assert collaboration_inbox.select(everyone, name, now) == own(
+                storage, namespace, name, surface, now), name
+        return own(storage, namespace, actor, surface, now)
+
+    monkeypatch.setattr(collaboration_inbox, "inbox", checked)
 
 
 def read(r, actor="hestia"):
@@ -274,18 +299,19 @@ def test_main_only_target_resolves_the_recipients_holding_session(cross):
     here = collaboration_inbox.inbox(storage, "team", "hestia", "ownermac")
     item = next(i for i in here["items"] if i["contract_id"] == c)
     assert item["target"] == {
-        "work_item_id": target, "holder": "recipient_here",
+        "work_item_id": target, "holder": "recipient_here", "status": "active",
         "holder_key": collaboration_inbox.holder_key("hestia-interactive"),
     }
     text = json.dumps(here)
     assert "hestia-interactive" not in text and "session" not in text
     elsewhere = collaboration_inbox.inbox(storage, "team", "hestia", "tcloud")
     assert next(i for i in elsewhere["items"] if i["contract_id"] == c)["target"] == {
-        "work_item_id": target, "holder": "recipient_elsewhere"}
+        "work_item_id": target, "holder": "recipient_elsewhere", "status": "active"}
     # A scheduled wake reaches the same session through the held list.
-    assert {"work_item_id": target, "holder": "recipient_here",
+    assert {"work_item_id": target, "holder": "recipient_here", "status": "active",
             "holder_key": collaboration_inbox.holder_key("hestia-interactive")} in here["held"]
-    assert {"work_item_id": target, "holder": "recipient_elsewhere"} in elsewhere["held"]
+    assert {"work_item_id": target, "holder": "recipient_elsewhere",
+            "status": "active"} in elsewhere["held"]
     assert all(row["work_item_id"] != target
                for row in collaboration_inbox.inbox(storage, "team", "producer", "ownermac")["held"])
 
@@ -296,10 +322,11 @@ def test_target_without_holder_or_held_by_another_agent_is_not_delivered(cross):
     storage = SimpleNamespace(connection=cross.kernel._connection)
     item = collaboration_inbox.inbox(storage, "team", "hestia", "ownermac")["items"][0]
     assert item["contract_id"] == c
-    assert item["target"] == {"work_item_id": "wi_20990101_001", "holder": "absent"}
+    assert item["target"] == {"work_item_id": "wi_20990101_001", "holder": "absent",
+                              "status": "unknown"}
     holders = {"wi_20990101_002": {"actor": "producer", "session": "s", "surface": "ownermac"}}
     assert collaboration_inbox.target("wi_20990101_002", "hestia", "ownermac", holders, set()) == {
-        "work_item_id": "wi_20990101_002", "holder": "other"}
+        "work_item_id": "wi_20990101_002", "holder": "other", "status": "unknown"}
     assert collaboration_inbox.target("wi_20990101_002", "hestia", "ownermac", holders,
                                       {"wi_20990101_002"})["holder"] == "unavailable"
 
@@ -361,12 +388,14 @@ def test_answered_contract_reaches_the_requester_until_it_settles(cross):
                 "work_item_id": cross.wi,
                 "holder": "recipient_here",
                 "holder_key": collaboration_inbox.holder_key(holder["session"]),
+                "status": "active",
             },
         }
     ]
     assert holder["session"] not in json.dumps(here)
     [elsewhere] = collaboration_inbox.inbox(storage, "team", "producer", "tcloud")["items"]
-    assert elsewhere["target"] == {"work_item_id": cross.wi, "holder": "recipient_elsewhere"}
+    assert elsewhere["target"] == {"work_item_id": cross.wi, "holder": "recipient_elsewhere",
+                                   "status": "active"}
     # The board is unchanged: the requester still acts next.
     assert board(cross)[0]["next"] == {"role": "requester", "actors": ["producer"],
                                        "actions": ["adopt"]}
@@ -441,6 +470,70 @@ def test_pull_request_results_reach_the_holder_of_the_registering_wi(tmp_path):
     [row] = results(rig)
     assert (row["candidate_id"], row["status"], row["head_sha"]) == (third, "merged", "c" * 40)
     assert "next" not in row and "review" not in row
+
+
+def test_a_pull_request_result_gives_the_same_holder_step_as_the_kernel(tmp_path):
+    from tests_rewrite import test_pull_requests as prs
+
+    rig, candidate = prs.rig_with_pr(tmp_path)
+    for head in ("c" * 40, "d" * 40):
+        original(prs.review(rig, candidate, 70))
+        candidate = original(prs.submit(rig, head))["candidate_id"]
+    original(prs.review(rig, candidate, 55))
+    [row] = results(rig)
+    assert row["status"] == "changes_requested"  # Closed, not up for confirmation.
+    assert row["next"] == {"intent": "withdraw_pull_request", "agent_action":
+                           "Round 3 scored 55, below 60: close the pull request and withdraw "
+                           "its registration"}
+    # Closed for good: no new head brings it back to review or confirmation.
+    assert prs.error(prs.submit(rig, "e" * 40)) == "domain_conflict"
+    [row] = results(rig)
+    assert row["next"]["intent"] == "withdraw_pull_request"
+
+
+def test_a_head_fixed_after_a_third_round_of_60_to_84_goes_to_confirmation(tmp_path):
+    from tests_rewrite import test_pull_requests as prs
+
+    rig, candidate = prs.rig_with_pr(tmp_path)
+    for head in ("c" * 40, "d" * 40, "e" * 40):
+        original(prs.review(rig, candidate, 70))
+        candidate = original(prs.submit(rig, head))["candidate_id"]
+    [row] = results(rig)
+    assert row["status"] == "human_confirmation_required"
+    assert row["next"]["intent"] == "confirm_pull_request_merge"
+    assert row["next"]["agent_action"].startswith("If your Agent holds a standing merge authority")
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_siblings_share_one_parent_replay_per_inbox_read(tmp_path, monkeypatch, reverse):
+    from tests_rewrite import test_children as kids
+
+    rig = kids.light(tmp_path)
+    parent = rig.wi
+    original(kids.spawn(rig, request="child-one"))
+    original(kids.spawn(rig, request="child-two"))
+    calls = []
+    replay = collaboration_inbox.Kernel._replay
+
+    def counted(conn, namespace, wi):
+        calls.append(wi)
+        return replay(conn, namespace, wi)
+
+    monkeypatch.setattr(collaboration_inbox.Kernel, "_replay", staticmethod(counted))
+    @contextmanager
+    def connection(**kwargs):
+        with rig.kernel._connection(**kwargs) as conn:
+            class Ordered:
+                def execute(self, sql, *args):
+                    if reverse and sql.startswith("SELECT wi FROM journal_heads"):
+                        sql += " DESC"
+                    return conn.execute(sql, *args)
+            yield Ordered()
+
+    collaboration_inbox.read(SimpleNamespace(connection=connection), "team", None,
+                             None, datetime.now(timezone.utc).isoformat())
+    assert calls.count(parent) == 1
+    assert len(calls) == len(set(calls))
 
 
 def test_a_child_s_pull_request_result_follows_its_parent_s_holder(tmp_path):
@@ -532,15 +625,416 @@ def test_a_round_registered_before_entries_were_recorded_reaches_the_holder(tmp_
     original(prs.review(rig, candidate, 50))
     [row] = results(rig)
     assert row["author_ended"] is False and "author_key" in row
-    records = collaboration_inbox.pull_requests.records
+    records, popped = collaboration_inbox.pull_requests.records, []
 
     def older(state):
         found = records(state)
         for pr in found.values():
             for item in pr["rounds"]:
-                assert item.pop("author_entry", "absent") is None  # Recorded now: a conversation.
+                if "author_entry" in item:  # A read may ask more than once.
+                    popped.append(item.pop("author_entry"))
         return found
 
     monkeypatch.setattr(collaboration_inbox.pull_requests, "records", older)
     [row] = results(rig)
+    assert popped and set(popped) == {None}  # Recorded now: a conversation.
     assert (row["author_ended"], "author_key" in row) == (True, False)
+
+
+class CountedStorage:
+    """A ledger whose head is set by the test; each read is counted."""
+
+    def __init__(self, kernel, head="h1"):
+        self.kernel, self.head, self.reads, self.last_revision = kernel, head, 0, None
+
+    def remote_head(self, *, timeout=60):
+        return self.head
+
+    @contextmanager
+    def connection(self, **kwargs):
+        self.reads += 1
+        self.last_revision = self.head
+        with self.kernel._connection(**kwargs) as conn:
+            yield conn
+
+
+NOW = datetime(2026, 10, 7, 1, 0, tzinfo=timezone.utc)
+
+
+def test_one_read_serves_every_agent_while_the_head_is_unchanged(cross, tmp_path):
+    cross.adopt(graph(cross))
+    c = original(offer(cross))["contract_id"]
+    storage = CountedStorage(cross.kernel)
+
+    def shared(actor, now=NOW, fingerprint="installation"):
+        return collaboration_inbox.shared(storage, "team", actor, "ownermac", tmp_path,
+                                          fingerprint, clock=lambda: now)
+
+    [item] = shared("hestia")["items"]
+    assert item["contract_id"] == c and storage.reads == 1
+    assert shared("producer")["items"] == [] and shared("third")["items"] == []
+    assert storage.reads == 1  # An unnamed actor has an empty inbox at the same head.
+    assert shared("hestia") == collaboration_inbox.inbox(
+        SimpleNamespace(connection=cross.kernel._connection), "team", "hestia", "ownermac",
+        NOW.isoformat())
+    storage.head = "h2"  # A ledger write: the next reader reads once again.
+    shared("producer")
+    shared("hestia")
+    assert storage.reads == 2
+    shared("hestia", now=NOW + collaboration_inbox.INDEX_MAX_AGE)
+    assert storage.reads == 3  # Past the age bound, even at the same head.
+    shared("hestia", now=NOW + collaboration_inbox.INDEX_MAX_AGE, fingerprint="another")
+    assert storage.reads == 4  # Another installation never uses this index.
+    (tmp_path / ".collaboration-inbox.index.json").write_text("{not json")
+    shared("hestia", now=NOW + collaboration_inbox.INDEX_MAX_AGE, fingerprint="another")
+    assert storage.reads == 5
+
+
+def test_a_reader_that_cannot_take_the_lock_is_busy_and_reads_nothing(cross, tmp_path):
+    from harness_rewrite.review_dispatch import hold_lock
+
+    cross.adopt(graph(cross))
+    storage = CountedStorage(cross.kernel)
+    other = hold_lock(tmp_path / ".collaboration-inbox.lock", 0)
+    assert other is not None  # Another reader is reading the ledger for everyone.
+    with pytest.raises(Rejected) as busy:
+        collaboration_inbox.shared(storage, "team", "hestia", "ownermac", tmp_path,
+                                   "installation", wait=0, clock=lambda: NOW)
+    assert busy.value.code == "inbox_busy" and storage.reads == 0
+    other.close()
+    collaboration_inbox.shared(storage, "team", "hestia", "ownermac", tmp_path,
+                               "installation", wait=0, clock=lambda: NOW)
+    assert storage.reads == 1
+
+
+def test_an_index_drops_pull_request_results_as_they_age_past_the_window():
+    row = {"role": "submitter", "at": "2026-10-07T00:00:00Z"}
+    found = {"inboxes": {"producer": {"items": [], "pull_requests": [row], "held": []}},
+             "unavailable_items": [], "coverage": "complete"}
+    window = datetime(2026, 10, 7, tzinfo=timezone.utc) + collaboration_inbox.PR_WINDOW
+    assert collaboration_inbox.select(found, "producer", window.isoformat())["pull_requests"] == [row]
+    later = (window + timedelta(seconds=1)).isoformat()
+    assert collaboration_inbox.select(found, "producer", later)["pull_requests"] == []
+
+
+def test_invalid_actor_lane_is_rebuilt_inside_shared_lock(cross, tmp_path):
+    import json
+    storage = CountedStorage(cross.kernel)
+    collaboration_inbox.shared(storage, "team", "pulse", None, tmp_path, "installation", clock=lambda: NOW)
+    path = tmp_path / ".collaboration-inbox.index.json"
+    record = json.loads(path.read_text())
+    record["inboxes"]["pulse"] = {}
+    path.write_text(json.dumps(record))
+    assert collaboration_inbox.shared(storage, "team", "pulse", None, tmp_path, "installation", clock=lambda: NOW)["items"] == []
+    assert storage.reads == 2
+
+
+def test_shared_lock_precedes_one_bounded_head_query(cross, tmp_path, monkeypatch):
+    storage = CountedStorage(cross.kernel)
+    calls = []
+    def head(*, timeout):
+        calls.append(timeout)
+        return storage.head
+    storage.remote_head = head
+    collaboration_inbox.shared(storage, "team", "pulse", None, tmp_path, "installation", wait=0.1, clock=lambda: NOW)
+    assert len(calls) == 1 and 0 < calls[0] <= 0.1
+
+
+def test_lock_wait_and_head_share_deadline(cross, tmp_path, monkeypatch):
+    storage = CountedStorage(cross.kernel)
+    current = [0.0]
+    observed = []
+    real_hold = collaboration_inbox.hold_lock
+    def hold(path, wait):
+        assert wait == 75
+        current[0] += 30
+        return real_hold(path, 0)
+    def head(*, timeout):
+        observed.append(timeout)
+        return storage.head
+    monkeypatch.setattr(collaboration_inbox.time, "monotonic", lambda: current[0])
+    monkeypatch.setattr(collaboration_inbox, "hold_lock", hold)
+    storage.remote_head = head
+    collaboration_inbox.shared(storage, "team", "pulse", None, tmp_path, "installation", wait=75, clock=lambda: NOW)
+    assert observed == [45]
+
+
+def test_alternating_unnamed_actors_reuse_valid_empty_index(cross, tmp_path):
+    storage = CountedStorage(cross.kernel)
+    for actor in ("empty-one", "empty-two") * 2:
+        found = collaboration_inbox.shared(storage, "team", actor, None, tmp_path,
+                                            "installation", clock=lambda: NOW)
+        assert (found["items"], found["pull_requests"], found["held"]) == ([], [], [])
+    assert storage.reads == 1
+
+
+@pytest.mark.parametrize("section,field,value", [
+    ("items", "role", "judge"),
+    ("items", "role", []),
+    ("items", "target", []),
+    ("items", "target", {"holder": "recipient_here"}),
+    ("items", "answered_by", "hestia"),
+    ("items", "options", [None]),
+    ("items", "deadline", []),
+    ("items", "main_only", []),
+    ("items", "offered_at", []),
+    ("pull_requests", "role", "requester"),
+    ("pull_requests", "at", "yesterday"),
+    ("pull_requests", "author_key", []),
+    ("pull_requests", "author_ended", []),
+    ("pull_requests", "author_unattended", []),
+    ("pull_requests", "next", []),
+    ("pull_requests", "next", {"intent": []}),
+    ("pull_requests", "next", {"agent_action": []}),
+    ("pull_requests", "next", {"failed_checks": [None]}),
+    ("pull_requests", "next", {"failed_checks_omitted": True}),
+    ("pull_requests", "review", []),
+    ("pull_requests", "review", {"score": "95", "summary": "ok"}),
+    ("pull_requests", "review", {"score": 95, "summary": []}),
+    ("pull_requests", "target", {"holder": "recipient_here", "work_item_id": []}),
+    ("held", "holder_key", []),
+    ("held", "holder", "invalid"),
+    ("held", "holder_key", ""),
+    ("held", "holder_key", "A" * 64),
+    ("held", "holder_key", "a" * 63),
+    ("held", "holder", "recipient_elsewhere"),  # Cannot retain a local holder key.
+    ("held", "extra_route", "unchecked"),
+    ("held", None, {"work_item_id": "wi_held", "holder": "absent"}),
+    ("held", None, {"work_item_id": "wi_held", "holder": "other"}),
+    ("held", None, {"work_item_id": "wi_held", "holder": "unavailable"}),
+    ("pull_requests", "author_key", ""),
+    ("pull_requests", "author_key", "B" * 64),
+    ("pull_requests", "extra_route", "unchecked"),
+    ("items", "extra_route", "unchecked"),
+] + [
+    (section, field, "__DELETE__")
+    for section, fields in (
+        ("items", ("role", "work_item_id", "contract_id", "kind", "status", "main_only",
+                   "offered_by", "offered_at", "answered_by", "options", "target")),
+        ("pull_requests", ("role", "work_item_id", "candidate_id", "repository", "number",
+                           "status", "head_sha", "at", "target", "author_ended")),
+        ("held", ("work_item_id", "holder", "holder_key")),
+    ) for field in fields
+])
+@pytest.mark.parametrize("query_actor", ["pulse", "unnamed"])
+def test_corrupt_routing_rows_rebuild_under_lock(cross, tmp_path, monkeypatch, section, field, value, query_actor):
+    storage = CountedStorage(cross.kernel)
+    args = (storage, "team", "pulse", None, tmp_path, "installation")
+    collaboration_inbox.shared(*args, clock=lambda: NOW)
+    path = tmp_path / ".collaboration-inbox.index.json"
+    record = json.loads(path.read_text())
+    route = {"work_item_id": cross.wi, "holder": "recipient_here", "holder_key": "a" * 64}
+    record["inboxes"]["pulse"] = {
+        "items": [{"role": "requester", "work_item_id": cross.wi, "contract_id": "op_a",
+                   "kind": "request", "status": "completed", "main_only": True,
+                   "offered_by": "pulse", "offered_at": NOW.isoformat(),
+                   "answered_by": ["hestia"], "options": ["adopt"], "target": route}],
+        "pull_requests": [{"role": "submitter", "work_item_id": cross.wi,
+                           "candidate_id": "op_pr", "repository": "bigbird-online/PULSE",
+                           "status": "merged", "head_sha": "c" * 40, "number": 1909,
+                           "at": NOW.isoformat(), "target": route, "author_ended": False}],
+        "held": [dict(route)],
+    }
+    # The gate parses kernel output independently; only the kernel trusts an index.
+    from harness_rewrite.inbox_schema import lane_error
+    from harness_rewrite.model import digest
+
+    assert lane_error(record["inboxes"]["pulse"]) is None
+    if field is None:
+        record["inboxes"]["pulse"][section][0] = value
+    elif value == "__DELETE__":
+        del record["inboxes"]["pulse"][section][0][field]
+    else:
+        record["inboxes"]["pulse"][section][0][field] = value
+    assert lane_error(record["inboxes"]["pulse"]) is not None
+    # A recomputed digest must not bypass the complete kernel schema.
+    record["inboxes_sha256"] = digest(record["inboxes"])
+    path.write_text(json.dumps(record))
+    original_read = collaboration_inbox.read
+
+    def locked_read(*args):
+        assert collaboration_inbox.hold_lock(tmp_path / ".collaboration-inbox.lock", 0) is None
+        return original_read(*args)
+
+    monkeypatch.setattr(collaboration_inbox, "read", locked_read)
+    for _ in range(2):
+        query = (storage, "team", query_actor, None, tmp_path, "installation")
+        found = collaboration_inbox.shared(*query, clock=lambda: NOW)
+        assert found["items"] == [] and found["pull_requests"] == []
+    assert storage.reads == 2  # Repair once; the repaired empty lane is reusable.
+
+
+@pytest.mark.parametrize("status", ["completed", "active"])
+def test_processed_wi_history_and_full_state_are_not_retained(monkeypatch, status):
+    import tracemalloc
+    import weakref
+
+    class History(list):
+        pass
+
+    class State(dict):
+        pass
+
+    histories, states, retained = [], [], []
+
+    def replay(conn, namespace, wi):
+        retained.append((sum(ref() is not None for ref in histories),
+                         sum(ref() is not None for ref in states)))
+        state = State(status=status, holder=None, generation=1, unused="s" * 65536)
+        history = History([{"at": NOW.isoformat(), "events": [], "semantics": {},
+                            "unused": "h" * 65536}])
+        histories.append(weakref.ref(history))
+        states.append(weakref.ref(state))
+        return state, 1, "head", history
+
+    class Cursor:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def fetchone(self):
+            return None
+
+        def fetchall(self):
+            return self.rows
+
+    class Connection:
+        def execute(self, sql, *args):
+            return Cursor([{"wi": f"wi_{i}"} for i in range(700)])
+
+    @contextmanager
+    def connection(**kwargs):
+        yield Connection()
+
+    monkeypatch.setattr(collaboration_inbox.Kernel, "_replay", staticmethod(replay))
+    tracemalloc.start()
+    try:
+        collaboration_inbox.read(SimpleNamespace(connection=connection), "team", None,
+                                 None, NOW.isoformat())
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert max(h for h, _ in retained) <= 1
+    assert max(s for _, s in retained) <= 1
+    assert peak < 6 * 1024 * 1024, peak
+
+
+@pytest.mark.parametrize("broken", [None, Rejected("journal_invalid", "bad journal")])
+def test_unreadable_parent_is_not_replayed_after_its_main_turn(monkeypatch, broken):
+    calls = []
+
+    def replay(conn, namespace, wi):
+        calls.append(wi)
+        if wi == "parent":
+            if isinstance(broken, Rejected):
+                raise broken
+            return None, 0, "", []
+        return {"status": "active", "holder": None, "parent": "parent", "grants": {}}, 1, "h", []
+
+    class Cursor:
+        def fetchone(self):
+            return None
+
+        def fetchall(self):
+            return [{"wi": wi} for wi in ("parent", "child-one", "child-two")]
+
+    class Connection:
+        def execute(self, *args):
+            return Cursor()
+
+    @contextmanager
+    def connection(**kwargs):
+        yield Connection()
+
+    monkeypatch.setattr(collaboration_inbox.Kernel, "_replay", staticmethod(replay))
+    found = collaboration_inbox.read(SimpleNamespace(connection=connection), "team", None,
+                                    None, NOW.isoformat())
+    assert calls == ["parent", "child-one", "child-two"]
+    assert found["unavailable_items"] == [{"wi": "parent", "code": "journal_invalid"}]
+
+
+@pytest.mark.parametrize("refresh_digest", [False, True])
+@pytest.mark.parametrize("damage", ["empty_holder", "missing_requester_target", "empty_author"])
+def test_index_integrity_and_kernel_schema_rebuild_routing(cross, tmp_path, monkeypatch, damage, refresh_digest):
+    from harness_rewrite.model import digest
+
+    route = {"work_item_id": cross.wi, "holder": "recipient_here", "holder_key": "a" * 64}
+    lane = {
+        "items": [{"role": "requester", "work_item_id": cross.wi, "contract_id": "op_a",
+                   "kind": "request", "status": "completed", "main_only": False,
+                   "offered_by": "pulse", "offered_at": NOW.isoformat(),
+                   "answered_by": ["hestia"], "options": ["adopt"], "target": dict(route)}],
+        "pull_requests": [{"role": "submitter", "work_item_id": cross.wi,
+                           "candidate_id": "op_pr", "repository": "bigbird-online/PULSE",
+                           "status": "merged", "head_sha": "c" * 40, "number": 1909,
+                           "at": NOW.isoformat(), "target": dict(route),
+                           "author_ended": False, "author_key": "b" * 64}],
+        "held": [dict(route)],
+    }
+    storage = CountedStorage(cross.kernel)
+    real_read = collaboration_inbox.read
+    def initial_read(*a):
+        storage.last_revision = storage.head
+        return {"inboxes": {"pulse": lane}, "unavailable_items": [], "coverage": "complete",
+                "read_at": NOW.isoformat()}
+
+    monkeypatch.setattr(collaboration_inbox, "read", initial_read)
+    args = (storage, "team", "pulse", "node", tmp_path, "installation")
+    collaboration_inbox.shared(*args, clock=lambda: NOW)
+    path = tmp_path / ".collaboration-inbox.index.json"
+    record = json.loads(path.read_text())
+    if damage == "empty_holder":
+        record["inboxes"]["pulse"]["held"][0]["holder_key"] = ""
+    elif damage == "empty_author":
+        record["inboxes"]["pulse"]["pull_requests"][0]["author_key"] = ""
+    else:
+        del record["inboxes"]["pulse"]["items"][0]["target"]
+    if refresh_digest:
+        record["inboxes_sha256"] = digest(record["inboxes"])
+    path.write_text(json.dumps(record))
+
+    def rebuild(*a):
+        assert collaboration_inbox.hold_lock(tmp_path / ".collaboration-inbox.lock", 0) is None
+        return real_read(*a)
+
+    monkeypatch.setattr(collaboration_inbox, "read", rebuild)
+    for _ in range(2):
+        assert collaboration_inbox.shared(*args, clock=lambda: NOW)["items"] == []
+    assert storage.reads == 1  # The repaired index serves the second read.
+
+
+def test_index_digest_rejects_well_formed_content_changes(cross, tmp_path, monkeypatch):
+    storage = CountedStorage(cross.kernel)
+    args = (storage, "team", "pulse", None, tmp_path, "installation")
+    collaboration_inbox.shared(*args, clock=lambda: NOW)
+    path = tmp_path / ".collaboration-inbox.index.json"
+    record = json.loads(path.read_text())
+    record["inboxes"]["pulse"] = {"items": [], "pull_requests": [], "held": [
+        {"work_item_id": cross.wi, "holder": "recipient_elsewhere"}]}
+    path.write_text(json.dumps(record))
+    real_read = collaboration_inbox.read
+
+    def rebuild(*a):
+        assert collaboration_inbox.hold_lock(tmp_path / ".collaboration-inbox.lock", 0) is None
+        return real_read(*a)
+
+    monkeypatch.setattr(collaboration_inbox, "read", rebuild)
+    for _ in range(2):
+        collaboration_inbox.shared(*args, clock=lambda: NOW)
+    assert storage.reads == 2
+
+
+def test_a_round_after_the_closing_score_answers_with_the_closing(tmp_path, monkeypatch):
+    from harness_rewrite import pull_requests
+    from tests_rewrite import test_pull_requests as prs
+
+    rig, candidate = prs.rig_with_pr(tmp_path)
+    original(prs.review(rig, candidate, 70))
+    original(prs.review(rig, original(prs.submit(rig, "c" * 40))["candidate_id"], 59))
+    with monkeypatch.context() as old:  # Registered and passed by an older kernel.
+        old.setattr(pull_requests, "closing_review", lambda pr: None)
+        later = original(prs.submit(rig, "d" * 40))["candidate_id"]
+        original(prs.review(rig, later, 90))
+    [row] = results(rig)
+    assert (row["candidate_id"], row["status"]) == (later, "changes_requested")
+    assert row["next"]["intent"] == "withdraw_pull_request"
+    assert row["review"]["score"] == 59

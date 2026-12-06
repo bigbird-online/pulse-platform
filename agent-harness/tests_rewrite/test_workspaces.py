@@ -31,6 +31,10 @@ def git(path, *args):
 
 @pytest.fixture
 def setup(tmp_path):
+    return make_setup(tmp_path)
+
+
+def make_setup(tmp_path, *, verification_actor=None, nodes=None):
     rig = Rig(tmp_path)
     bindings = []
     commits = {}
@@ -55,9 +59,10 @@ def setup(tmp_path):
         )
         (source / "human-draft").write_text("Preserve unowned shared changes")
     rig.contexts["owner"] = replace(
-        BASE, allowed_intents=INTENTS, repositories=tuple(bindings)
+        BASE, allowed_intents=INTENTS, repositories=tuple(bindings),
+        verification_actor=verification_actor,
     )
-    rig.adopt(graph(rig))
+    rig.adopt(graph(rig, nodes))
 
     def worker(artifacts):
         rig.contexts["worker"] = replace(
@@ -1149,3 +1154,126 @@ def test_allocation_outside_the_wi_scope_names_the_wi_resources(setup):
     reason = refused["error"]["reason"]
     assert reason.startswith("Current resource execution scope required: ")
     assert "['coevolution/skills']" in reason and "['repo']" in reason
+
+
+class UnobservedVerifier:
+    """A verifier dispatch whose native session never appears: its send leaves
+    it unknown, and a later readback finds no launch (absence) or still nothing."""
+
+    def __init__(self, readback="unknown"):
+        self.result = readback
+
+    def apply(self, effect, content):
+        return "unknown", {"reason": "native_dispatch_not_yet_observed"}
+
+    def readback(self, effect):
+        if self.result == "absence":
+            return "absence", {"reason": "no_original_launch_intention"}
+        return "unknown", {"reason": "native_dispatch_not_yet_observed"}
+
+
+def drain_workspaces(setup):
+    """Only the workspace effects: the verifier dispatch has its own worker."""
+    rig, _, _, worker = setup
+    return Effects(rig.kernel, GitWorkspaces(), worker).drain(rig.wi, kinds=EFFECT_KINDS)
+
+
+def verified_workspace(tmp_path, readback):
+    """An ended WI with one ready workspace and a verifier dispatch left `status`."""
+    from harness_rewrite.model import Command
+    from tests_rewrite.test_review import ARTIFACT
+    from tests_rewrite.test_workflow import node
+
+    setup = make_setup(tmp_path, verification_actor="native-verifier",
+                       nodes=[node("work", outputs=["result"])])
+    rig, _, _, worker = setup
+    original(allocate(setup))
+    drain(setup)
+    resource = rows(rig)[0]
+    attempt = original(rig.claim("work"))["attempt_id"]
+    original(rig.result(attempt, artifacts={"result": ARTIFACT}, request="finish"))
+
+    def verifier(artifacts):
+        rig.contexts["verifier-worker"] = replace(
+            BASE, actor="verifier-worker", session="service", allowed_intents=WORKER_INTENTS,
+            effect_kinds=frozenset({"verification_dispatch"}), artifacts=artifacts)
+        return "verifier-worker"
+
+    dispatch = next(e for e in rig.state()["effects"]
+                    if e["effect_kind"] == "verification_dispatch")["effect_id"]
+    Effects(rig.kernel, UnobservedVerifier(readback), verifier).drain(rig.wi)
+    if readback == "absence":
+        Effects(rig.kernel, UnobservedVerifier(readback), verifier).drain(rig.wi)
+    status = effect_of(rig, dispatch)["status"]
+    original(
+        rig.approve(
+            "terminate_work",
+            {"kind": "cancelled", "reason": "Dispose isolated experiment"},
+            actor=rig.contexts["owner"],
+        )
+    )
+    reclaim = rig.kernel.execute(
+        Command("reclaim", "retire_terminal_resources", {}, rig.wi), worker(()))
+    return setup, resource, status, reclaim
+
+
+@pytest.mark.parametrize(
+    "readback,status", [("unknown", "unknown"), ("absence", "observed_absence")])
+def test_an_unobserved_verifier_dispatch_never_holds_an_ended_wi_s_workspaces(
+        tmp_path, readback, status):
+    # wi_20261125_858: a verifier dispatch that wrote no session stays unknown or
+    # proven absent for ever; it writes only its dispatch directory, so the ended
+    # WI's clean workspaces are reclaimed all the same.
+    setup, resource, observed, reclaim = verified_workspace(tmp_path, readback)
+    assert observed == status
+    result = original(reclaim)
+    assert "deferred" not in result and result["effect_ids"], result
+    drain_workspaces(setup)
+    assert rows(setup[0])[0]["status"] == "retired"
+    assert not Path(resource["path"]).exists()
+
+
+def test_the_ended_owner_retires_beside_an_unobserved_verifier_dispatch(tmp_path):
+    from harness_rewrite.model import Command
+
+    setup, resource, _, _ = verified_workspace(tmp_path, "unknown")
+    rig = setup[0]
+    # The reclaim above already requested it; the owner's exact inventory is
+    # accepted too, naming the same retirement.
+    original(rig.approve(
+        "retire_resources",
+        {"resource_ids": [resource["resource_id"]], "reason": "Exact inventory"},
+        actor=rig.contexts["owner"]))
+    drain_workspaces(setup)
+    assert rows(rig)[0]["status"] == "retired"
+
+
+def test_an_uncertain_revision_still_holds_an_ended_wi_s_workspaces(setup):
+    # A revision may still write the workspace: neither the reclaim nor the
+    # owner's inventory retires it until it is read back.
+    from harness_rewrite.model import Command
+
+    rig = setup[0]
+    original(allocate(setup))
+    drain(setup)
+    resource = rows(rig)[0]
+    (Path(resource["path"]) / "draft").write_text("dirty tree refuses the revision")
+    revise = narrow(rig, resource)
+    drain(setup)
+    assert effect_of(rig, revise)["status"] == "unknown"
+    original(
+        rig.approve(
+            "terminate_work",
+            {"kind": "cancelled", "reason": "Dispose isolated experiment"},
+            actor=rig.contexts["owner"],
+        )
+    )
+    reclaimed = rig.kernel.execute(
+        Command("reclaim", "retire_terminal_resources", {}, rig.wi), setup[3](()))
+    result = original(reclaimed)
+    assert result["deferred"] == "unsettled_effects" and result["effect_ids"] == []
+    inventory = {"resource_ids": [resource["resource_id"]], "reason": "Exact inventory"}
+    assert error(rig.approve("retire_resources", inventory, actor=rig.contexts["owner"])) == (
+        "domain_conflict"
+    )
+    assert rows(rig)[0]["retirement"] is None

@@ -22,6 +22,15 @@ MODEL = "gemini-4-neon-high"
 LOCAL = timezone(timedelta(hours=8))
 
 
+# agy's own notice on a result it cut, before the preview.
+TRUNCATED = ("The tool's output was truncated due to being too long. You can find the full output "
+             "in a file at file:///Users/x/.gemini/antigravity-cli/brain/{conversation}/"
+             ".system_generated/steps/{step}/output.txt.\n\n"
+             "Here is a preview with the middle of the output truncated:\n")
+# What `git commit` prints for a commit of many files: far over agy's 10 KB.
+MANY_FILES = "".join(f"\n create mode 100644 PARA/Archives/file-{i}.md" for i in range(400))
+
+
 class Agy:
     """A synthetic agy transcript in the step format agy 1.5.13 writes (wi666 n01)."""
 
@@ -48,8 +57,11 @@ class Agy:
         self.step("MODEL", "PLANNER_RESPONSE", at, model=model, input_tokens=10,
                   cache_read_tokens=0, output_tokens=5, tool_calls=calls)
 
-    def result(self, start, end, text=None, *, failed=False, output="", times=True):
-        """A tool result as agy writes it: its time lines twice, then the tool's text."""
+    def result(self, start, end, text=None, *, failed=False, output="", times=True, cut=None):
+        """A tool result as agy writes it: its time lines twice, then the tool's text.
+        A `cut` one (agy 1.5.13, step 639 of 34569684) is agy's notice naming the
+        full output file, then a preview: the time lines once, the text's head and
+        tail (`cut` keeps that many leading characters, then the last 200)."""
         stamp = (f"Created At: {start.astimezone(LOCAL).isoformat(timespec='seconds')}\n"
                  f"Completed At: {end.astimezone(LOCAL).isoformat(timespec='seconds')}\n")
         if text is None:
@@ -58,8 +70,14 @@ class Agy:
                     else "Command exited with code 0.\n\n"
                     + (f"Command output:\n{output}" if output else "No output from the command."))
         extra = {"error": "permission check failed"} if failed else {}
+        if cut is None:
+            content = (stamp * 2 if times else "") + text
+        else:
+            content = (stamp + TRUNCATED.format(conversation=self.conversation,
+                                                step=len(self.rows))
+                       + stamp + text[:cut] + text[-200:])
         self.step("MODEL", "GENERIC", start, status="ERROR" if failed else "DONE",
-                  content=(stamp * 2 if times else "") + text, **extra)
+                  content=content, **extra)
 
     def command(self, command, start, end, failed=False, output=""):
         self.planner(command, at=start)
@@ -73,14 +91,14 @@ class Agy:
 
 
 def agy_commit(repo, conversation=CONVERSATION, command=None, shift=timedelta(0), failed=False,
-               output=None):
+               output=None, cut=None):
     """An agy session that ran the commit `committed_repository` just made; by default
     `git commit` printed its `[branch <sha>]` line."""
     _, head, before, after = repo
     agy = Agy(conversation)
-    agy.command(command or f"cd {repo[0]} && git commit --no-verify -m x",
-                before + shift, after + shift, failed,
-                f"[main {head[:7]}] x\n 1 file changed" if output is None else output)
+    agy.planner(command or f"cd {repo[0]} && git commit --no-verify -m x", at=before + shift)
+    agy.result(before + shift, after + shift, failed=failed, cut=cut,
+               output=f"[main {head[:7]}] x\n 1 file changed" if output is None else output)
     agy.planner(at=after + shift)  # The model's next step reads the result.
     return agy
 
@@ -136,6 +154,17 @@ def unreadable_steps():
             a.planner(COMMIT, at=t),
             a.result(t, e, "The tool's output was truncated due to being too long. "
                            "[main abc1234] x"))),
+        # agy's preview whose time lines are not the cut result's own.
+        "truncated_preview_of_another_time": step(lambda a, t, e: (
+            a.planner(COMMIT, at=t),
+            a.result(t, e, (TRUNCATED.format(conversation=CONVERSATION, step=2)
+                            + "Completed At: 2026-11-22T16:59:59+08:00\n"
+                            + "Command exited with code 0.\n\nCommand output:\n[main abc1234] x"
+                            + MANY_FILES)))),
+        # A cut result of another tool: its preview is no command result.
+        "truncated_read": step(lambda a, t, e: (
+            a.planner(COMMIT, at=t, other_tools=["read_file"]),
+            a.result(t, e, "Showing lines 1-1 of 1\n1: [main abc1234] x" + MANY_FILES, cut=600))),
         "no_completed_at": step(lambda a, t, e: (
             a.planner(COMMIT, at=t),
             a.result(t, e, output="[main abc1234] x", times=False))),
@@ -227,6 +256,18 @@ def test_only_git_s_summary_as_the_first_output_line_names_the_commit(tmp_path, 
     assert observe("agy", agy.write(tmp_path))["commits"] == []
 
 
+def test_a_commit_result_agy_cut_still_names_its_commit(tmp_path):
+    # `git commit` of many files prints over 10 KB; agy keeps the head of it.
+    agy = Agy()
+    agy.planner(COMMIT, at=agy.at)
+    agy.result(agy.at, agy.at + timedelta(seconds=2), cut=600,
+               output="[harness/wi_1/op_ab.0 abc1234] x\r\n 400 files changed" + MANY_FILES)
+    agy.planner(at=agy.at + timedelta(seconds=3))
+    (commit,) = observe("agy", agy.write(tmp_path))["commits"]
+    assert commit["agy_commit"] == "abc1234"
+    assert commit["ended_at"] == "2026-11-22T16:00:02+08:00"
+
+
 def test_a_root_commit_summary_names_the_commit(tmp_path):
     agy = Agy()
     agy.command(COMMIT, agy.at, agy.at + timedelta(seconds=2),
@@ -284,6 +325,19 @@ def test_the_agy_session_that_ran_the_commit_registers_and_codex_reviews(tmp_pat
     assert state["rounds"][0]["review_request"]["runtime"] == "codex"
 
 
+def test_an_agy_commit_whose_long_output_agy_cut_registers(tmp_path):
+    repo = committed_repository(tmp_path)
+    head = repo[1]
+    rig = gate(tmp_path)
+    agy = agy_commit(repo, cut=300, output=f"[main {head[:7]}] x\n 400 files changed" + MANY_FILES)
+    assert "truncated due to being too long" in agy.rows[-2]["content"]
+    path = agy.write(tmp_path / "brain")
+    observed = verify_commits(observe("agy", path), head, path)
+    assert [(c["sha"], c["verified"]) for c in observed["commits"]] == [(head, True)]
+    original(submit(rig, head, replace(AUTHOR, session_compute=observed), observed=opened(head)))
+    assert pr(rig)["status"] == "awaiting_review"
+
+
 def second_commit_in_window(repo):
     """The window also holds a second commit-type HEAD move of the same workspace."""
     agy = agy_commit(repo)
@@ -319,10 +373,18 @@ def two_commands(repo):
     return agy
 
 
+def cut_failed(repo):
+    """A cut result of a commit command that exited non-zero."""
+    agy = agy_commit(repo, cut=300, output=f"[main {repo[1][:7]}] x" + MANY_FILES)
+    agy.rows[-2]["content"] = agy.rows[-2]["content"].replace(
+        "Command exited with code 0.", "Command exited with code 1.")
+    return agy
+
+
 @pytest.mark.parametrize(
     "case", ["outside_window", "other_workspace", "failed", "quiet_commit", "other_sha",
              "quiet_commit_sha_elsewhere", "without_no_verify", "hook_text_first",
-             "two_commits_in_window", "two_commands"])
+             "two_commits_in_window", "two_commands", "cut_other_sha", "cut_failed"])
 def test_an_agy_session_cannot_claim_a_commit_it_did_not_create(tmp_path, case):
     repo = committed_repository(tmp_path)
     head = repo[1]
@@ -345,6 +407,9 @@ def test_an_agy_session_cannot_claim_a_commit_it_did_not_create(tmp_path, case):
         # Another commit landed in the same workspace inside the call's window.
         "two_commits_in_window": lambda: second_commit_in_window(repo),
         "two_commands": lambda: two_commands(repo),
+        # A cut result is read no more loosely: its summary must still name the head.
+        "cut_other_sha": lambda: agy_commit(repo, cut=300, output="[main 0000000] x" + MANY_FILES),
+        "cut_failed": lambda: cut_failed(repo),
     }[case]()
     rig = gate(tmp_path)
     observed = verify_commits(observe("agy", agy.write(tmp_path / "brain")), head)

@@ -10,11 +10,14 @@ import {
   createCodexBatchRuntimeAdapter,
   extractInteractiveRunOutcome,
   failoverRuntimes,
+  subscriptionCooldownMs,
   type BatchRuntimeAdapter,
   type BatchRunResult,
 } from '../src/runtime.js';
 import type { RuntimeId } from '../src/types.js';
-import { ccPiState, ccPiWrites, ccSandboxEnv } from '../src/cc-write-boundary.js';
+import { WRITE_BOUNDARY_MATCHER, ccPiState, ccPiWrites, ccSandboxEnv } from '../src/cc-write-boundary.js';
+import { CC_CHILD_SETTINGS, ccAgentWorktreeGuardSettings } from '../src/cc-session-settings.js';
+import { EVIDENCE_MATCHER } from '../src/session-wi-guard.js';
 
 function makeResult(runtime: RuntimeId, overrides: Partial<BatchRunResult> = {}): BatchRunResult {
   return {
@@ -37,21 +40,50 @@ function makeAdapter(
 }
 
 describe('batch runtime orchestrator', () => {
-  it('refuses a preference mixing agy with other runtimes, so agy is never a fallback target', async () => {
+  it('refuses a preference that puts agy before another runtime, since agy never falls back', async () => {
     const codexRun = vi.fn().mockResolvedValue(makeResult('codex', { exitCode: 1, stderr: 'quota exceeded' }));
     const agyRun = vi.fn().mockResolvedValue(makeResult('agy', { stdout: 'should not run' }));
     const orchestrator = createBatchRuntimeOrchestrator({ primary: 'codex', fallbacks: [], adapters: [
       makeAdapter('codex', codexRun, () => ({ reason: 'quota', message: 'quota', cooldownMs: 60_000 })),
       makeAdapter('agy', agyRun, () => null)] });
-    for (const preference of [['codex', 'agy'], ['agy', 'codex']] as RuntimeId[][]) {
-      const result = await orchestrator.run({ workspace: '/tmp', prompt: 'p', timeoutMs: 1000 }, preference);
-      expect(result).toMatchObject({ exitCode: 1, failureReason: AGY_MIXED_PREFERENCE_REFUSAL, attemptedRuntimes: [] });
-    }
-    // Also while codex cools down after a quota failure.
-    await orchestrator.run({ workspace: '/tmp', prompt: 'p', timeoutMs: 1000 }, ['codex']);
-    const cooled = await orchestrator.run({ workspace: '/tmp', prompt: 'p', timeoutMs: 1000 }, ['codex', 'agy']);
-    expect(cooled.failureReason).toBe(AGY_MIXED_PREFERENCE_REFUSAL);
+    const result = await orchestrator.run({ workspace: '/tmp', prompt: 'p', timeoutMs: 1000 }, ['agy', 'codex']);
+    expect(result).toMatchObject({ exitCode: 1, failureReason: AGY_MIXED_PREFERENCE_REFUSAL, attemptedRuntimes: [] });
+    expect(codexRun).not.toHaveBeenCalled();
     expect(agyRun).not.toHaveBeenCalled();
+  });
+
+  it('fails over to agy last, only for a host-account owner, and keeps it last while others cool down', async () => {
+    const codexRun = vi.fn().mockResolvedValue(makeResult('codex', { exitCode: 1, stderr: 'The usage limit has been reached' }));
+    const agyRun = vi.fn().mockResolvedValue(makeResult('agy', { stdout: 'gemini did it' }));
+    const quota = () => ({ reason: 'quota' as const, message: 'quota', cooldownMs: 60_000 });
+    const orchestrator = createBatchRuntimeOrchestrator({ primary: 'cc', fallbacks: [], adapters: [
+      makeAdapter('cc', vi.fn().mockResolvedValue(makeResult('cc', { exitCode: 1 })), quota),
+      makeAdapter('codex', codexRun, quota),
+      makeAdapter('agy', agyRun, () => null)] });
+    const input = { workspace: '/tmp', prompt: 'p', timeoutMs: 1000 };
+    const isolated = await orchestrator.run({ ...input, ownerIsolation: 'isolated' }, ['cc', 'codex', 'agy']);
+    expect(isolated.attemptedRuntimes).toEqual(['cc', 'codex']);
+    expect(agyRun).not.toHaveBeenCalled();
+    // cc and codex now cool down; agy still comes after them.
+    const host = await orchestrator.run({ ...input, ownerIsolation: 'host' }, ['cc', 'codex', 'agy']);
+    expect(host.attemptedRuntimes).toEqual(['cc', 'codex', 'agy']);
+    expect(host).toMatchObject({ runtime: 'agy', exitCode: 0, stdout: 'gemini did it' });
+  });
+
+  it('keeps a runtime whose subscription limit names its reset skipped until then', () => {
+    const now = new Date('2026-11-27T20:42:00.000Z'); // 04:42 Asia/Taipei
+    const notice = "You've hit your 5-hour limit · resets 5:40am (Asia/Taipei)";
+    // 05:40 Taipei is 58 minutes away; the retry margin adds two more.
+    expect(subscriptionCooldownMs(notice, now)).toBe(60 * 60_000);
+    expect(subscriptionCooldownMs("You've hit your 5-hour limit", now)).toBe(5 * 60_000);
+    // The adapter reads the clock when it classifies; freeze it at the same instant.
+    vi.useFakeTimers({ toFake: ['Date'], now });
+    try {
+      const failure = createCcBatchRuntimeAdapter().classifyFailure(makeResult('cc', { exitCode: 1, failureText: notice }));
+      expect(failure).toMatchObject({ reason: 'quota', cooldownMs: 60 * 60_000 });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('gives a job that names agy no failover', () => {
@@ -500,6 +532,35 @@ process.stdin.on('end', () => process.exit(0));
     }
   });
 
+  it('registers the WI evidence hook in a scheduled CC run', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'relay-cc-evidence-test-'));
+    const fakeClaude = join(tempDir, 'claude-fake.cjs');
+    const argsPath = join(tempDir, 'args.json');
+    writeFileSync(fakeClaude, `#!/usr/bin/env node
+require('node:fs').writeFileSync(${JSON.stringify(argsPath)}, JSON.stringify(process.argv.slice(2)));
+process.stdin.resume();
+process.stdin.on('end', () => process.exit(0));
+`, 'utf-8');
+    chmodSync(fakeClaude, 0o755);
+    vi.stubEnv('CLAUDE_BIN', fakeClaude);
+    vi.stubEnv('HOME', tempDir);
+    vi.stubEnv('RELAY_CC_OAUTH_ENV_FILE', undefined as unknown as string);
+    try {
+      const evidenceHook = "'/py' '/release/ComputeCost/runtime/cc-wi-evidence-hook.py'";
+      const server = { type: 'stdio' as const, command: '/py', args: ['/release/ComputeCost/runtime/codex-mcp-request-purpose.py', '--host', 'cc'] };
+      await createCcBatchRuntimeAdapter({ sessionWiMcp: { server, evidenceHook } })
+        .run({ workspace: tempDir, prompt: 'daily report', timeoutMs: 1000 });
+      const args = JSON.parse(readFileSync(argsPath, 'utf-8')) as string[];
+      expect(args.filter((arg) => arg === '--settings')).toHaveLength(1);
+      const hooks = JSON.parse(args[args.indexOf('--settings') + 1]).hooks;
+      const group = [{ matcher: EVIDENCE_MATCHER, hooks: [{ type: 'command', command: evidenceHook, timeout: 10 }] }];
+      expect([hooks.PostToolUse, hooks.PostToolUseFailure]).toEqual([group, group]);
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
   it('applies the declared CC subscription credential to the CC batch process', async () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'relay-cc-oauth-test-'));
     const fakeClaude = join(tempDir, 'claude-fake.cjs');
@@ -551,7 +612,9 @@ process.stdin.on('end', () => process.exit(0));
       const routedArgs = JSON.parse(readFileSync(argsPath, 'utf-8')) as string[];
       expect(routedEnv['ANTHROPIC_BASE_URL']).toBe('https://openrouter.ai/api');
       expect(routedEnv).not.toHaveProperty('CLAUDE_CODE_OAUTH_TOKEN');
-      expect(routedArgs).not.toContain('--settings');
+      // An explicit route carries no subscription override: the --settings value is the child settings and the worktree guard.
+      expect(routedArgs.filter((arg) => arg === '--settings')).toHaveLength(1);
+      expect(JSON.parse(routedArgs[routedArgs.indexOf('--settings') + 1])).toEqual({ ...CC_CHILD_SETTINGS, ...ccAgentWorktreeGuardSettings() });
 
       // The owner's write boundary joins the same single --settings value.
       await adapter.run({ workspace: tempDir, prompt: 'daily report', timeoutMs: 1000, ccWriteBoundary: true });
@@ -563,7 +626,8 @@ process.stdin.on('end', () => process.exit(0));
         filesystem: { allowWrite: [realpathSync(tempDir), ...ccPiWrites(pi)] } });
       // The run's own Pi agent directory and owner record go when the run ends.
       expect(readdirSync(dirname(pi.agentDir))).toEqual([]);
-      expect(settings.hooks.PreToolUse[0].matcher).toBe('Edit|Write|MultiEdit|NotebookEdit');
+      expect(settings.hooks.PreToolUse.map((group: { matcher: string }) => group.matcher))
+        .toEqual(['Agent', WRITE_BOUNDARY_MATCHER]);
       expect(settings.env).toEqual(expect.objectContaining({ ANTHROPIC_BASE_URL: 'https://api.anthropic.com', ...ccSandboxEnv() }));
     } finally {
       for (const [key, value] of saved) {
@@ -672,6 +736,8 @@ process.stdin.on('end', () => process.exit(0));
     ['login expiry', 'Login expired · Please run /login'],
     ['weekly quota exhaustion', "You've hit your weekly limit · resets 7am (UTC)"],
     ['session quota exhaustion', "You've hit your session limit · resets 5:20pm (Asia/Taipei)"],
+    // Verbatim from the 2026-11-28 04:42 hypnos run (amanda-space session 3724a41b).
+    ['5-hour quota exhaustion', "You've hit your 5-hour limit · resets 5:40am (Asia/Taipei)"],
   ])('marks a zero-exit cc %s synthetic turn as failure', async (_label, ccStdout) => {
     const tempDir = mkdtempSync(join(tmpdir(), 'relay-cc-quota-test-'));
     const fakeClaude = join(tempDir, 'claude-fake.cjs');
@@ -699,6 +765,164 @@ process.exit(0);
       else process.env['CLAUDE_BIN'] = oldClaudeBin;
       rmSync(tempDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('cc batch failure-text termination', () => {
+  // Trigger phrases are assembled at runtime: a reviewer printing this file
+  // under an older Relay must not be aborted by its own literal text.
+  const credit = ['Credit balance', 'is too low'].join(' ');
+  const usage = ["You've hit your", 'usage limit'].join(' ');
+
+  const doneResult = { type: 'result', subtype: 'success', is_error: false, result: 'night run done' };
+
+  async function runFakeCc(events: unknown[], holdMs: number, timeoutMs = 20_000,
+    options: { finalEvents?: unknown[]; stderrText?: string } = {}) {
+    const tempDir = mkdtempSync(join(tmpdir(), 'relay-cc-failure-text-test-'));
+    const fakeClaude = join(tempDir, 'claude-fake.cjs');
+    const oldClaudeBin = process.env['CLAUDE_BIN'];
+    const jsonl = (list: unknown[]) => list.map((event) => `${JSON.stringify(event)}\n`).join('');
+    writeFileSync(fakeClaude, `#!/usr/bin/env node
+process.stdin.resume();
+process.stdout.write(${JSON.stringify(jsonl(events))});
+process.stderr.write(${JSON.stringify(options.stderrText ?? '')});
+setTimeout(() => {
+  process.stdout.write(${JSON.stringify(jsonl(options.finalEvents ?? [doneResult]))});
+  process.exit(0);
+}, ${holdMs});
+process.on('SIGTERM', () => process.exit(143));
+`);
+    chmodSync(fakeClaude, 0o755);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      process.env['CLAUDE_BIN'] = fakeClaude;
+      const result = await createCcBatchRuntimeAdapter().run({ workspace: tempDir, prompt: 'night run', timeoutMs });
+      const terminations = warn.mock.calls.map(([entry]) => entry as Record<string, unknown>)
+        .filter((entry) => entry?.msg === 'terminating runtime child process');
+      return { result, terminations };
+    } finally {
+      warn.mockRestore();
+      if (oldClaudeBin === undefined) delete process.env['CLAUDE_BIN'];
+      else process.env['CLAUDE_BIN'] = oldClaudeBin;
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  }
+
+  it('lets a run finish whose model or subagent text quotes usage and billing failures', async () => {
+    const { result, terminations } = await runFakeCc([
+      { type: 'assistant', parent_tool_use_id: null,
+        message: { model: 'claude-opus-5-5', content: [{ type: 'text', text: `15:46 的前一条是 "${credit}"，另一条是 "${usage}"。` }] } },
+      { type: 'assistant', parent_tool_use_id: 'toolu_subagent',
+        message: { model: 'claude-opus-5-5', content: [{ type: 'text', text: `日志里写着 ${credit}` }] } },
+    ], 300);
+    expect(terminations).toEqual([]);
+    expect(result.exitCode).toBe(0);
+    expect(result.finalText).toBe('night run done');
+  });
+
+  it('terminates on a CC synthetic failure turn and logs why', async () => {
+    const startedAt = Date.now();
+    const { result, terminations } = await runFakeCc([
+      { type: 'assistant', parent_tool_use_id: null, error: 'billing_error',
+        message: { model: '<synthetic>', content: [{ type: 'text', text: credit }] } },
+    ], 15_000);
+    expect(Date.now() - startedAt).toBeLessThan(10_000);
+    expect(result.exitCode).not.toBe(0);
+    expect(terminations).toEqual([expect.objectContaining({
+      mechanism: 'runtime-failure-text', source: 'cc synthetic assistant event',
+      pattern: 'credit balance is too low', excerpt: credit, signal: 'SIGTERM', runtime: 'cc' })]);
+  });
+
+  it('only delivers a result-only successful run that quotes failure phrases', async () => {
+    const quoted = `夜跑报告：15:46 的前一条是 "${credit}"，另一条是 "${usage}"。`;
+    const { result, terminations } = await runFakeCc([], 300, 20_000,
+      { finalEvents: [{ type: 'result', subtype: 'success', is_error: false, result: quoted }] });
+    expect(terminations).toEqual([]);
+    expect(result.exitCode).toBe(0);
+    expect(result.finalText).toBe(quoted);
+  });
+
+  it('redacts credentials and auth URLs from the logged excerpt', async () => {
+    const token = ['sk', 'ant', 'oat01', 'Zq8rT3vYw2Xp9LmN4kJh'].join('-');
+    const diagnostic = `${credit}; Authorization: Bearer ${token} visit https://auth.example.com/oauth/authorize?code=Pq7Wn2Lk9Rt4\n`;
+    const { terminations } = await runFakeCc([], 15_000, 20_000, { stderrText: diagnostic });
+    expect(terminations).toHaveLength(1);
+    const entry = terminations[0]!;
+    expect(entry).toMatchObject({ mechanism: 'runtime-failure-text', source: 'cc stderr', pattern: 'credit balance is too low' });
+    const logged = JSON.stringify(entry);
+    expect(logged).toContain(credit);
+    expect(logged).not.toContain(token);
+    expect(logged).not.toContain('Zq8rT3vYw2Xp9LmN4kJh');
+    expect(logged).not.toContain('Pq7Wn2Lk9Rt4');
+    expect(logged).not.toContain('/oauth/authorize');
+  });
+
+  it('recognizes an error result that carries its diagnosis only in errors', async () => {
+    const session = ["You've hit your", 'session limit · resets 5:20pm (Asia/Taipei)'].join(' ');
+    const startedAt = Date.now();
+    const { result, terminations } = await runFakeCc([
+      { type: 'result', subtype: 'error_during_execution', is_error: true, errors: [session] },
+    ], 15_000);
+    expect(Date.now() - startedAt).toBeLessThan(10_000);
+    expect(terminations).toEqual([expect.objectContaining({
+      mechanism: 'runtime-failure-text', source: 'cc error result event', pattern: 'hit your session limit' })]);
+    expect(result.exitCode).not.toBe(0);
+    expect(result.finalText).toBeUndefined();
+    expect(result.stderr).toContain(session);
+    expect(createCcBatchRuntimeAdapter().classifyFailure(result)?.reason).toBe('quota');
+  });
+
+  it('fails a run whose terminal result is an error even when its text names no known failure', async () => {
+    const { result, terminations } = await runFakeCc([], 50, 20_000,
+      { finalEvents: [{ type: 'result', subtype: 'error_max_turns', is_error: true }] });
+    expect(terminations).toEqual([]);
+    expect(result.exitCode).toBe(1);
+    expect(result.finalText).toBeUndefined();
+  });
+
+  it('keeps a failed result\'s raw text out of stdout', async () => {
+    const secret = ['Zq8rTvYwXpLmNkJh', 'QsWdEfRgTyHu'].join('');
+    const { result } = await runFakeCc([], 50, 20_000, { finalEvents: [{ type: 'result', subtype: 'error_during_execution',
+      is_error: true, result: `upstream failed: Authorization: Bearer ${secret} https://auth.example.com/cb?code=${secret}` }] });
+    expect(result.exitCode).toBe(1);
+    expect(result.stdout).not.toContain(secret);
+    expect(result.stderr).toContain('upstream failed');
+    expect(result.stderr).not.toContain(secret);
+  });
+
+  it('classifies a non-zero exit by what CC reported, not by model or subagent text', async () => {
+    const context = ['maximum', 'context length'].join(' ');
+    const tempDir = mkdtempSync(join(tmpdir(), 'relay-cc-classify-test-'));
+    const fakeClaude = join(tempDir, 'claude-fake.cjs');
+    const oldClaudeBin = process.env['CLAUDE_BIN'];
+    const events = [
+      { type: 'assistant', parent_tool_use_id: null, message: { model: 'claude-opus-5-5', content: [{ type: 'text', text: `复盘：昨天撞到 ${context}` }] } },
+      { type: 'assistant', parent_tool_use_id: 'toolu_sub', message: { model: 'claude-opus-5-5', content: [{ type: 'text', text: `子代理：${context}` }] } },
+    ].map((event) => `${JSON.stringify(event)}\n`).join('');
+    writeFileSync(fakeClaude, `#!/usr/bin/env node
+process.stdin.resume();
+process.stdout.write(${JSON.stringify(events)});
+setTimeout(() => process.exit(2), 50);
+`);
+    chmodSync(fakeClaude, 0o755);
+    try {
+      process.env['CLAUDE_BIN'] = fakeClaude;
+      const adapter = createCcBatchRuntimeAdapter();
+      const result = await adapter.run({ workspace: tempDir, prompt: 'night run', timeoutMs: 20_000 });
+      expect(result.exitCode).toBe(2);
+      expect(result.stdout).toContain(context);
+      expect(adapter.classifyFailure(result)).toBeNull();
+    } finally {
+      if (oldClaudeBin === undefined) delete process.env['CLAUDE_BIN'];
+      else process.env['CLAUDE_BIN'] = oldClaudeBin;
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('logs the timeout that terminates a run', async () => {
+    const { result, terminations } = await runFakeCc([], 15_000, 300);
+    expect(result.timedOut).toBe(true);
+    expect(terminations).toEqual([expect.objectContaining({ mechanism: 'timeout', timeoutMs: 300 })]);
   });
 });
 
@@ -736,6 +960,29 @@ process.exit(0);
 });
 
 describe('cc-interactive jsonl outcome extraction', () => {
+  it('reports CC\'s own limit notice as a failure, never a reply that quotes it', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'relay-runtime-jsonl-'));
+    const after = Date.parse('2026-04-25T00:00:00.000Z');
+    const notice = "You've hit your 5-hour limit · resets 5:40am (Asia/Taipei)";
+    const turn = (text: string, model: string) => JSON.stringify({ type: 'assistant', timestamp: '2026-04-25T00:00:02.000Z',
+      message: { role: 'assistant', model, stop_reason: model === '<synthetic>' ? 'stop_sequence' : 'end_turn',
+        content: [{ type: 'text', text }] } });
+    const quoted = join(dir, 'quoted.jsonl');
+    const reply = `The dashboard copy reads: ${notice}. The update is complete.`;
+    writeFileSync(quoted, `${turn(reply, 'claude-fable-latest')}\n`);
+    const ok = extractInteractiveRunOutcome(quoted, after);
+    expect(ok).toMatchObject({ terminal: true, finalText: reply, failureText: '' });
+    expect(createCcInteractiveBatchRuntimeAdapter().classifyFailure(makeResult('cc-interactive',
+      { exitCode: 1, stdout: ok.stdout, failureText: ok.failureText }))?.reason).not.toBe('quota');
+    const limited = join(dir, 'limited.jsonl');
+    writeFileSync(limited, `${turn(notice, '<synthetic>')}\n`);
+    const failed = extractInteractiveRunOutcome(limited, after);
+    expect(failed.failureText).toBe(notice);
+    expect(createCcInteractiveBatchRuntimeAdapter().classifyFailure(makeResult('cc-interactive',
+      { exitCode: 1, stdout: failed.stdout, failureText: failed.failureText }))?.reason).toBe('quota');
+    rmSync(dir, { recursive: true, force: true });
+  });
+
   it('does not treat a tool_use-only turn as terminal success', () => {
     const dir = mkdtempSync(join(tmpdir(), 'relay-runtime-jsonl-'));
     const jsonlPath = join(dir, 'session.jsonl');

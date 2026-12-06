@@ -161,9 +161,6 @@ final class MetricValueTests: XCTestCase {
     func testHostileNumbersRenderAsUnknownNotGarbage() {
         XCTAssertEqual(StatsFormat.percent(1e300), "未知")
         XCTAssertEqual(StatsFormat.compactCount(nil), "未知")
-        XCTAssertEqual(StatsFormat.duration(milliseconds: 1e300), "未知")
-        XCTAssertEqual(StatsFormat.duration(milliseconds: .infinity), "未知")
-        XCTAssertEqual(StatsFormat.duration(milliseconds: .nan), "未知")
         XCTAssertEqual(StatsFormat.percent(.nan), "未知")
     }
 

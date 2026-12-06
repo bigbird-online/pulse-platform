@@ -137,6 +137,40 @@ def mcp_instructions(python, script):
     return rule
 
 
+def _staged_tool(home, runtime, python, revision, required, what):
+    """The staged immutable release at `runtime` holds `required` and every ComputeCost file matches its inventory."""
+    import re
+
+    if (
+        not re.fullmatch(r"[0-9a-f]{40}", revision)
+        or runtime != home / ".local/share/pulse/stats/releases" / revision
+        or runtime.is_symlink()
+        or runtime.resolve() != runtime
+        or python != home / ".local/share/coevolution/python-env/bin/python"
+        or not python.is_file()
+    ):
+        raise ValueError("exact staged source and canonical Python required")
+    if (runtime / ".stats-source-revision").read_text().strip() != revision:
+        raise ValueError("staged source marker mismatch")
+    inventory = json.loads((runtime / ".stats-files.json").read_text())
+    files = {
+        name: hashed
+        for name, hashed in inventory.items()
+        if name.startswith("ComputeCost/")
+    }
+    if not required <= set(files):
+        raise ValueError(f"staged {what} is incomplete")
+    for name, hashed in files.items():
+        path = runtime / name
+        if (
+            ".." in Path(name).parts
+            or path.is_symlink()
+            or path.resolve() != path
+            or sha(path.read_bytes()) != hashed
+        ):
+            raise ValueError(f"staged {what} integrity differs")
+
+
 def install_mcp(
     home,
     runtime,
@@ -155,38 +189,10 @@ def install_mcp(
     import tomllib
 
     home, runtime, python = Path(home), Path(runtime), Path(python)
-    if (
-        not re.fullmatch(r"[0-9a-f]{40}", revision)
-        or runtime != home / ".local/share/pulse/stats/releases" / revision
-        or runtime.is_symlink()
-        or runtime.resolve() != runtime
-        or python != home / ".local/share/coevolution/python-env/bin/python"
-        or not python.is_file()
-    ):
-        raise ValueError("exact staged source and canonical Python required")
-    if (runtime / ".stats-source-revision").read_text().strip() != revision:
-        raise ValueError("staged source marker mismatch")
-    inventory = json.loads((runtime / ".stats-files.json").read_text())
-    files = {
-        name: hashed
-        for name, hashed in inventory.items()
-        if name.startswith("ComputeCost/")
-    }
-    required = {
+    _staged_tool(home, runtime, python, revision, {
         "ComputeCost/runtime/codex-mcp-request-purpose.py",
         "ComputeCost/pulse_compute_cost/mcp_request_purpose.py",
-    }
-    if not required <= set(files):
-        raise ValueError("staged native MCP tool is incomplete")
-    for name, hashed in files.items():
-        path = runtime / name
-        if (
-            ".." in Path(name).parts
-            or path.is_symlink()
-            or path.resolve() != path
-            or sha(path.read_bytes()) != hashed
-        ):
-            raise ValueError("staged native MCP tool integrity differs")
+    }, "native MCP tool")
     path = home / ".codex/config.toml"
     state = home / ".local/state/pulse/stats"
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -290,3 +296,254 @@ def install_mcp(
             "native_trust_changed": False,
             "production_ledger_changed": False,
         }
+
+
+NOTIFY_SCRIPT = "ComputeCost/runtime/codex-notify.py"
+# notify 入口装成的固定文件：不在任何发布目录里，Stats 换版、回退都不动它（运行中的 Codex 已读定这条路径）
+NOTIFY_ENTRY = ".local/share/pulse/codex-notify.py"
+
+
+def _notify_head(home, python):
+    """Our notify entry: the fixed file outside every release, so a Stats rollback never removes it."""
+    return [str(python), "-I", "-B", str(home / NOTIFY_ENTRY)]
+
+
+# Codex Computer Use（Sky）重写 notify 时，把原值整串写成 JSON 数组放进 `--previous-notify <JSON>`，每轮先自己跑、
+# 再把同一 JSON 转交给它（ownermac 上已核实）：记录器在这里面也照常运行。
+PREVIOUS_NOTIFY = "--previous-notify"
+
+
+def _wrapped_recorder(existing, head):
+    """(`--previous-notify` 的位置, 其中的程序列表)：别的程序把以记录器开头的原值包在里面时；否则 None。"""
+    for index in range(len(existing) - 1):
+        if existing[index] != PREVIOUS_NOTIFY:
+            continue
+        try:
+            inner = json.loads(existing[index + 1])
+        except ValueError:
+            continue
+        if isinstance(inner, list) and inner[:len(head)] == head:
+            return index, inner
+    return None
+
+
+def _line_value(line):
+    """The notify value one config line holds by itself, or None when the line alone does not parse."""
+    import tomllib
+
+    try:
+        return tomllib.loads(line).get("notify")
+    except tomllib.TOMLDecodeError:
+        return None
+
+
+def _notify_edit(raw, decide):
+    """`raw` with only its top-level `notify` setting replaced by `decide(existing)` (None removes it).
+
+    The setting must be absent or a program list; when its parsed value already is the wanted one, `raw` comes back
+    untouched. Otherwise it must be absent or one single-line `notify = [...]` before the first table; every other
+    byte and setting is kept. Raises ValueError when the setting has another shape or the edit would touch anything
+    else.
+    """
+    import re
+    import tomllib
+
+    before = tomllib.loads(raw.decode())
+    existing = before.get("notify")
+    if existing is not None and (not isinstance(existing, list) or not existing
+                                 or any(not isinstance(item, str) for item in existing)):
+        raise ValueError("existing native notify is not a program list")
+    desired = decide(existing)
+    if desired == existing:
+        return raw                                   # 值已对：原字节不动（空白、行内注释照留）
+    lines = raw.decode().splitlines(keepends=True)
+    top = next((i for i, line in enumerate(lines) if line.lstrip().startswith("[")), len(lines))
+    slots = [i for i in range(top) if re.match(r"\s*notify\s*=", lines[i])]
+    if existing is not None and (len(slots) != 1 or _line_value(lines[slots[0]]) != existing):
+        raise ValueError("existing native notify is not one single-line setting")
+    line = [] if desired is None else ["notify = " + json.dumps(desired, ensure_ascii=False) + "\n"]
+    if slots:
+        lines[slots[0]:slots[0] + 1] = line
+    else:
+        lines[0:0] = line
+    after = "".join(lines).encode()
+    parsed = tomllib.loads(after.decode())
+    if parsed.pop("notify", None) != desired:
+        raise ValueError("native notify readback differs")
+    before.pop("notify", None)
+    if parsed != before:
+        raise ValueError("native notify installation would alter another setting")
+    return after
+
+
+def _codex_pids(uid=None):
+    """Process ids of this account's running Codex (CLI, exec, app-server; the desktop app runs one as well)."""
+    import subprocess
+
+    result = subprocess.run(["/usr/bin/pgrep", "-u", str(os.getuid() if uid is None else uid), "-x", "codex"],
+                            capture_output=True, text=True, timeout=10)
+    if result.returncode not in (0, 1):
+        raise RuntimeError("cannot tell whether Codex is running; not rewriting native config")
+    return sorted(int(pid) for pid in result.stdout.split())
+
+
+def _publish_claimed(path, reviewed, decide):
+    """Claim config.toml by renaming it away, edit the held bytes, publish with a no-clobber link.
+
+    The rename is atomic, so the held file is exactly what was live at that instant and no earlier write is lost.
+    The publish is `os.link`, which fails if anyone created config.toml while we held it: their file stays and
+    ours is dropped. Any failure before publishing puts the held file back the same no-clobber way; if a file is
+    already there it is kept and the held copy stays at its claim path, named in the error. Nothing is overwritten.
+    Returns the published bytes.
+    """
+    import tomllib
+
+    held = path.with_name(f"{path.name}.pulse-install-{os.getpid()}")
+    if os.path.lexists(held):
+        raise ValueError(f"an earlier installation claim is still at {held}")
+    os.rename(path, held)
+    temp = None
+    try:
+        if held.is_symlink():
+            raise ValueError("indirect native configuration path")
+        raw = held.read_bytes()
+        # 审过的是 notify 这一项：认领到的字节若与审过的不同（别的写者在读与认领之间写过），notify 的值须没变
+        if raw != reviewed and tomllib.loads(raw.decode()).get("notify") != tomllib.loads(reviewed.decode()).get("notify"):
+            raise ValueError("native notify config changed after review")
+        after = _notify_edit(raw, decide)
+        fd, temp = tempfile.mkstemp(prefix=".request-purpose-", dir=path.parent)
+        with os.fdopen(fd, "wb") as out:
+            os.fchmod(out.fileno(), held.stat().st_mode & 0o777)
+            out.write(after); out.flush(); os.fsync(out.fileno())
+    except BaseException as exc:
+        if temp is not None:
+            Path(temp).unlink(missing_ok=True)
+        try:
+            os.link(held, path)
+        except FileExistsError:
+            raise RuntimeError(f"another writer created config.toml during installation; its file is kept and the "
+                               f"claimed copy stays at {held}") from exc
+        held.unlink()
+        raise
+    try:
+        os.link(temp, path)
+    except FileExistsError:
+        Path(temp).unlink(missing_ok=True)
+        held.unlink()
+        raise RuntimeError("another writer replaced config.toml during installation; its file is kept, notify was "
+                           "not installed: retry when Codex is idle") from None
+    Path(temp).unlink()
+    held.unlink()
+    return after
+
+
+def _rewrite_notify(home, expected_config_sha256, decide):
+    """Replace only the top-level `notify` setting of ~/.codex/config.toml, once, while Codex is not running.
+
+    Codex rewrites the whole file (model, trust, features) with no lock we can share, and no config layer that
+    could carry notify is writable without root, so this file is the one place to edit. A file whose parsed
+    `notify` already is the wanted value is left alone (no digest or process check). Otherwise the read must match
+    the reviewed hash and no Codex process of this account may run (refuse; the caller retries when idle). The
+    write itself is arbitrated by the file system (_publish_claimed): rename-away claim, no-clobber link publish,
+    so a writer that slips in is never overwritten. A Codex that started meanwhile is only reported
+    (`codex_started_during_install`), never repaired.
+    """
+    import tomllib
+
+    path = home / ".codex/config.toml"
+    state = home / ".local/state/pulse/stats"
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock = state / ".request-purpose-install.lock"
+    if lock.is_symlink():
+        raise ValueError("unsafe installation lock")
+    with lock.open("a+b") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        original = _bytes(path)
+        if original is None:
+            raise ValueError("native notify config is missing")
+        if _notify_edit(original, decide) == original:
+            return {"changed": False, "notify": tomllib.loads(original.decode()).get("notify"),
+                    "configuration_sha256": sha(original)}
+        if sha(original) != expected_config_sha256:
+            raise ValueError("native notify config changed after review")
+        if _codex_pids():
+            raise RuntimeError("Codex is running and rewrites config.toml; retry when no Codex process of this "
+                               "account runs (quit the Codex app and sessions)")
+        after = _publish_claimed(path, original, decide)
+        # 只报告：期间启动的 Codex 之后可能按旧内容整份重写，调用方据此复查 notify，这里不修补
+        return {"changed": True, "notify": tomllib.loads(after.decode()).get("notify"),
+                "configuration_sha256": sha(after), "codex_started_during_install": _codex_pids()}
+
+
+def install_notify(home, runtime, python, revision, *, expected_config_sha256):
+    """Put the session-parent recorder in front of Codex's `notify` program (ComputeCost session_parent).
+
+    An existing notify program keeps running after it (`--then <program…>`, same payload). Accept a staged
+    immutable release selected as current. The setting names the fixed entry file NOTIFY_ENTRY, copied here
+    from that release: a running Codex keeps the argv it read at start, so the entry must outlive any Stats
+    rollback; it reads the recorder from the selected release and still runs the previous program when the
+    recorder is missing or fails. Do not change hooks, trust, MCP servers, the source registry or usage.
+    """
+    home, runtime, python = Path(home), Path(runtime), Path(python)
+    _staged_tool(home, runtime, python, revision, {
+        NOTIFY_SCRIPT, "ComputeCost/pulse_compute_cost/session_parent.py",
+    }, "notify recorder")
+    selector = home / ".local/share/pulse/stats/current"
+    if not selector.is_symlink() or selector.resolve() != runtime:
+        raise ValueError("staged release must be the selected runtime")
+    head = _notify_head(home, python)
+    entry = home / NOTIFY_ENTRY
+    if entry.is_symlink() or (entry.exists() and entry.resolve() != entry):
+        raise ValueError("unsafe native notify entry path")
+    source = (runtime / NOTIFY_SCRIPT).read_bytes()
+    entry_changed = _bytes(entry) != source
+    if entry_changed:
+        _atomic(entry, source, 0o600)
+    if _bytes(entry) != source:
+        raise RuntimeError("native notify entry readback differs")
+
+    def decide(existing):
+        if existing is None:
+            return head
+        if existing[:len(head)] == head:
+            return existing
+        wrapped = _wrapped_recorder(existing, head)
+        if wrapped is not None:
+            # 已装上，不重装、不再包一层。原值里记录器之后若接的正是外层这个程序（`--then` 后与 `--previous-notify`
+            # 之前的参数逐项相同），它每轮会跑两次：外层自己跑一次，记录器再调一次。去掉里面这一次，外层照常转交记录器
+            index, inner = wrapped
+            if inner == [*head, "--then", *existing[:index]]:
+                return [*existing[:index], PREVIOUS_NOTIFY, json.dumps(head, ensure_ascii=False),
+                        *existing[index + 2:]]
+            return existing
+        if any(Path(item).name == "codex-notify.py" for item in existing):
+            raise ValueError("native notify recorder is already configured differently")
+        return [*head, "--then", *existing]
+    return {"status": "configured_pending_native_invocation", "source_revision": revision,
+            "entry": str(entry), "entry_changed": entry_changed,
+            **_rewrite_notify(home, expected_config_sha256, decide)}
+
+
+def uninstall_notify(home, python, *, expected_config_sha256):
+    """Rollback: restore the notify program that ran before the recorder (or none).
+
+    The entry file stays: Codex processes started before this still run it, and it still hands over to the
+    previous program."""
+    home, python = Path(home), Path(python)
+    head = _notify_head(home, python)
+
+    def decide(existing):
+        wrapped = _wrapped_recorder(existing, head) if existing is not None else None
+        if wrapped is not None:
+            # 记录器包在别的程序的 `--previous-notify` 里：换回记录器之后的原程序；没有、或正是外层自己，就去掉这一对参数
+            index, inner = wrapped
+            if inner[len(head):len(head) + 1] not in ([], ["--then"]):
+                raise ValueError("native notify recorder is not configured here")
+            rest, outer = inner[len(head) + 1:], existing[:index]
+            if not rest or rest == outer:
+                return [*outer, *existing[index + 2:]] or None
+            return [*outer, PREVIOUS_NOTIFY, json.dumps(rest, ensure_ascii=False), *existing[index + 2:]]
+        if existing is None or existing[:len(head)] != head or existing[len(head):len(head) + 1] not in ([], ["--then"]):
+            raise ValueError("native notify recorder is not configured here")
+        return existing[len(head) + 1:] or None
+    return {"status": "removed", **_rewrite_notify(home, expected_config_sha256, decide)}

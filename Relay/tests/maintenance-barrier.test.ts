@@ -27,6 +27,28 @@ function adapter(id: 'cc' | 'pi'): ConversationRuntimeAdapter {
 }
 
 describe('maintenance barrier', () => {
+  it('rebuilds legacy replay records after their receipt when a second shutdown has closed the sink', async () => {
+    const session:PersistedSession={poolKey:'u:a',agentId:'a',sessionId:'old',status:'active',lastActivity:1,turnCount:0,maxTurns:100,
+      pendingMaintenanceTurns:[50,51].map(seq=>({seq,queuedAt:seq,message:{type:'human',content:`old-${seq}`}}))};
+    const state={getSession:()=>session,getAllSessions:()=>({'u:a':session}),
+      updateSession:(_key:string,patch:Partial<PersistedSession>)=>{Object.assign(session,patch);},flush:vi.fn()};
+    const barrier=createMaintenanceBarrier();
+    barrier.close(turn=>{persistQueuedTurns(state,[turn],Date.now());});
+    await replayPendingTurns(state,'u:a',(message,submit)=>barrier.admit('u:a','cc',message,
+      {seq:submit.seq!,owned:true,resume:true,accepted:()=>submit.onAccepted?.()}).then(()=>{}));
+    expect(session.pendingMaintenanceTurns?.map(turn=>[turn.seq,turn.message.content])).toEqual([[50,'old-50'],[51,'old-51']]);
+    expect(barrier.status().queued).toEqual([]);
+  });
+
+  it('keeps the legacy sink sole copy if writing fails after an upstream receipt',async()=>{
+    const barrier=createMaintenanceBarrier(),receipt=vi.fn(),saved:string[]=[];
+    barrier.close(()=>{throw new Error('sink write failed');});
+    await expect(barrier.admit('u:a','cc',{type:'human',content:'old-50'},{seq:50,owned:true,accepted:receipt})).rejects.toThrow('sink write failed');
+    expect(receipt).toHaveBeenCalledOnce();expect(barrier.status().unsecured).toBe(1);
+    barrier.close(turn=>{saved.push(`${turn.seq}:${turn.message.content}`);});
+    expect(saved).toEqual(['50:old-50']);expect(receipt).toHaveBeenCalledOnce();expect(barrier.status().unsecured).toBeUndefined();
+  });
+
   it('queues a new Pi turn while held and dispatches it on release, never dropping it', async () => {
     const barrier = createMaintenanceBarrier();
     const pi = adapter('pi');
@@ -188,11 +210,12 @@ describe('maintenance barrier', () => {
     let acceptFirst!: () => void;
     const replay = replayPendingTurns(state, 'owner:pulse', async (message, submit) => {
       sent.push({ content: message.content, seq: submit.seq });
-      if (sent.length === 1) acceptFirst = () => submit.onAccepted?.(); else submit.onAccepted?.();
+      if (sent.length === 1) await new Promise<void>(resolve => { acceptFirst = () => { submit.onAccepted?.(); resolve(); }; });
+      else submit.onAccepted?.();
     });
-    await vi.waitFor(() => expect(sent).toHaveLength(2));
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
     // Each record got its own number, saved with it.
-    expect(sessions['owner:pulse']!.pendingMaintenanceTurns!.map(turn => turn.message.content)).toEqual(['first']);
+    expect(sessions['owner:pulse']!.pendingMaintenanceTurns!.map(turn => turn.message.content)).toEqual(['first', 'second']);
     acceptFirst();
     await replay;
     expect(sent.map(turn => turn.content)).toEqual(['first', 'second']);

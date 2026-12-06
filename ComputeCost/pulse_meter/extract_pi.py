@@ -8,7 +8,7 @@ from pulse_compute_cost.receipts import reference
 
 from .extract_cc import count
 from . import turns
-from .store import utc_text
+from .store import claim_wi, utc_text
 
 TOKEN_MAP = (("input_uncached", "input"), ("cache_read", "cacheRead"), ("cache_write", "cacheWrite"),
              ("output", "output"))
@@ -112,7 +112,7 @@ class Extractor:
             if isinstance(block, dict) and block.get("type") == "toolCall" and block.get("name") == "declare_session_wi" \
                     and isinstance(block.get("id"), str):
                 args = block.get("arguments") if isinstance(block.get("arguments"), dict) else {}
-                wi = args.get("wi") if isinstance(args.get("wi"), str) and args.get("wi") else "invalid"
+                wi = claim_wi(args.get("wi"))
                 claim = {"node": self.ctx.node, "runtime": "pi", "claim_id": block["id"], "scope": "turn",
                          "session_ref": self._ref(), "turn_id": self.turn, "agent_id": "", "wi": wi,
                          "status": "pending",

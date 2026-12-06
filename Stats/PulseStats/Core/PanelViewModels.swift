@@ -17,14 +17,190 @@ struct Concern: Equatable, Identifiable, Sendable {
 
 // MARK: - Relay
 
-/// One agy quota group (e.g. Gemini Models): weekly and, when the group has
-/// one, 5-hour remaining share with their reset times. Argon has no 5-hour window.
+/// One window of a subscription quota as the dashboard states it.
+enum QuotaFigure: Equatable, Sendable {
+    case used(Double)
+    /// A window reported as remaining share; spent only when exactly 0 remains.
+    case remaining(Double)
+    /// No current reading.
+    case unknown
+    /// A reading exists but is too old to count as current.
+    case stale
+    /// The subscription has no such window, or the provider suspended it: "—", unlike 未知.
+    case notApplicable
+
+    init(_ used: Double?) { self = used.map(QuotaFigure.used) ?? .unknown }
+
+    var text: String {
+        switch self {
+        case let .used(value): return StatsFormat.usedPercent(value)
+        case let .remaining(value): return StatsFormat.usedPercentOfRemaining(value)
+        case .unknown: return "未知"
+        case .stale: return "待更新"
+        case .notApplicable: return "—"
+        }
+    }
+
+    /// The one wording every subscription row uses: used percent of the weekly and 5-hour windows.
+    static func summary(weekly: QuotaFigure, fiveHour: QuotaFigure) -> String {
+        "周 / 5 小时配额：" + weekly.text + " / " + fiveHour.text
+    }
+}
+
+/// One rule for whether a quota window reading counts as current. Twin of
+/// `pulse_stats/quota_window.py`; both suites assert the same table,
+/// `exporter/tests/fixtures/quota-window-cases.json`.
+enum QuotaWindowRule {
+    /// A JSON value as the rule sees it: a finite number, something else, or nothing.
+    enum Raw: Equatable, Sendable {
+        case missing
+        case number(Double)
+        case other
+
+        init(_ value: MetricValue?) {
+            switch value {
+            case nil, .some(.null): self = .missing
+            case let .some(.number(number)): self = number.isFinite ? .number(number) : .other
+            default: self = .other
+            }
+        }
+
+        init(_ scalar: MetricScalar?) {
+            switch scalar {
+            case nil, .some(.null): self = .missing
+            case let .some(.number(number)): self = number.isFinite ? .number(number) : .other
+            default: self = .other
+            }
+        }
+    }
+
+    /// The published `disabled` flag: only the boolean true suspends a window.
+    enum Flag: Equatable, Sendable {
+        case missing, isTrue, isFalse, other
+
+        init(_ scalar: MetricScalar?) {
+            switch scalar {
+            case nil, .some(.null): self = .missing
+            case .some(.boolean(true)): self = .isTrue
+            case .some(.boolean(false)): self = .isFalse
+            default: self = .other
+            }
+        }
+    }
+
+    /// When the reading was taken: absent, unparseable, or a time.
+    enum Observed: Equatable, Sendable {
+        case missing, invalid
+        case at(Date)
+
+        init(_ date: Date?) { self = date.map(Observed.at) ?? .missing }
+    }
+
+    enum State: String, Equatable, Sendable {
+        case current, unknown, stale
+        case notApplicable = "not_applicable"
+    }
+
+    struct Verdict: Equatable, Sendable {
+        let state: State
+        /// Stable reason code; nil only when current.
+        let reason: String?
+    }
+
+    static let futureTolerance: TimeInterval = 60
+    static let periodStartTolerance: TimeInterval = 60
+    static let week: TimeInterval = 7 * 24 * 3600
+    static let fiveHours: TimeInterval = 5 * 3600
+    static let maxResetAhead: TimeInterval = 8 * 24 * 3600
+
+    static func judge(now: Date, value: Raw, status: String = "available", reason: String? = nil,
+                      observed: Observed, resetsAt: Raw = .missing, periodStart: Raw = .missing,
+                      windowSeconds: TimeInterval? = nil, maxAgeSeconds: TimeInterval? = nil,
+                      scaleTop: Double = 100, disabled: Flag = .missing, applicable: Bool = true) -> Verdict {
+        func unknown(_ code: String) -> Verdict { Verdict(state: .unknown, reason: code) }
+        guard applicable else { return Verdict(state: .notApplicable, reason: "window_not_applicable") }
+        switch disabled {
+        case .isTrue: return Verdict(state: .notApplicable, reason: "window_disabled")
+        case .other: return unknown("invalid_quota_window")
+        case .missing, .isFalse: break
+        }
+        guard status == "available", value != .missing else {
+            // The publisher already judged the reading expired; it stays 待更新, not unknown.
+            if reason == "quota_reading_stale" { return Verdict(state: .stale, reason: "quota_reading_stale") }
+            return unknown(reason ?? "quota_source_unavailable")
+        }
+        guard case let .number(figure) = value, (0...scaleTop).contains(figure) else { return unknown("invalid_quota_value") }
+        let seen: Date
+        switch observed {
+        case .missing: return unknown("quota_time_missing")
+        case .invalid: return unknown("invalid_quota_time")
+        case let .at(date): seen = date
+        }
+        let current = now.timeIntervalSince1970, time = seen.timeIntervalSince1970
+        guard time <= current + futureTolerance else { return unknown("quota_from_future") }
+        switch resetsAt {
+        case .other: return unknown("invalid_quota_window")
+        case let .number(reset):
+            guard reset > 0, reset <= current + maxResetAhead else { return unknown("invalid_quota_window") }
+            guard reset > current else { return unknown("quota_window_elapsed") }
+            switch periodStart {
+            case .other: return unknown("invalid_quota_window")
+            case let .number(start):
+                guard start > 0 else { return unknown("invalid_quota_window") }
+                guard time >= start - periodStartTolerance else { return unknown("quota_outside_current_window") }
+            case .missing:
+                if let windowSeconds, time <= reset - windowSeconds { return unknown("quota_outside_current_window") }
+            }
+        case .missing:
+            if let windowSeconds, current - time >= windowSeconds { return unknown("quota_window_elapsed") }
+        }
+        if let maxAgeSeconds, current - time >= maxAgeSeconds { return Verdict(state: .stale, reason: "quota_reading_stale") }
+        return Verdict(state: .current, reason: nil)
+    }
+}
+
+/// One Antigravity quota group (e.g. Gemini Models): weekly and, when the group
+/// has one, 5-hour remaining share with their reset times. Argon has no 5-hour
+/// window; a group whose weekly limit is spent has its 5-hour window disabled.
+/// A bucket never used yet is full with no reset time.
 struct AgyQuotaGroup: Equatable, Sendable {
     let name: String
     let weeklyRemainingPercent: Double?
     let weeklyResetsAt: Date?
     let fiveHourRemainingPercent: Double?
     let fiveHourResetsAt: Date?
+    var fiveHourDisabled = false
+
+    /// Short provider wording for the row label; unknown groups keep their own name.
+    var shortName: String {
+        ["Gemini Models": "Gemini", "Claude and GPT models": "Claude/GPT", "Gemini 4 Argon": "Argon"][name] ?? name
+    }
+
+    /// The group the menu bar AGY slot reads. `agy -p /quota` gives groups no id, only this display name.
+    static let menuGroupName = "Gemini Models"
+
+    /// Groups the provider offers without a 5-hour window.
+    static let withoutFiveHourWindow: Set<String> = ["Gemini 4 Argon"]
+
+    var weekly: QuotaFigure { weeklyRemainingPercent.map(QuotaFigure.remaining) ?? .unknown }
+    /// — when the group has no such window or it is disabled; 未知 when a window exists but has no reading.
+    var fiveHour: QuotaFigure {
+        if let remaining = fiveHourRemainingPercent { return .remaining(remaining) }
+        return fiveHourDisabled || Self.withoutFiveHourWindow.contains(name) ? .notApplicable : .unknown
+    }
+    var summary: String { QuotaFigure.summary(weekly: weekly, fiveHour: fiveHour) }
+
+    /// Reset time of a window: 未开始 for a bucket never used yet (a reading with no reset), 未知 without a reading.
+    static func resetText(_ reset: Date?, remaining: Double?) -> String {
+        reset.map(StatsFormat.beijingMinute) ?? (remaining == nil ? "未知" : "未开始")
+    }
+    var weeklyResetText: String { Self.resetText(weeklyResetsAt, remaining: weeklyRemainingPercent) }
+    var fiveHourResetText: String { Self.resetText(fiveHourResetsAt, remaining: fiveHourRemainingPercent) }
+
+    /// The scarcer current window decides the lamp.
+    var lamp: StatusLamp {
+        LampRules.quota(usedPercent: [weeklyRemainingPercent, fiveHourRemainingPercent].compactMap { $0 }.min().map { 100 - $0 })
+    }
 }
 
 /// Everything the ⚡ menu bar item and its panel render.
@@ -37,11 +213,18 @@ struct RelayViewModel: Equatable, Sendable {
     let ccUsedPercent: Double?
     let ccResetsAt: Date?
     let ccQuotaObservedAt: Date?
-    /// Rolling 5-hour reading; shown only while the observation lies inside the last 5 hours.
+    /// 5-hour reading, shown only inside its current window (see `fiveHourWindow`).
     let ccFiveHourUsedPercent: Double?
+    let ccFiveHourResetsAt: Date?
+    /// Why the 5-hour figure is missing; nil while it is shown.
+    let ccFiveHourReason: String?
     let codexUsedPercent: Double?
     let codexResetsAt: Date?
     let codexQuotaObservedAt: Date?
+    /// 5-hour reading, under the same rule as CC's.
+    let codexFiveHourUsedPercent: Double?
+    let codexFiveHourResetsAt: Date?
+    let codexFiveHourReason: String?
     /// Grok account weekly pool. Not per-bot cost and never in a cost total.
     let grokUsedPercent: Double?
     let grokResetsAt: Date?
@@ -56,6 +239,8 @@ struct RelayViewModel: Equatable, Sendable {
     /// When the shown reading, or the failed read behind the reason, happened.
     let agyQuotaObservedAt: Date?
     let agyQuotaReason: String?
+    /// The only reading is past its one-hour validity: 待更新, not 未知.
+    let agyQuotaStale: Bool
 
     let inputTokens: Int?
     let inputTokensUncached: Int?
@@ -93,73 +278,67 @@ struct RelayViewModel: Equatable, Sendable {
         ccIdle = metrics.int(MetricID.ccIdle)
         ccRateLimited = metrics.bool(MetricID.ccRateLimited)
         botsOnline = metrics.int(MetricID.botsOnline)
+        // Every window is judged by QuotaWindowRule, the same rule as the query.
         // Relay records CC quota only on a real CC turn, so the reading is the
-        // latest observation inside the current weekly window: shown while the
-        // window has not reset and the observation lies inside it.
-        let ccObserved = metrics.rawMetric(MetricID.ccUsedPercent)?.observedAt
-        let ccFresh = now.map { time in
-            guard let ccObserved, let reset = metrics.ccResetsAt else { return false }
-            return ccObserved <= time.addingTimeInterval(60) && reset > time
-                && ccObserved > reset.addingTimeInterval(-7 * 24 * 3600)
-        } ?? true
-        ccUsedPercent = ccFresh ? metrics.double(MetricID.ccUsedPercent) : nil
-        ccResetsAt = ccFresh ? metrics.ccResetsAt : nil
-        ccQuotaObservedAt = ccFresh ? ccObserved : nil
-        let fiveHourObserved = metrics.rawMetric(MetricID.ccFiveHourUsedPercent)?.observedAt
-        let fiveHourFresh = now.map { time in
-            guard let fiveHourObserved else { return false }
-            return fiveHourObserved <= time.addingTimeInterval(60) && time.timeIntervalSince(fiveHourObserved) < 300 * 60
-        } ?? true
-        ccFiveHourUsedPercent = fiveHourFresh ? metrics.double(MetricID.ccFiveHourUsedPercent) : nil
-        // 导出器给出无观测时间的 unknown 时，原因由导出器决定；只有确有读数但已过窗口才改写。
-        let ccRawReason = metrics.rawMetric(MetricID.ccUsedPercent)?.reason
-        ccQuotaReason = Self.ccQuotaReasonText(
-            ccFresh ? ccRawReason : ccObserved == nil ? ccRawReason ?? "quota_window_elapsed" : "quota_window_elapsed")
-        // The cost publisher reads Codex quota on its own schedule, so the
-        // reading is the latest account observation inside the current weekly
-        // window, under the same rule as CC above.
-        let quotaObserved = metrics.rawMetric(MetricID.codexUsedPercent)?.observedAt
-        let quotaFresh = now.map { time in
-            guard let quotaObserved, let reset = metrics.codexResetsAt else { return false }
-            return quotaObserved <= time.addingTimeInterval(60) && reset > time
-                && quotaObserved > reset.addingTimeInterval(-7 * 24 * 3600)
-        } ?? true
-        codexUsedPercent = quotaFresh ? metrics.double(MetricID.codexUsedPercent) : nil
-        codexResetsAt = quotaFresh ? metrics.codexResetsAt : nil
-        codexQuotaObservedAt = quotaFresh ? quotaObserved : nil
-        // Same window rule for Grok; its period start comes from the service.
+        // latest observation inside the current weekly window.
+        let ccWeekly = Self.verdict(metrics, MetricID.ccUsedPercent, resets: MetricID.ccResetsAt,
+                                    window: QuotaWindowRule.week, at: now)
+        let ccShown = ccWeekly.state == .current
+        ccUsedPercent = ccShown ? metrics.double(MetricID.ccUsedPercent) : nil
+        ccResetsAt = ccShown ? metrics.ccResetsAt : nil
+        ccQuotaObservedAt = ccShown ? metrics.rawMetric(MetricID.ccUsedPercent)?.observedAt : nil
+        ccQuotaReason = Self.ccQuotaReasonText(ccWeekly.reason)
+        let ccFive = Self.verdict(metrics, MetricID.ccFiveHourUsedPercent, resets: MetricID.ccFiveHourResetsAt,
+                                  window: QuotaWindowRule.fiveHours, at: now)
+        ccFiveHourUsedPercent = ccFive.state == .current ? metrics.double(MetricID.ccFiveHourUsedPercent) : nil
+        ccFiveHourResetsAt = ccFive.state == .current ? Self.date(metrics, MetricID.ccFiveHourResetsAt) : nil
+        ccFiveHourReason = Self.fiveHourReasonText(ccFive.reason)
+        // The cost publisher reads Codex quota on its own schedule, under the same rule.
+        let codexWeekly = Self.verdict(metrics, MetricID.codexUsedPercent, resets: MetricID.codexResetsAt,
+                                       window: QuotaWindowRule.week, at: now)
+        let codexShown = codexWeekly.state == .current
+        codexUsedPercent = codexShown ? metrics.double(MetricID.codexUsedPercent) : nil
+        codexResetsAt = codexShown ? metrics.codexResetsAt : nil
+        codexQuotaObservedAt = codexShown ? metrics.rawMetric(MetricID.codexUsedPercent)?.observedAt : nil
+        let codexFive = Self.verdict(metrics, MetricID.codexFiveHourUsedPercent, resets: MetricID.codexFiveHourResetsAt,
+                                     window: QuotaWindowRule.fiveHours, at: now)
+        codexFiveHourUsedPercent = codexFive.state == .current ? metrics.double(MetricID.codexFiveHourUsedPercent) : nil
+        codexFiveHourResetsAt = codexFive.state == .current ? Self.date(metrics, MetricID.codexFiveHourResetsAt) : nil
+        codexFiveHourReason = Self.fiveHourReasonText(codexFive.reason)
+        // Grok's period start comes from the service; an account without a
+        // personal weekly quota has no such window.
         let grokRaw = metrics.rawMetric(MetricID.grokUsedPercent)
-        let grokObserved = grokRaw?.observedAt
-        let grokFresh = now.map { time in
-            guard let grokObserved, let reset = metrics.grokResetsAt,
-                  let start = metrics.grokPeriodStart else { return false }
-            return grokObserved <= time.addingTimeInterval(60) && reset > time
-                && grokObserved >= start.addingTimeInterval(-60)
-        } ?? true
-        grokUsedPercent = grokFresh ? metrics.double(MetricID.grokUsedPercent) : nil
+        let grok = Self.verdict(metrics, MetricID.grokUsedPercent, resets: MetricID.grokResetsAt,
+                                periodStart: MetricID.grokPeriodStart, window: QuotaWindowRule.week,
+                                applicable: !Self.grokNotApplicable.contains(grokRaw?.reason ?? ""), at: now)
+        grokUsedPercent = grok.state == .current ? metrics.double(MetricID.grokUsedPercent) : nil
         grokResetsAt = grokUsedPercent == nil ? nil : metrics.grokResetsAt
-        let grokCode = grokUsedPercent != nil ? nil
-            : grokRaw?.status == .available ? "quota_window_elapsed"
-            : grokRaw?.reason ?? "quota_source_unavailable"
+        grokQuotaNotApplicable = grok.state == .notApplicable
         // A failed read keeps its own time; an expired reading shows none.
-        grokQuotaObservedAt = grokUsedPercent != nil || grokRaw?.status != .available ? grokObserved : nil
+        grokQuotaObservedAt = grokUsedPercent != nil || grokRaw?.status != .available ? grokRaw?.observedAt : nil
         grokPlanLabel = metrics.metric(MetricID.grokPlanLabel)?.value.text
-        grokQuotaNotApplicable = Self.grokNotApplicable.contains(grokCode ?? "")
-        grokQuotaReason = Self.grokQuotaReasonText(grokCode)
-        // agy is read every publication cycle; a reading older than an hour,
-        // or a bucket past its reset, is not shown as current.
+        grokQuotaReason = Self.grokQuotaReasonText(grokQuotaNotApplicable ? grokRaw?.reason : grok.reason)
+        // agy is read every publication cycle. The reading as a whole is judged
+        // first (missing or future time is unknown, past one hour is stale),
+        // then each bucket under the same rule.
         let agyRaw = metrics.rawMetric(MetricID.agyQuota)
-        let agyFresh = now.map { time in
-            guard let observed = agyRaw?.observedAt else { return false }
-            return observed <= time.addingTimeInterval(60) && time.timeIntervalSince(observed) < 3600
-        } ?? true
-        let agyGroups = agyFresh ? Self.agyGroups(metrics.rows(MetricID.agyQuota), at: now) : nil
-        agyQuotaGroups = agyGroups
-        let agyCode = agyGroups != nil ? nil
-            : agyRaw?.status == .available ? (agyFresh ? "quota_window_elapsed" : "quota_reading_stale")
-            : agyRaw?.reason ?? "quota_source_unavailable"
-        agyQuotaObservedAt = agyGroups != nil || agyRaw?.status != .available ? agyRaw?.observedAt : nil
+        let agyRows = metrics.rows(MetricID.agyQuota)
+        // "Available" without bucket rows is a broken reading, as in the query.
+        let agyBroken = agyRaw?.status == .available && agyRows == nil
+        let agyReading = now.map { time in
+            QuotaWindowRule.judge(now: time, value: agyRows == nil ? .missing : .number(0),
+                                  status: agyBroken ? "unknown" : agyRaw?.status.rawValue ?? "unknown",
+                                  reason: agyBroken ? "invalid_quota_window" : agyRaw?.reason,
+                                  observed: agyRaw?.observed ?? .missing, maxAgeSeconds: 3600, scaleTop: 1)
+        } ?? QuotaWindowRule.Verdict(state: agyRows == nil ? .unknown : .current,
+                                     reason: agyRows == nil ? agyRaw?.reason ?? "quota_source_unavailable" : nil)
+        let agyGroups = agyReading.state == .current
+            ? Self.agyGroups(agyRows, observed: agyRaw?.observedAt, at: now) : (groups: nil, code: agyReading.reason)
+        agyQuotaGroups = agyGroups.groups
+        let agyCode = agyGroups.groups != nil ? nil : agyGroups.code
+        agyQuotaObservedAt = agyGroups.groups != nil || agyRaw?.status != .available ? agyRaw?.observedAt : nil
         agyQuotaReason = Self.agyQuotaReasonText(agyCode)
+        agyQuotaStale = agyReading.state == .stale
         let usageObserved = metrics.rawMetric("usage.today.source_note")?.observedAt
         let usageFresh = now.map { time in
             guard let usageObserved else { return false }
@@ -199,31 +378,74 @@ struct RelayViewModel: Equatable, Sendable {
 
         usageSourceNote = usageFresh ? metrics.rawMetric("usage.today.source_note")?.reason : "当前日期的用量查询尚未更新"
         agentUsageStatus = usageFresh ? metrics.rawMetric(MetricID.byAgent)?.status : .unknown
-        let codexRawReason = metrics.rawMetric(MetricID.codexUsedPercent)?.reason
-        codexQuotaReason = Self.codexQuotaReasonText(
-            quotaFresh ? codexRawReason
-                : quotaObserved == nil ? codexRawReason ?? "quota_source_unavailable" : "quota_window_elapsed")
+        codexQuotaReason = Self.codexQuotaReasonText(codexWeekly.reason)
         self.hasSnapshot = hasSnapshot
+    }
+
+    /// One window of a snapshot metric under `QuotaWindowRule`. Without a clock
+    /// (legacy callers) every published figure counts.
+    static func verdict(_ metrics: SnapshotMetrics, _ id: String, resets: String?, periodStart: String? = nil,
+                        window: TimeInterval?, maxAge: TimeInterval? = nil, applicable: Bool = true,
+                        at now: Date?) -> QuotaWindowRule.Verdict {
+        let raw = metrics.rawMetric(id)
+        guard let now else {
+            if !applicable { return QuotaWindowRule.Verdict(state: .notApplicable, reason: "window_not_applicable") }
+            return metrics.double(id) != nil ? QuotaWindowRule.Verdict(state: .current, reason: nil)
+                : QuotaWindowRule.Verdict(state: .unknown, reason: raw?.reason ?? "quota_source_unavailable")
+        }
+        return QuotaWindowRule.judge(
+            now: now, value: .init(raw?.value), status: raw?.status.rawValue ?? "unknown", reason: raw?.reason,
+            observed: raw?.observed ?? .missing, resetsAt: resets.map { .init(metrics.rawMetric($0)?.value) } ?? .missing,
+            periodStart: periodStart.map { .init(metrics.rawMetric($0)?.value) } ?? .missing,
+            windowSeconds: window, maxAgeSeconds: maxAge, applicable: applicable)
+    }
+
+    private static func date(_ metrics: SnapshotMetrics, _ id: String) -> Date? {
+        metrics.double(id).flatMap { $0 > 0 ? Date(timeIntervalSince1970: $0) : nil }
+    }
+
+    /// Plain words for the reason codes every quota shares; nil for subscription-specific ones.
+    static func commonQuotaReasonText(_ code: String?, _ name: String) -> String? {
+        switch code {
+        case "quota_from_future": return "\(name)配额读取时间在未来，暂不显示"
+        case "quota_time_missing": return "\(name)配额读数缺少读取时间，暂不显示"
+        case "invalid_quota_time": return "\(name)配额读取时间无效，暂不显示"
+        default: return nil
+        }
+    }
+
+    /// Plain words for why a 5-hour figure is missing.
+    static func fiveHourReasonText(_ code: String?) -> String? {
+        if let common = commonQuotaReasonText(code, "5 小时") { return common }
+        switch code {
+        case nil: return nil
+        case "five_hour_window_unavailable": return "本次读数没有 5 小时窗口"
+        case "quota_source_unavailable": return "尚未取得 5 小时配额读数"
+        case "quota_window_elapsed", "quota_outside_current_window": return "5 小时窗口已重置，当前窗口内尚无读数"
+        default: return "5 小时配额读数无效，暂不显示"
+        }
     }
 
     /// Plain words for the exporter's stable CC quota reason codes.
     static func ccQuotaReasonText(_ code: String?) -> String? {
+        if let common = commonQuotaReasonText(code, "CC ") { return common }
         switch code {
         case nil: return nil
-        case "quota_source_unavailable": return "Relay 尚未记录 CC 额度，下一次 CC 回合后更新"
-        case "quota_window_elapsed", "quota_outside_current_window": return "当前 7 天窗口内尚无 CC 额度读数，下一次 CC 回合后更新"
-        default: return "CC 额度读数无效，暂不显示"
+        case "quota_source_unavailable": return "Relay 尚未记录 CC 配额，下一次 CC 回合后更新"
+        case "quota_window_elapsed", "quota_outside_current_window": return "当前周配额窗口内尚无 CC 读数，下一次 CC 回合后更新"
+        default: return "CC 配额读数无效，暂不显示"
         }
     }
 
     /// Plain words for the exporter's stable Codex quota reason codes.
     static func codexQuotaReasonText(_ code: String?) -> String? {
+        if let common = commonQuotaReasonText(code, "Codex ") { return common }
         switch code {
         case nil: return nil
-        case "quota_source_unavailable": return "尚未取得 Codex 额度读数，等待下一次账号查询"
+        case "quota_source_unavailable": return "尚未取得 Codex 配额读数，等待下一次账号查询"
         case "quota_window_elapsed", "quota_outside_current_window":
-            return "当前 7 天窗口内尚无 Codex 额度读数，等待下一次账号查询"
-        default: return "Codex 额度读数无效，暂不显示"
+            return "当前周配额窗口内尚无 Codex 读数，等待下一次账号查询"
+        default: return "Codex 配额读数无效，暂不显示"
         }
     }
 
@@ -231,76 +453,114 @@ struct RelayViewModel: Equatable, Sendable {
 
     /// Plain words for the exporter's stable Grok quota reason codes.
     static func grokQuotaReasonText(_ code: String?) -> String? {
+        if let common = commonQuotaReasonText(code, "GROK ") { return common }
         switch code {
         case nil: return nil
-        case "quota_source_unavailable": return "尚未取得 GROK 额度读数，等待下一次账号查询"
+        case "quota_source_unavailable": return "尚未取得 GROK 配额读数，等待下一次账号查询"
         case "quota_window_elapsed", "quota_outside_current_window":
-            return "当前周期内尚无 GROK 额度读数，等待下一次账号查询"
+            return "当前周期内尚无 GROK 配额读数，等待下一次账号查询"
         case "grok_login_invalid": return "Cursor 登录已失效，需在原登录入口重新登录"
         case "cursor_auth_db_unavailable", "cursor_token_missing": return "本机没有可用的 Cursor 登录，需先登录"
         case "grok_account_unavailable": return "读不到 Grok Bot 当前账号，暂不显示"
         case "account_mismatch": return "Cursor 登录账号与 Grok Bot 当前账号不一致，暂不显示"
         case "account_changed_during_read": return "读取期间切换了账号，等待下一次账号查询"
         case "quota_schema_changed", "quota_api_changed", "unexpected_billing_brand":
-            return "额度接口的返回已变化，暂不显示"
-        case "pooled_enterprise_allowance": return "该账号使用企业共享额度，没有个人周额度"
-        case "no_personal_allowance": return "该账号没有个人周额度"
-        default: return "GROK 额度读数无效，暂不显示"
+            return "配额接口的返回已变化，暂不显示"
+        case "pooled_enterprise_allowance": return "该账号使用企业共享配额，没有个人周配额"
+        case "no_personal_allowance": return "该账号没有个人周配额"
+        default: return "GROK 配额读数无效，暂不显示"
         }
     }
 
-    /// Groups from the exporter's bucket rows, in first-seen order; buckets
-    /// past their reset are dropped. Nil when no group has a current bucket.
-    static func agyGroups(_ rows: [[String: MetricScalar]]?, at now: Date?) -> [AgyQuotaGroup]? {
-        guard let rows else { return nil }
+    /// Groups from the exporter's bucket rows, in first-seen order, each bucket
+    /// judged by `QuotaWindowRule` with the reading's time. A row must have
+    /// exactly the published shape (as `agy_quota.valid_row`); a repeated
+    /// (group, window) keeps the first. A disabled 5-hour row counts only beside
+    /// a current weekly reading. An unused row (full, no reset time) is current
+    /// for as long as the reading is. `code` says why no group is left.
+    static func agyGroups(_ rows: [[String: MetricScalar]]?, observed: Date?,
+                          at now: Date?) -> (groups: [AgyQuotaGroup]?, code: String?) {
+        guard let rows else { return (nil, "quota_source_unavailable") }
+        let disabledShape: Set<String> = ["group", "window", "disabled"]
+        let readingShape: Set<String> = ["group", "window", "remaining_fraction", "resets_at"]
+        // A bucket never used yet: full, with no reset time.
+        let unusedShape: Set<String> = ["group", "window", "remaining_fraction"]
+        // The publisher's placeholder for a known group whose weekly window has no current reading.
+        let withheldShape: Set<String> = ["group", "window", "withheld"]
         var order: [String] = []
-        var buckets: [String: [String: (Double, Date)]] = [:]
+        var seen: Set<String> = []
+        var buckets: [String: [String: (Double, Date?)]] = [:]
+        var disabled: Set<String> = []
+        var elapsed = false
         for row in rows {
-            guard let group = row["group"]?.string, let window = row["window"]?.string,
-                  let fraction = row["remaining_fraction"]?.number, (0...1).contains(fraction),
-                  let seconds = row["resets_at"]?.number, seconds > 0 else { continue }
-            let reset = Date(timeIntervalSince1970: seconds)
-            if let now, reset <= now { continue }
+            // Shape first (agy_quota.valid_row), then the first of a repeated (group, window), then the window rule.
+            guard let group = row["group"]?.string, (1...64).contains(group.count),
+                  let window = row["window"]?.string, ["weekly", "5h"].contains(window) else { continue }
+            // Every reported group keeps its row, so an unreadable or reset window reads 未知 instead of vanishing.
             if buckets[group] == nil { order.append(group); buckets[group] = [:] }
-            buckets[group]?[window] = (fraction * 100, reset)
+            let keys = Set(row.keys)
+            if keys == withheldShape && window == "weekly" { continue }
+            let isDisabled = keys == disabledShape && window == "5h" && row["disabled"] == .boolean(true)
+            let reading: (fraction: Double, reset: Double)? = keys == readingShape
+                ? row["remaining_fraction"]?.number.flatMap { fraction in
+                    row["resets_at"]?.number.flatMap { reset in
+                        fraction.isFinite && (0...1).contains(fraction) && reset.isFinite && reset.rounded() == reset
+                            ? (fraction, reset) : nil } } : nil
+            let isUnused = keys == unusedShape && row["remaining_fraction"]?.number == 1
+            guard isDisabled || isUnused || reading != nil else { continue }
+            guard seen.insert(group + "\u{0}" + window).inserted else { continue }
+            // No reset to pass: the reading as a whole was already judged current.
+            if isUnused { buckets[group]?[window] = (100, nil); continue }
+            guard let reading else { disabled.insert(group); continue }
+            if let now {
+                let verdict = QuotaWindowRule.judge(now: now, value: .number(reading.fraction), observed: .init(observed),
+                                                    resetsAt: .number(reading.reset), scaleTop: 1)
+                guard verdict.state == .current else {
+                    if verdict.reason == "quota_window_elapsed" { elapsed = true }
+                    continue
+                }
+            } else if reading.reset <= 0 { continue }
+            buckets[group]?[window] = (reading.fraction * 100, Date(timeIntervalSince1970: reading.reset))
         }
         let groups = order.map { name in
             AgyQuotaGroup(name: name,
                           weeklyRemainingPercent: buckets[name]?["weekly"]?.0,
                           weeklyResetsAt: buckets[name]?["weekly"]?.1,
                           fiveHourRemainingPercent: buckets[name]?["5h"]?.0,
-                          fiveHourResetsAt: buckets[name]?["5h"]?.1)
+                          fiveHourResetsAt: buckets[name]?["5h"]?.1,
+                          fiveHourDisabled: buckets[name]?["5h"] == nil && buckets[name]?["weekly"] != nil
+                              && disabled.contains(name))
         }
-        return groups.isEmpty ? nil : groups
+        // Elapsed only when some bucket's reset truly passed (agy_quota.withheld_reason); otherwise invalid.
+        return buckets.values.allSatisfy(\.isEmpty)
+            ? (nil, elapsed ? "quota_window_elapsed" : "invalid_quota_window") : (groups, nil)
     }
 
-    /// Plain words for the exporter's stable agy quota reason codes.
+    /// Plain words for the exporter's stable Antigravity quota reason codes.
     static func agyQuotaReasonText(_ code: String?) -> String? {
+        if let common = commonQuotaReasonText(code, "Antigravity ") { return common }
         switch code {
         case nil: return nil
-        case "quota_source_unavailable": return "尚未取得 agy 额度读数，等待下一次查询"
-        case "quota_window_elapsed": return "额度窗口已重置，等待下一次查询"
-        case "quota_reading_stale": return "agy 额度读数已超过 1 小时，不当作当前读数"
-        case "agy_command_unavailable": return "本机找不到 agy 命令，暂不显示"
-        case "agy_command_timeout": return "agy 额度查询超时，等待下一次查询"
-        case "agy_command_failed": return "agy 额度查询失败，等待下一次查询"
-        case "quota_schema_changed", "quota_output_too_large": return "agy 额度输出格式已变化，暂不显示"
-        default: return "agy 额度读数无效，暂不显示"
+        case "quota_source_unavailable": return "尚未取得 Antigravity 配额读数，等待下一次查询"
+        case "quota_window_elapsed": return "配额窗口已重置，等待下一次查询"
+        case "quota_reading_stale": return "Antigravity 配额读数已超过 1 小时，不当作当前读数"
+        case "agy_command_unavailable": return "本机找不到 Antigravity 命令行，暂不显示"
+        case "agy_command_timeout": return "Antigravity 配额查询超时，等待下一次查询"
+        case "agy_command_failed": return "Antigravity 配额查询失败，等待下一次查询"
+        case "quota_schema_changed", "quota_output_too_large": return "Antigravity 配额输出格式已变化，暂不显示"
+        default: return "Antigravity 配额读数无效，暂不显示"
         }
     }
 
-    /// The scarcest current bucket across all groups decides the lamp and summary.
-    var agyLowestRemainingPercent: Double? {
-        agyQuotaGroups?.flatMap { [$0.weeklyRemainingPercent, $0.fiveHourRemainingPercent] }
-            .compactMap { $0 }.min()
+    /// Weekly remaining share of the Gemini group (`AgyQuotaGroup.menuGroupName`), the one the owner uses.
+    /// Like CODEX and CC the menu bar slot reads only the weekly window. Other groups never decide it:
+    /// an unused Claude/GPT group is full and would hide Gemini's use. Unknown (nil) when the Gemini
+    /// group is missing or its weekly window has no current reading.
+    var agyWeeklyRemainingPercent: Double? {
+        agyQuotaGroups?.first { $0.name == AgyQuotaGroup.menuGroupName }?.weeklyRemainingPercent
     }
 
-    var agyLamp: StatusLamp { LampRules.quota(usedPercent: agyLowestRemainingPercent.map { 100 - $0 }) }
-
-    /// Panel summary beside the agy row.
-    var agyQuotaSummary: String {
-        agyLowestRemainingPercent.map { "最低剩 " + StatsFormat.percent($0) } ?? "待更新"
-    }
+    var agyLamp: StatusLamp { LampRules.quota(usedPercent: agyWeeklyRemainingPercent.map { 100 - $0 }) }
 
     /// Pure quota colour. Process and 429 health has its own row and concern;
     /// mixing it here made the same quota figure disagree with the menu bar.
@@ -308,25 +568,32 @@ struct RelayViewModel: Equatable, Sendable {
         LampRules.quota(usedPercent: ccUsedPercent)
     }
 
-    /// Liveness on its own, for the panel row that reports process count.
-    var ccLivenessLamp: StatusLamp {
-        LampRules.cc(processes: ccProcesses, rateLimited: ccRateLimited)
-    }
-
     var codexLamp: StatusLamp { LampRules.quota(usedPercent: codexUsedPercent) }
     var grokLamp: StatusLamp { LampRules.quota(usedPercent: grokUsedPercent) }
 
-    /// Panel summary beside the GROK row; the menu bar reads the same figure.
+    /// Row values beside each subscription name; a missing window is unknown or not applicable, never 0%.
+    var codexQuotaSummary: String {
+        QuotaFigure.summary(weekly: QuotaFigure(codexUsedPercent), fiveHour: QuotaFigure(codexFiveHourUsedPercent))
+    }
+    var ccQuotaSummary: String {
+        QuotaFigure.summary(weekly: QuotaFigure(ccUsedPercent), fiveHour: QuotaFigure(ccFiveHourUsedPercent))
+    }
+    /// Grok has no 5-hour window.
+    /// The single Antigravity row shown when no group has a current reading.
+    var agyUnavailableSummary: String {
+        let figure: QuotaFigure = agyQuotaStale ? .stale : .unknown
+        return QuotaFigure.summary(weekly: figure, fiveHour: figure)
+    }
     var grokQuotaSummary: String {
-        if let grokUsedPercent { return "已用 " + StatsFormat.percent(grokUsedPercent) }
-        return grokQuotaNotApplicable ? "不适用" : "待更新"
+        QuotaFigure.summary(weekly: grokQuotaNotApplicable ? .notApplicable : QuotaFigure(grokUsedPercent),
+                            fiveHour: .notApplicable)
     }
 
     /// Menu bar position 1 — CC weekly quota, symmetric with Codex beside it
     /// (owner, 2026-07-25: "一个 CC 的，一个 Codex 的").
-    var ccMenuBarText: String { StatsFormat.percent(ccUsedPercent) }
+    var ccMenuBarText: String { ccUsedPercent.map(StatsFormat.usedPercent) ?? StatsFormat.unknown }
     /// Menu bar position 2 — Codex weekly quota.
-    var codexMenuBarText: String { StatsFormat.percent(codexUsedPercent) }
+    var codexMenuBarText: String { codexUsedPercent.map(StatsFormat.usedPercent) ?? StatsFormat.unknown }
 
     /// 今天真花掉的 token：新输入 + 缓存创建 + 输出。**不含缓存复读**。
     ///
@@ -350,8 +617,6 @@ struct RelayViewModel: Equatable, Sendable {
         guard !firstOverflow, !secondOverflow else { return nil }
         return total
     }
-
-    var outputShare: String? { StatsFormat.share(outputTokens, of: workingTokens) }
 
     /// Reviewed bill facts remain visible even when agent attribution is
     /// unknown. The two state axes must never collapse into one another.
@@ -466,122 +731,6 @@ struct RelayViewModel: Equatable, Sendable {
         }
         return "完整覆盖 \(period.daysCovered)/\(period.daysExpected) 天"
     }
-
-    /// Agents running more than one session at once (spec §2.4).
-    var multiSessionAgents: [AgentUsage] {
-        (agents ?? []).filter(\.hasMultipleSessions)
-    }
-
-    /// Spec §2.2 item 1. Ordered worst-first; empty means genuinely nothing to
-    /// do, which the view renders as "没事".
-    var concerns: [Concern] {
-        var result: [Concern] = []
-
-        if let concern = quotaConcern(
-            key: "cc_quota",
-            product: "Claude",
-            usedPercent: ccUsedPercent,
-            resetsAt: ccResetsAt
-        ) {
-            result.append(concern)
-        }
-
-        if let concern = quotaConcern(
-            key: "codex_quota",
-            product: "Codex",
-            usedPercent: codexUsedPercent,
-            resetsAt: codexResetsAt
-        ) {
-            result.append(concern)
-        }
-
-        if ccRateLimited == true {
-            result.append(
-                Concern(
-                    key: "cc_rate_limited",
-                    lamp: .red,
-                    title: "这一天里撞到过用量上限",
-                    detail: "有请求被挡下来了，回复可能已经受影响"
-                )
-            )
-        }
-
-        if ccProcesses == 0 {
-            result.append(
-                Concern(
-                    key: "cc_down",
-                    lamp: .red,
-                    title: "现在一个对话进程都没有",
-                    detail: "消息进来可能没人接"
-                )
-            )
-        }
-
-        for agent in multiSessionAgents {
-            let count = agent.sessionCount ?? 0
-            let leftovers = leftoverDescription(for: agent.agent)
-            result.append(
-                Concern(
-                    key: "multi_session_\(agent.agent)",
-                    lamp: .amber,
-                    title: "\(agent.agent) 同时开着 \(count) 个对话",
-                    detail: leftovers
-                )
-            )
-        }
-
-        if let failures, failures > 0 {
-            result.append(
-                Concern(
-                    key: "failures",
-                    lamp: .amber,
-                    title: "今天有 \(failures) 次回合没跑完",
-                    detail: "共 \(StatsFormat.grouped(turns)) 个回合"
-                )
-            )
-        }
-
-        return result
-    }
-
-    /// Concern presence, severity and urgency wording all start from the same
-    /// quota rule used by both visible lamps. Exhaustion at 100% is a factual
-    /// wording refinement inside the already-red state, not another lamp gate.
-    private func quotaConcern(
-        key: String,
-        product: String,
-        usedPercent: Double?,
-        resetsAt: Date?
-    ) -> Concern? {
-        let lamp = LampRules.quota(usedPercent: usedPercent)
-        guard let usedPercent, lamp == .amber || lamp == .red else { return nil }
-        let state: String
-        if usedPercent >= 100 {
-            state = "用完了"
-        } else if lamp == .red {
-            state = "告急"
-        } else {
-            state = "快用完了"
-        }
-        let reset = resetsAt.map { "\(StatsFormat.clockUTC($0)) 重置（UTC）" } ?? "重置时间未知"
-        return Concern(
-            key: key,
-            lamp: lamp,
-            title: "\(product) 这周的额度\(state)",
-            detail: "已用 \(StatsFormat.percent(usedPercent))，\(reset)"
-        )
-    }
-
-    /// "2 个是老的（最后说话 01:48 / 04:32）" — plain words, UTC clock only,
-    /// session ids stay out of the sentence (they are in the leaderboard).
-    private func leftoverDescription(for agent: String) -> String? {
-        let owned = (sessions ?? []).filter { $0.agent == agent }
-        guard owned.count > 1 else { return nil }
-        let stale = owned.dropFirst()
-        let times = stale.compactMap { $0.lastActivity }.map(StatsFormat.timeOnlyUTC)
-        guard !times.isEmpty else { return "\(stale.count) 个可能是没关掉的旧对话" }
-        return "\(stale.count) 个可能是没关掉的旧对话（最后说话 \(times.joined(separator: " / "))，UTC）"
-    }
 }
 
 // MARK: - 告警分诊（v3 三段式面板）
@@ -613,9 +762,19 @@ struct TriagedAlert: Equatable, Identifiable, Sendable {
     let occurredAt: Date
     let workItemID: String?
     let workItem: InFlightWorkItem?
+    /// Exporter 的有界多行原文；旧 exporter 或非 act 告警没有。
+    let detail: String?
+
+    /// 展开时的原文：有多行原文用原文，否则退回一行正文。
+    var originalText: String { detail ?? body }
+    /// 关联 WI：只认快照里的显式 work_item_id，不从正文猜；子 WI 前加「↳ 」。
+    var relatedWorkItemText: String {
+        workItemID.map { StatsFormat.workItem($0, parent: workItem?.parent) } ?? "未知"
+    }
 
     init(_ alert: Alert, workItem: InFlightWorkItem? = nil) {
         workItemID = alert.workItemID
+        detail = alert.detail
         self.workItem = workItem?.workItemID == alert.workItemID ? workItem : nil
         id = alert.eventID
         tier = alert.tier
@@ -643,11 +802,13 @@ struct TriagedAlert: Equatable, Identifiable, Sendable {
 /// Reducer-backed open incidents keep their own current-state projection.
 /// Event-only alerts retain v3's three tiers (`act / watch / done`) instead of
 /// being mixed with incidents merely because both arrived as JSON arrays.
+/// Whether Stats read the whole native WI ledger at the snapshot's version.
+/// 在办、要你出手与 WI 数都取自这份读数。
 struct GlobalAuthorityViewModel: Equatable, Sendable {
     private static let supportedSchema = "pulse_stats_global_read_model/v1"
     let projection: GlobalAuthorityProjection?
 
-    private var isValidated: Bool {
+    var isValidated: Bool {
         guard let projection else { return false }
         return projection.schemaVersion == Self.supportedSchema
             && projection.status == "validated"
@@ -664,32 +825,20 @@ struct GlobalAuthorityViewModel: Equatable, Sendable {
         return projection.status == "partial" ? .amber : .gray
     }
 
-    var title: String {
-        guard let projection else { return "WI 账本未核验" }
-        if isValidated { return "WI 账本已核验" }
-        guard projection.schemaVersion == Self.supportedSchema else { return "WI 账本核验格式不兼容" }
-        return projection.status == "partial" ? "WI 账本读取不完整" : "WI 账本未核验"
-    }
-
     var detail: String {
         guard let projection else { return "尚未取得 WI 账本核验" }
-        if isValidated {
-            let revision = projection.authorityRevision.map(Self.shortDigest) ?? "revision 未知"
-            return "WI 账本已完整读取，与本次快照为同一版本。\n\(revision)"
-        }
+        if isValidated { return "WI 账本已完整读取，与本次快照为同一版本。" }
+        guard projection.schemaVersion == Self.supportedSchema else { return "WI 账本核验格式不兼容" }
         if projection.degradedReasons.contains("source_revision") {
             return "核验报告对应的账本版本与当前读取版本不同。\n这不是已发现数据损坏；本次只展示可读取的事项。"
         }
-        guard !projection.degradedReasons.isEmpty else { return title }
+        guard !projection.degradedReasons.isEmpty else {
+            return projection.status == "partial" ? "WI 账本读取不完整" : "WI 账本未核验"
+        }
         let labels = ["authority_revision":"账本版本依据", "source_revision":"实际读取版本",
                       "required_endpoint_coverage":"账本范围", "materialization":"账本读取完整性", "freshness":"数据时效"]
         let missing = projection.degradedReasons.map { labels[$0] ?? $0 }
         return "待核验：\(missing.joined(separator: "、"))"
-    }
-
-    private static func shortDigest(_ value: String) -> String {
-        guard value.hasPrefix("sha256:") else { return value }
-        return "rev " + value.dropFirst(7).prefix(8)
     }
 }
 
@@ -819,7 +968,7 @@ struct TriageViewModel: Equatable, Sendable {
         }
     }
 
-    /// Mirrored in the menu bar WI badge and the 「要你出手」 card.
+    /// Mirrored in the menu bar WI badge; the panel splits it into 主身 WI rows and standalone requests.
     var actCount: Int { tiers.act }
 
     var statusLamp: StatusLamp {
@@ -862,9 +1011,10 @@ struct TriageViewModel: Equatable, Sendable {
 struct MenuBarViewModel: Equatable, Sendable {
     let ccUsedPercent: Double?
     let codexUsedPercent: Double?
-    /// agy's scarcest current bucket as a used share, so the slot reads like
-    /// its neighbours; nil when the reading is stale, failed or all reset.
-    let agyUsedPercent: Double?
+    /// The Gemini group's weekly remaining share behind the AGY slot, shown as a used share like its
+    /// neighbours; the text is judged on it, not on 100 − it. Nil when that window has no current reading.
+    let agyRemainingPercent: Double?
+    var agyUsedPercent: Double? { agyRemainingPercent.map { 100 - $0 } }
     /// Read straight off `alert_tiers.act` — spec v3 §6: "App 端不自己数".
     let actCount: Int
     let hasSnapshot: Bool
@@ -888,7 +1038,7 @@ struct MenuBarViewModel: Equatable, Sendable {
         let relay = RelayViewModel(metrics: metrics, hasSnapshot: hasSnapshot, at: now)
         ccUsedPercent = relay.ccUsedPercent.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
         codexUsedPercent = relay.codexUsedPercent.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
-        agyUsedPercent = relay.agyLowestRemainingPercent.flatMap { $0.isFinite && (0...100).contains($0) ? 100 - $0 : nil }
+        agyRemainingPercent = relay.agyWeeklyRemainingPercent.flatMap { $0.isFinite && (0...100).contains($0) ? $0 : nil }
         actCount = alertTiers.act
         self.hasSnapshot = hasSnapshot
         statusSummary = SnapshotStatusSummary(
@@ -898,9 +1048,9 @@ struct MenuBarViewModel: Equatable, Sendable {
         )
     }
 
-    var menuQuotaText: String { codexUsedPercent.map { StatsFormat.percent($0) } ?? "—" }
-    var menuCCText: String { ccUsedPercent.map { StatsFormat.percent($0) } ?? "—" }
-    var menuAgyText: String { agyUsedPercent.map { StatsFormat.percent($0) } ?? "—" }
+    var menuQuotaText: String { codexUsedPercent.map(StatsFormat.usedPercent) ?? "—" }
+    var menuCCText: String { ccUsedPercent.map(StatsFormat.usedPercent) ?? "—" }
+    var menuAgyText: String { agyRemainingPercent.map { StatsFormat.usedPercentOfRemaining($0) } ?? "—" }
     /// Same producer-owned summary as the panel's 「要你出手」 tier.
     /// When a snapshot exists, retain its readable aggregate even if some
     /// request sources still need verification; the separate question marker
@@ -916,9 +1066,9 @@ struct MenuBarViewModel: Equatable, Sendable {
         return ""
     }
     var menuAccessibilityLabel: String {
-        let quota = codexUsedPercent.map { "Codex 7 天额度已用 " + StatsFormat.percent($0) } ?? "Codex 额度待更新，不以旧数或零替代"
-        let cc = ccUsedPercent.map { "CC 7 天额度已用 " + StatsFormat.percent($0) } ?? "CC 额度待更新，不以旧数或零替代"
-        let agy = agyUsedPercent.map { "agy 额度最紧一组已用 " + StatsFormat.percent($0) } ?? "agy 额度待更新，不以旧数或零替代"
+        let quota = "Codex 周配额：" + QuotaFigure(codexUsedPercent).text
+        let cc = "CC 周配额：" + QuotaFigure(ccUsedPercent).text
+        let agy = "Antigravity 周配额：" + (agyRemainingPercent.map(QuotaFigure.remaining) ?? .unknown).text
         let wi: String
         if !hasSnapshot {
             wi = "要你出手数量待更新，不以旧数或零替代"
@@ -930,8 +1080,8 @@ struct MenuBarViewModel: Equatable, Sendable {
         return "PULSE。" + quota + "。" + cc + "。" + agy + "。" + wi + "。" + compactHelp
     }
 
-    var ccText: String { StatsFormat.percent(ccUsedPercent) }
-    var codexText: String { StatsFormat.percent(codexUsedPercent) }
+    var ccText: String { ccUsedPercent.map(StatsFormat.usedPercent) ?? StatsFormat.unknown }
+    var codexText: String { codexUsedPercent.map(StatsFormat.usedPercent) ?? StatsFormat.unknown }
 
     var ccLamp: StatusLamp { LampRules.quota(usedPercent: ccUsedPercent) }
     var codexLamp: StatusLamp { LampRules.quota(usedPercent: codexUsedPercent) }
@@ -1237,8 +1387,23 @@ struct OikosNode: Equatable, Identifiable, Sendable {
 }
 
 struct OikosPlatformViewModel: Equatable, Sendable {
+    /// Why the resource reading is or is not current. Only `expired` means 待更新;
+    /// the others mean the evidence cannot confirm anything (无法确认).
+    enum Evidence: Equatable, Sendable {
+        case current
+        /// A complete report whose samples have passed their expiry.
+        case expired
+        /// A complete report sampled in the future.
+        case timeAnomaly
+        /// Some required node is missing, duplicated or unparseable.
+        case incomplete
+        /// No report at all.
+        case missing
+    }
+
     let nodes: [OikosNode]
     let available: Bool
+    let evidence: Evidence
     let reason: String
     let observedAt: Date?
     var confirmedCount: Int { nodes.filter { $0.status == "incident" }.count }
@@ -1249,7 +1414,25 @@ struct OikosPlatformViewModel: Equatable, Sendable {
         if nodes.contains(where: { $0.status == "pending" || $0.status == "at_limit" }) { return .amber }
         return unknownCount > 0 ? .gray : .green
     }
-    init(metrics: SnapshotMetrics, now: Date) {
+    /// The publisher's verdict on a report it withheld: the `oikos-platform-health`
+    /// source error code (`stale`, `time_anomaly`, `incomplete`, `unavailable`),
+    /// else `stale` from the capability. Same as the query's `_oikos_verdict`.
+    static func sourceVerdict(in snapshot: PulseSnapshot?) -> String? {
+        if let source = snapshot?.provenance.sources.first(where: { $0.id == "oikos-platform-health" }) {
+            return source.freshness == .stale ? "stale" : source.errorCode
+        }
+        let capability = snapshot?.capabilities.first(where: { $0.id == "oikos.platform_health" })
+        return capability?.freshness.state == .stale ? "stale" : nil
+    }
+
+    init(snapshot: PulseSnapshot?, now: Date) {
+        self.init(metrics: SnapshotMetrics(snapshot), now: now, sourceVerdict: Self.sourceVerdict(in: snapshot))
+    }
+
+    /// `sourceVerdict` says why the publisher withheld the rows: a report
+    /// already expired, timed in the future or outside the contract at
+    /// publication carries none, and only the verdict tells it from a missing one.
+    init(metrics: SnapshotMetrics, now: Date, sourceVerdict: String? = nil) {
         let metric = metrics.rawMetric("oikos.platform.nodes")
         observedAt = metric?.observedAt
         let rows = metrics.rows("oikos.platform.nodes") ?? []
@@ -1263,12 +1446,15 @@ struct OikosPlatformViewModel: Equatable, Sendable {
         let knownPast = complete && parsed.allSatisfy { $0.observedAt <= now }
         let fresh = knownPast && parsed.allSatisfy { now < $0.expiresAt }
         available = fresh
+        evidence = fresh ? .current : complete && !knownPast ? .timeAnomaly : complete ? .expired
+            : !rows.isEmpty ? .incomplete
+            : ["stale": .expired, "time_anomaly": .timeAnomaly, "incomplete": .incomplete][sourceVerdict ?? ""] ?? .missing
         nodes = knownPast ? parsed : []
         let residents = parsed.filter { $0.role == "resident" }.count
         let runners = parsed.count - residents
         reason = fresh ? "\(residents) 个常驻节点 + Runner 池（\(runners) 台）；资源健康不等于全部业务链路通过"
-            : complete && !knownPast ? "资源报告时间异常，等待当前采样"
-            : complete ? "资源采样已过期，点击刷新取得新证据"
+            : complete && !knownPast || evidence == .timeAnomaly ? "资源报告时间异常，等待当前采样"
+            : complete || evidence == .expired ? "资源采样已过期，点击刷新取得新证据"
             : metric?.reason ?? "尚未接入 Oikos 资源快照，不能判断当前事故数"
     }
 }
@@ -1290,14 +1476,12 @@ struct AutomationTaskRow: Identifiable, Equatable, Sendable {
     let lastResultAt: Date?
     let nextAt: Date?
     let sourceAt: Date?
-    /// Exporter-flagged row needing a look, such as an inbox patrol that ran late or failed.
-    let attention: Bool
-    /// Optional exporter line listed under 历史问题 and in the row's details.
-    let note: String
     /// One purpose group from the exporter; a row without one is「用途待确认」.
     let category: String
     let categoryTitle: String
     let categoryRank: Int
+    /// The purpose a row in「未激活」came from.
+    let originTitle: String
     /// The plan column's two lines, e.g.「每日」over「06:15」.
     let planHead: String
     let planSub: String
@@ -1319,16 +1503,15 @@ struct AutomationTaskRow: Identifiable, Equatable, Sendable {
         let nativeStatus = row["status"]?.string
         status = fresh && nativeLamp != nil ? nativeStatus ?? "结果待核验" : "数据待更新"
         lamp = fresh && nativeStatus?.isEmpty == false ? nativeLamp ?? .amber : .amber
-        reason = fresh ? row["reason"]?.string ?? "来源尚未给出结果依据" : "任务来源已过期；不能凭旧读数判断暂停、成功或失败。"
-        expectation = row["expectation"]?.string ?? "未取得任务约定"
+        reason = fresh ? row["reason"]?.string ?? "" : "任务来源已过期；不能凭旧读数判断暂停、成功或失败。"
+        expectation = row["expectation"]?.string ?? ""
         plan = row["plan"]?.string ?? "未取得有效计划"
-        progress = fresh ? row["progress"]?.string ?? "未取得进度" : "等待新鲜来源"
+        progress = fresh ? row["progress"]?.string ?? "" : ""
         node = row["node"]?.string ?? "未知"
         reference = row["reference"]?.string ?? ""
         lastResultAt = OikosNode.date(row["last_result_at"]?.string)
         nextAt = OikosNode.date(row["next_at"]?.string)
-        attention = fresh && row["attention"]?.bool == true
-        note = fresh ? row["note"]?.string ?? "" : ""
+        originTitle = row["category_origin_title"]?.string ?? ""
         if let id = row["category"]?.string, !id.isEmpty, let title = row["category_title"]?.string, !title.isEmpty {
             category = id; categoryTitle = title; categoryRank = row["category_rank"]?.int ?? Int.max
         } else {
@@ -1359,21 +1542,51 @@ struct AutomationTaskRow: Identifiable, Equatable, Sendable {
         return (parts[0].replacingOccurrences(of: "-", with: "/"), parts[1])
     }
     var isRunning: Bool { lamp == .amber && ["执行中", "排队中", "补跑中"].contains(status) }
+    var isPending: Bool { lamp == .amber && !isRunning }
+}
+
+/// One piece of a summary line; `lamp` colours it, nil is plain secondary text.
+struct AutomationSummaryPart: Equatable, Sendable {
+    let text: String
+    let lamp: StatusLamp?
+    init(_ text: String, _ lamp: StatusLamp? = nil) { self.text = text; self.lamp = lamp }
 }
 
 /// One purpose group of the automation card.
 struct AutomationTaskGroup: Identifiable, Equatable, Sendable {
+    static let inactiveID = "inactive"
     let id: String
     let title: String
     let tasks: [AutomationTaskRow]
-    /// 「4 项 · 1 失败 · 2 待核对 · 1 未运行」; colour words count rows, not jobs.
-    var summary: String {
-        let failed = tasks.filter { $0.lamp == .red }.count
-        let pending = tasks.filter { $0.lamp == .amber && !$0.isRunning }.count
-        let idle = tasks.filter { $0.lamp == .gray }.count
-        return (["\(tasks.count) 项"] + [(failed, "失败"), (pending, "待核对"), (idle, "未运行")]
-            .filter { $0.0 > 0 }.map { "\($0.0) \($0.1)" }).joined(separator: " · ")
+    /// The worst colour among the rows: red, then orange, then green; gray only when nothing runs.
+    var lamp: StatusLamp {
+        [StatusLamp.red, .amber, .green].first { lamp in tasks.contains { $0.lamp == lamp } } ?? .gray
     }
+    /// 「3 项 · 1 失败：Hypnos 睡眠代谢」; a problem names its tasks, so a folded group says where to look.
+    /// 「未激活」then counts why its gray rows do not run:「10 项 · 4 暂停待恢复 · 6 未获许可」.
+    var parts: [AutomationSummaryPart] {
+        var parts = [AutomationSummaryPart("\(tasks.count) 项")]
+        let named: [([AutomationTaskRow], String, StatusLamp)] = [
+            (tasks.filter { $0.lamp == .red }, "失败", .red), (tasks.filter(\.isPending), "待核对", .amber)]
+        for (rows, word, lamp) in named where !rows.isEmpty {
+            let names = rows.map(\.title).joined(separator: "、")
+            parts.append(AutomationSummaryPart("\(rows.count) \(word)：\(names)", lamp))
+        }
+        let gray = tasks.filter { $0.lamp == .gray }
+        var counted: [(Int, String, StatusLamp?)] = [(tasks.filter(\.isRunning).count, "执行中", .amber)]
+        if id == Self.inactiveID {
+            for state in ["暂停待恢复", "未获许可", "已停用"] {
+                counted.append((gray.filter { $0.status.hasSuffix(state) }.count, state, nil))
+            }
+        } else {
+            counted.append((gray.count, "未激活", .gray))
+        }
+        for (count, word, lamp) in counted where count > 0 {
+            parts.append(AutomationSummaryPart("\(count) \(word)", lamp))
+        }
+        return parts
+    }
+    var summary: String { parts.map(\.text).joined(separator: " · ") }
 }
 
 struct AutomationTasksViewModel: Equatable, Sendable {
@@ -1393,20 +1606,24 @@ struct AutomationTasksViewModel: Equatable, Sendable {
         }
     }
     let groups: [AutomationTaskGroup]
-    /// Purpose groups other than「用途待确认」.
-    var purposeCount: Int { groups.filter { $0.id != "ungrouped" }.count }
-    /// 「1 项失败 · 4 项待核对 · 1 项执行中 · 6 项未运行」, or a calm line.
-    var summary: String {
-        let parts = [(tasks.filter { $0.lamp == .red }.count, "失败"),
-                     (tasks.filter { $0.lamp == .amber && !$0.isRunning }.count, "待核对"),
-                     (tasks.filter(\.isRunning).count, "执行中"),
-                     (tasks.filter { $0.lamp == .gray }.count, "未运行")].filter { $0.0 > 0 }
-        return parts.isEmpty ? "本期没有失败、待核对或未运行的任务" : parts.map { "\($0.0) 项\($0.1)" }.joined(separator: " · ")
+    /// 「34 项 · 7 类」.
+    var count: String { "\(tasks.count) 项 · \(groups.count) 类" }
+    /// 「1 项失败 · 4 项待核对 · 1 项执行中 · 10 项未激活」, or a calm line.
+    var parts: [AutomationSummaryPart] {
+        let counted: [(Int, String, StatusLamp)] = [
+            (tasks.filter { $0.lamp == .red }.count, "失败", .red), (tasks.filter(\.isPending).count, "待核对", .amber),
+            (tasks.filter(\.isRunning).count, "执行中", .amber), (tasks.filter { $0.lamp == .gray }.count, "未激活", .gray)]
+        let parts = counted.filter { $0.0 > 0 }.map { AutomationSummaryPart("\($0.0) 项\($0.1)", $0.2) }
+        return parts.isEmpty ? [AutomationSummaryPart("本期任务都在按计划运行")] : parts
     }
-    /// Rows whose earlier rounds stay open; listed apart, never merged into this round.
-    var history: [AutomationTaskRow] { tasks.filter { $0.attention && !$0.note.isEmpty } }
+    var summary: String { parts.map(\.text).joined(separator: " · ") }
     /// The service rows' read coverage of node sources, e.g.「已读 3/3 个节点的任务来源」.
     var coverage: String { tasks.first { $0.coverage.hasPrefix("已读") }?.coverage ?? "" }
+    /// 「已读 3/3 个节点的任务来源 · 09-18 08:00 读取 · 北京时间」; the oldest node read dates the card.
+    var sourceLine: String {
+        let read = tasks.compactMap(\.sourceAt).min().map { StatsFormat.clockBeijing($0) + " 读取" }
+        return ([coverage, read ?? ""].filter { !$0.isEmpty } + ["北京时间"]).joined(separator: " · ")
+    }
 }
 
 /// 「在办」的一行：一张协作合同或一件 WI。全部文字由 exporter 生成，App 只排版。
@@ -1421,10 +1638,17 @@ struct WorkBoardEntry: Identifiable, Equatable, Sendable {
     let status: String
     /// 卡住：合同超时未接或待发起方处理；WI 停滞。
     let stuck: Bool
-    /// 合同只投递给主身。WI 不用这个标记分类。
+    /// WI：WI 自身的主身标签（需大鸟本人参与），与菜单 WI 数同源。
+    /// 合同：只投递给主会话的路由标记，不表示 WI 需要人参与。
     let mainOnly: Bool
     let workItemID: String
     let workItemTitle: String
+    /// 子 WI 的父 WI（内核 `parent`）：WI 行是它自己的，合同行是所指 WI 的；旧快照没有，当非子 WI。
+    let parent: String?
+    /// 子 WI 紧跟在同组父 WI 之后，缩进一级；由 exporter 排定。
+    let nested: Bool
+    /// 「主身」筛选里垫在主身子 WI 上方的非主身父 WI：灰显，不计入主身数。
+    var isContext = false
     // 点开后显示的核对凭据。
     let route: String
     let purpose: String
@@ -1434,8 +1658,24 @@ struct WorkBoardEntry: Identifiable, Equatable, Sendable {
     let holder: String
     let updatedAt: Date?
     let createdAt: Date?
-    /// 同一件 WI 已在「要你出手」；这里只加标记，不展开第二份。
-    var inAct = false
+    /// 带主身标签的 WI：「主身」筛选只列这些。
+    var isMainBodyWorkItem: Bool { kind == .wi && mainOnly }
+    /// 行文：子 WI 前加「↳ 」。合同的行文是目的，不加。父 WI 注记另见 `parentNote`。
+    var displayLine: String { kind == .wi ? StatsFormat.workItem(line, parent: parent) : line }
+    /// 子 WI 的父 WI 不在紧上方时的行尾注记「· 父 wi_xxx」；单独排版，正文截断时它仍可见。
+    var parentNote: String? {
+        guard kind == .wi, !nested, let parent else { return nil }
+        return StatsFormat.parentNote(parent)
+    }
+    /// 行文加父 WI 注记的全文：读屏与悬停提示用。
+    var fullDisplayLine: String { kind == .wi ? StatsFormat.workItem(line, parent: parent, notingParent: !nested) : line }
+    /// 「编号 · 标题」；子 WI 前加「↳ 」。
+    var workItemText: String {
+        StatsFormat.workItem([workItemID, workItemTitle].filter { !$0.isEmpty }.joined(separator: " · "), parent: parent)
+    }
+    /// 点开后的「WI」「标题」两行；子 WI 前加「↳ 」。
+    var workItemIDText: String { StatsFormat.workItem(workItemID, parent: parent) }
+    var workItemTitleText: String { StatsFormat.workItem(workItemTitle, parent: parent) }
 
     init?(row: [String: MetricScalar]) {
         guard let kind = row["kind"]?.string.flatMap(Kind.init(rawValue:)),
@@ -1449,6 +1689,9 @@ struct WorkBoardEntry: Identifiable, Equatable, Sendable {
         mainOnly = row["main_only"]?.bool == true
         workItemID = row["work_item_id"]?.string ?? ""
         workItemTitle = row["work_item_title"]?.string ?? ""
+        let parent = row[kind == .wi ? "parent" : "work_item_parent"]?.string.flatMap { $0.isEmpty ? nil : $0 }
+        self.parent = parent
+        nested = kind == .wi && parent != nil && row["nested"]?.bool == true
         route = row["route"]?.string ?? ""
         purpose = row["purpose"]?.string ?? ""
         next = row["next"]?.string ?? ""
@@ -1472,6 +1715,9 @@ struct WorkBoardGroup: Identifiable, Equatable, Sendable {
     let entries: [WorkBoardEntry]
 }
 
+/// 「在办」筛选：全部，或只看带主身标签（需大鸟本人参与）的 WI。
+enum WorkBoardFilter: String, Sendable { case all, main }
+
 struct WorkBoardViewModel: Equatable, Sendable {
     /// nil：看板读不到或行数与总数对不上，不能当作“没有在办”。
     let groups: [WorkBoardGroup]?
@@ -1479,30 +1725,100 @@ struct WorkBoardViewModel: Equatable, Sendable {
     let contractTotal: Int
     /// 合同来源可用；不可用时只显示 WI。
     let contractsAvailable: Bool
+    /// 带主身标签的在办 WI 数；exporter 未提供（旧版本）时为 nil，「主身」筛选不可用。
+    let mainTotal: Int?
+    /// 「主身」筛选：按 Agent 分组、只列主身 WI，组内顺序同全部视图。
+    let mainGroups: [WorkBoardGroup]?
+
+    /// 计入菜单 WI 数（`alert_tiers.act`）、却不对应任何已验证主身 WI 行的人工请求，
+    /// 如挂在非主身 WI 上的结构化 owner_decision。主身筛选里逐条列出，计入的都看得到。
+    /// 看板未验证时没有主身行可承接，act 全部落在这里。
+    private(set) var requests: [TriagedAlert] = []
+
+    func groups(for filter: WorkBoardFilter) -> [WorkBoardGroup]? {
+        filter == .main ? mainGroups : groups
+    }
+
+    /// 已验证看板里的主身 WI 行数；看板读不到、计数不守恒或旧 exporter 时为 nil。
+    var verifiedMainTotal: Int? {
+        mainGroups.map { $0.reduce(0) { $0 + $1.entries.filter { !$0.isContext }.count } }
+    }
+
+    /// 菜单 WI 数（`alert_tiers.act`）；没有快照时为 nil，不做比对。
+    private(set) var actTotal: Int?
+    /// 请求来源（`notify.action_package`）新鲜；否则请求只是已读部分，不能据此判断没有待办。
+    private(set) var requestSourceCurrent = true
+
+    /// 本面板拆出来的数：已验证看板时为主身行 + 独立请求；看板未验证时 act 全在请求里。
+    var decomposedTotal: Int { (verifiedMainTotal ?? 0) + requests.count }
+    /// 拆分与菜单汇总对得上；汇总与明细分开解码，对不上时就地标注，不静默。
+    var matchesActTotal: Bool { actTotal.map { $0 == decomposedTotal } ?? true }
+
+    /// 标题入口：主身数只数点进去能看到的主身行；独立请求另计，二者之和应等于菜单 WI 数。
+    var mainEntryText: String {
+        "在办 · 主身 " + (verifiedMainTotal.map(String.init) ?? "待核验") + requestSuffix
+    }
+    /// 「请求 K」及其降级：来源未读全时不把 0 说成确定，对不上菜单时写出菜单数。
+    var requestSuffix: String {
+        var text = requests.isEmpty ? "" : " · 请求 \(requests.count)"
+        if !requestSourceCurrent { text += requests.isEmpty ? " · 请求未读全" : " 未读全" }
+        if !matchesActTotal, let actTotal { text += " · 菜单计 \(actTotal)" }
+        return text
+    }
+    var mainEntryNeedsAttention: Bool {
+        (verifiedMainTotal ?? 0) > 0 || !requests.isEmpty || !requestSourceCurrent || !matchesActTotal
+    }
+    /// 主身筛选里就地显示：请求来源未读全。
+    var unreadNotice: String? {
+        requestSourceCurrent ? nil : "请求来源未读全：以下只列已读到的请求，不能据此确认没有其他请求"
+    }
+    /// 主身筛选里就地显示：拆分与菜单 WI 数对不上。
+    var mismatchNotice: String? {
+        guard !matchesActTotal, let actTotal else { return nil }
+        let parts = verifiedMainTotal.map { "主身 \($0) + 请求 \(requests.count)" } ?? "请求 \(requests.count)"
+        return "菜单 WI 数为 \(actTotal)，此处 \(parts) = \(decomposedTotal)，明细待更新"
+    }
+
+    /// `actAlerts`：快照里 tier 为 act 的告警（`TriageViewModel.act`）；`actTotal`：`alert_tiers.act`；
+    /// `requestSourceCurrent`：`notify.action_package` 新鲜（与菜单栏 ? 标记同一信号）。
+    init(metrics: SnapshotMetrics, actAlerts: [TriagedAlert], actTotal: Int? = nil, requestSourceCurrent: Bool = true) {
+        self.init(metrics: metrics)
+        // 每个主身 WI 行只承接一条 act：WI 自身的请求（无多行原文的那条优先）。
+        // 同一 WI 上另有结构化决策时，它仍是要你决定的独立请求，不被主身行吞掉。
+        var uncovered = Set((mainGroups ?? []).flatMap { $0.entries.filter { !$0.isContext }.map(\.workItemID) })
+        var covered = Set<String>()
+        for alert in actAlerts.filter({ $0.detail == nil }) + actAlerts.filter({ $0.detail != nil }) {
+            if let wi = alert.workItemID, uncovered.remove(wi) != nil { covered.insert(alert.id) }
+        }
+        requests = actAlerts.filter { !covered.contains($0.id) }
+        self.actTotal = actTotal
+        self.requestSourceCurrent = requestSourceCurrent
+    }
 
     var countText: String? {
         groups == nil ? nil : "WI \(wiTotal) · 合同 " + (contractsAvailable ? "\(contractTotal)" : "待核验")
     }
     var stuckCount: Int { (groups ?? []).reduce(0) { $0 + $1.entries.filter(\.stuck).count } }
 
-    init(metrics: SnapshotMetrics, actWorkItemIDs: Set<String> = []) {
+    init(metrics: SnapshotMetrics) {
         let rows = metrics.rows(MetricID.workBoard) ?? []
         guard let head = rows.first, head["kind"]?.string == "board",
               let wiTotal = head["wi_total"]?.int, let contractTotal = head["contract_total"]?.int else {
-            groups = nil; self.wiTotal = 0; self.contractTotal = 0; contractsAvailable = false
+            groups = nil; mainGroups = nil; mainTotal = nil
+            self.wiTotal = 0; self.contractTotal = 0; contractsAvailable = false
             return
         }
         self.wiTotal = wiTotal
         self.contractTotal = contractTotal
         contractsAvailable = head["contracts_available"]?.bool == true
+        mainTotal = head["main_total"]?.int
         var agents: [(row: [String: MetricScalar], entries: [WorkBoardEntry])] = []
         var valid = true
         for row in rows.dropFirst() {
             if row["kind"]?.string == "agent" {
                 agents.append((row, []))
-            } else if var entry = WorkBoardEntry(row: row), !agents.isEmpty,
+            } else if let entry = WorkBoardEntry(row: row), !agents.isEmpty,
                       entry.agent == agents[agents.count - 1].row["agent"]?.string {
-                entry.inAct = entry.kind == .wi && actWorkItemIDs.contains(entry.workItemID)
                 agents[agents.count - 1].entries.append(entry)
             } else {
                 valid = false
@@ -1515,7 +1831,15 @@ struct WorkBoardViewModel: Equatable, Sendable {
             && entries.filter { $0.kind == .contract }.count == contractTotal
             && Set(entries.map(\.id)).count == entries.count
             && agents.allSatisfy { !$0.entries.isEmpty }
-        guard conserved else { groups = nil; return }
+            && (mainTotal == nil || entries.filter(\.isMainBodyWorkItem).count == mainTotal)
+        guard conserved else { groups = nil; mainGroups = nil; return }
+        mainGroups = mainTotal == nil ? nil : agents.compactMap { row, members in
+            let main = members.filter(\.isMainBodyWorkItem)
+            guard !main.isEmpty else { return nil }
+            return WorkBoardGroup(id: "main:" + (row["agent"]?.string ?? main[0].agent),
+                title: row["name"]?.string ?? main[0].agent, countText: "WI \(main.count)",
+                summary: "需你参与", stuck: main.contains(where: \.stuck), entries: Self.withParents(main, from: members))
+        }
         var result: [WorkBoardGroup] = []
         var quiet: [(name: String, entry: WorkBoardEntry)] = []
         var quietSlot: Int?
@@ -1542,5 +1866,21 @@ struct WorkBoardViewModel: Equatable, Sendable {
                 summary: "WI 各 1 · 均在推进", stuck: false, entries: quiet.map(\.entry)), at: slot)
         }
         groups = result
+    }
+
+    /// 主身子 WI 的父 WI 没有主身标签时，把父 WI 垫在它上方作灰显上下文行；同一父 WI 只垫一次。
+    private static func withParents(_ main: [WorkBoardEntry], from members: [WorkBoardEntry]) -> [WorkBoardEntry] {
+        let byID = Dictionary(members.filter { $0.kind == .wi }.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var shown = Set(main.map(\.id))
+        var result: [WorkBoardEntry] = []
+        for entry in main {
+            if entry.nested, let parent = entry.parent, !shown.contains(parent), var context = byID[parent] {
+                context.isContext = true
+                shown.insert(parent)
+                result.append(context)
+            }
+            result.append(entry)
+        }
+        return result
     }
 }

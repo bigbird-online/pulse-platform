@@ -312,8 +312,25 @@ class RequestPurposeTests(unittest.TestCase):
         [tool]=m.handle({'method':'tools/list','params':{}},clock=lambda:OBSERVED,host='cc')['tools']
         self.assertNotIn('子代理',tool['description'])
         self.assertIn('并行推进多个子 WI',m.CC_RULE)
+        self.assertIn('沿用到下一次声明',m.CC_RULE)
+        self.assertIn('派带标记子代理的那条请求须自带声明',m.CC_RULE)
+        self.assertIn('Relay 投递的续接、PR 结果、合同等消息会点名所属 WI，照它声明。',m.CC_RULE)
+        self.assertNotIn('不再改声明',m.CC_RULE)
+        # Codex is charged per request: its own description keeps per-request declaration.
+        self.assertIn('每条新的人类请求或独立任务各自登记一次，不跨请求沿用',m.DESCRIPTION)
         self.assertNotIn('人类消息触发',m.CC_RULE)
+        # Relay refuses /new on a conversation carrying an active WI; pulse_work_item says how to change sessions.
+        self.assertNotIn('/new',m.CC_RULE)
+        self.assertIn('换会话见 pulse_work_item 说明的“换会话”',m.CC_RULE)
         self.assertEqual(m.cc_transport(WI)['schema'],'cc_session_wi/v1')
+
+    def test_cc_rule_matches_the_relay_write_guard(self):
+        # The Relay write guard (sessionWiGuard) judges a write by the session's latest main-chain
+        # declaration, across requests; the CC rule says a declaration carries over to the next one.
+        guard=(Path(__file__).resolve().parents[2]/'Relay/runtime/cc-session-wi-guard.mjs').read_text()
+        self.assertIn('wi = sessionDeclaration(read(path));',guard)
+        self.assertIn('本会话尚未声明 WI',guard)
+        self.assertIn('在 Claude Code 会话里沿用到下一次声明',m.CC_RULE)
 
 
 if __name__=='__main__':

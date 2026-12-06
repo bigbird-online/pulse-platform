@@ -1,3 +1,4 @@
+import {cancelNativeRollover} from './native-session-rollover.js';
 import { abandonWiSwitch, switchInProgress } from './native-wi-switch.js';
 import {channelConversationAgent} from './channel-conversation.js';
 import type {
@@ -35,6 +36,10 @@ type RuntimeProcess = CCProcess | ConversationProcess;
 export type InboundChannelHint = 'telegram' | 'feishu';
 
 export interface CommandRuntime {
+  waitForRecovery?(tenantId:string,ticket?:import('./types.js').RecoveryTicket):Promise<void>;
+  beginRecoveryControl?(tenantId:string,intent?:import('./turn-custody.js').CustodyIntent):import('./types.js').RecoveryControl;
+  runRecovery?(tenantId:string):Promise<void>;
+  retryRecovery?(tenantId:string):Promise<void>;
   spawn(config: SpawnConfig & { runtime?: ConversationRuntimeId; conversationRuntimePreference?: ConversationRuntimeId[]; codexThreadId?: string; codexYoloDefault?: boolean }): Promise<RuntimeProcess>;
   send(tenantId: string, message: StreamJsonMessage, options?: import('./types.js').TurnSubmitOptions): Promise<void>;
   /** Submit a crash-retryable control-plane turn with a durable idempotency key. */
@@ -1695,25 +1700,31 @@ export async function handleReset(userId: string, agentId: string, deps: Command
   if (switchInProgress(poolKey)) return { text: '一次 /wi switch 正在替换会话，完成后再 /reset；未做任何改动。' };
   const before = stateManager?.getSession(poolKey);
   const resetAt = new Date().toISOString();
+  let recoveryControl:import('./types.js').RecoveryControl|undefined;
   // Stop old automatic WI continuation before terminating its native process.
   // /reset deliberately does not ask SCL to release or transfer WI authority.
   try {
+    recoveryControl=runtime.beginRecoveryControl?.(poolKey);
     if (before && stateManager) {
       stateManager.updateSession(poolKey, { sclBusinessDispatchAllowed: false });
       // An unfinished /wi switch never applies to the session this reset makes (native-wi-switch.ts).
       if (before.pendingWiSwitch) abandonWiSwitch(stateManager, poolKey, '/reset');
       stateManager.flushStrict();
     }
-    if (runtime.get(poolKey)) await runtime.kill(poolKey);
+    cancelNativeRollover(runtime,poolKey);
+    await runtime.kill(poolKey);
   } catch (error) {
+    if(recoveryControl?.canSubmit())await recoveryControl.finish('failed');
     return { text: `重置 session 失败；旧 session 未释放。诊断：${error instanceof Error ? error.message : String(error)}` };
   }
 
+  if(recoveryControl&&!recoveryControl.canSubmit())return {text:'本次重置已被后续会话操作取代。'};
   const oldAgentSessionId = agent.sessionId;
   const oldFeishuSessionId = agent.feishu?.sessionId;
   const newSessionId = router.resetSession(userId, agent.id, deps.inboundChannel === 'feishu' ? 'feishu' : undefined);
-  if (!newSessionId) return { text: '重置 session 失败；旧 session 未释放。' };
+  if (!newSessionId){if(recoveryControl?.canSubmit())await recoveryControl.finish('failed');return { text: '重置 session 失败；旧 session 未释放。' };}
 
+  const discardedPending=stateManager?.getSession(poolKey)?.pendingMaintenanceTurns??[];
   try {
     if (stateManager) {
       const configuredRuntime = agent.conversationRuntime?.runtime
@@ -1734,6 +1745,7 @@ export async function handleReset(userId: string, agentId: string, deps: Command
         terminalWorkItemRuntimeBinding: undefined,
         pendingWorkItemEntry: undefined,
         pendingWiSwitch: undefined,
+        pendingMaintenanceTurns: [],
         // A pending rollover keeps its original request and binds the session this reset made as its stand-in.
         ...(before?.pendingNativeRollover ? { pendingNativeRollover: { ...before.pendingNativeRollover, standInSessionId: newSessionId } } : {}),
         activeWorkItemRuntimeBinding: undefined,
@@ -1743,7 +1755,7 @@ export async function handleReset(userId: string, agentId: string, deps: Command
         ] : before?.stoppedWorkItemEntries,
         forcedSessionResets: before ? [
           ...(before.forcedSessionResets ?? []),
-          { sessionId: before.sessionId, resetAt, ...(before.activeWorkItemRuntimeBinding ? { binding: before.activeWorkItemRuntimeBinding } : {}) },
+          {sessionId:before.sessionId,resetAt,...(before.activeWorkItemRuntimeBinding?{binding:before.activeWorkItemRuntimeBinding}:{}),...(discardedPending.length?{pendingTurns:discardedPending}:{})},
         ] : undefined,
         interruptedUserMessage: undefined,
         wasBusyAtShutdown: undefined,
@@ -1761,13 +1773,16 @@ export async function handleReset(userId: string, agentId: string, deps: Command
       if (before) stateManager.updateSession(poolKey, before);
       else stateManager.removeSession(poolKey);
     }
+    if(recoveryControl?.canSubmit())await recoveryControl.finish('failed');
     return { text: `重置 session 失败；旧 session 未释放。诊断：${error instanceof Error ? error.message : String(error)}` };
   }
 
+  await recoveryControl?.finish('ready');
   if (runtime.clearYoloMode) runtime.clearYoloMode(poolKey);
   else runtime.setYoloMode?.(poolKey, false);
   return { text: [
     '已强制重置 session；历史上下文已丢弃。',
+    discardedPending.length?'旧排队消息已随旧会话保留在重置审计中，不会投进新会话。':'',
     `${agent.emoji} ${agent.name} 已开启新对话。\nSession: ${newSessionId.slice(0, 8)}...`,
     before?.activeWorkItemRuntimeBinding || before?.pendingWorkItemEntry
       ? '旧 WI 关联已保留审计；此操作不改变 Harness 中的 WI 权限或状态。'
@@ -1809,23 +1824,19 @@ export async function handleStop(userId: string, agentId: string, deps: CommandD
   }
 }
 
-export async function handleKill(userId: string, agentId: string, deps: CommandDeps): Promise<CommandResult> {
-  const { router, runtime } = deps;
-  const agent = agentId
-    ? router.getAgents(userId).find(a => a.id === agentId)
-    : router.getActiveAgent(userId);
-  if (!agent) {
-    return { text: '无活跃 Agent。' };
-  }
-
-  const poolKey = router.poolKey(userId, agent.id);
-  const proc = runtime.get(poolKey);
-  if (!proc) {
-    return { text: `${agent.emoji} ${agent.name} 未启动，无需终止。` };
-  }
-
-  await runtime.kill(poolKey);
-  return { text: `已终止 ${agent.emoji} ${agent.name} 进程。下次发消息时自动重启。` };
+export async function handleKill(userId:string,agentId:string,deps:CommandDeps):Promise<CommandResult>{
+  const {router,runtime}=deps;
+  const agent=agentId?router.getAgents(userId).find(a=>a.id===agentId):router.getActiveAgent(userId);
+  if(!agent)return {text:'无活跃 Agent。'};
+  const poolKey=router.poolKey(userId,agent.id),proc=runtime.get(poolKey);
+  let control:import('./types.js').RecoveryControl|undefined;
+  try{control=runtime.beginRecoveryControl?.(poolKey);cancelNativeRollover(runtime,poolKey);await runtime.kill(poolKey);}
+  catch(error){if(control?.canSubmit())await control.finish('failed');return {text:`终止失败；原消息保留。诊断：${String(error)}`};}
+  const retained=deps.stateManager?.getSession(poolKey);
+  const pending=!!(retained?.pendingMaintenanceTurns?.length||retained?.pendingNativeRollover||retained?.pendingWiSwitch);
+  if(control&&!control.canSubmit())return {text:'本次终止已被后续会话操作取代。'};
+  await control?.finish(pending?'retry':'ready');
+  return {text:`${proc?'已终止':'未启动'} ${agent.emoji} ${agent.name} ${proc?'进程。':'，无需终止。'}${pending?'排队消息仍保留，请发 /restart 重试恢复。':'下次发消息时自动启动。'}`};
 }
 
 export async function handleRestart(userId: string, agentId: string, deps: CommandDeps): Promise<CommandResult> {
@@ -1839,10 +1850,39 @@ export async function handleRestart(userId: string, agentId: string, deps: Comma
 
   const poolKey = router.poolKey(userId, agent.id);
 
-  await acquireConversation({
-    poolKey, agent, runtime, stateManager: deps.stateManager,
-    channel: deps.inboundChannel ?? 'telegram', intent: 'restart',
-  });
+  const retained=deps.stateManager?.getSession(poolKey);
+  const hasPending=!!(retained?.pendingMaintenanceTurns?.length||retained?.pendingNativeRollover||retained?.pendingWiSwitch||retained?.wasBusyAtShutdown);
+  if(runtime.retryRecovery){
+    try {await runtime.retryRecovery(poolKey);}
+    catch(error){
+      // Legacy runtimes without a registered canonical plan still use ordinary same-session restart.
+      if(hasPending||!(error instanceof Error)||error.message!=='recovery_operation_unavailable')
+        return {text:`本会话恢复尚未完成；原消息保留。诊断：${error instanceof Error?error.message:String(error)}`};
+    }
+    if(hasPending)return {text:`${agent.emoji} ${agent.name} 已按原会话恢复保留消息，可继续对话。`};
+  }
+
+  let control:import('./types.js').RecoveryControl|undefined;
+  try{
+    control=runtime.beginRecoveryControl?.(poolKey,'resume');
+    cancelNativeRollover(runtime,poolKey);
+    // Validate the retained identity before stopping its process, as acquisition does.
+    conversationLaunch({poolKey,agent,session:deps.stateManager?.getSession(poolKey),channel:deps.inboundChannel??'telegram',intent:'restart'});
+    await runtime.kill(poolKey);
+    if(control&&!control.canSubmit())throw new Error('recovery_cancelled');
+    const afterKill=deps.stateManager?.getSession(poolKey);
+    if(afterKill?.pendingMaintenanceTurns?.length||afterKill?.pendingNativeRollover||afterKill?.pendingWiSwitch){
+      // kill may have just handed an acknowledged runtime queue back to state.
+      // End the control while keeping the gate closed; only the full canonical plan opens it.
+      await control?.finish('retry');control=undefined;
+      if(!runtime.retryRecovery)throw new Error('recovery_operation_unavailable');
+      await runtime.retryRecovery(poolKey);
+      return {text:`${agent.emoji} ${agent.name} 已按原会话恢复保留消息，可继续对话。`};
+    }
+    await acquireConversation({poolKey,agent,runtime,stateManager:deps.stateManager,
+      channel:deps.inboundChannel??'telegram',intent:'restart',recovery:control});
+    await control?.finish('ready');
+  }catch(error){if(control?.canSubmit())await control.finish('failed');return {text:`重启尚未完成；原消息保留。诊断：${String(error)}`};}
 
   return { text: `已重启 ${agent.emoji} ${agent.name}。` };
 }

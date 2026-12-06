@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 from typing import Any, overload
+import unicodedata
 
 from . import guide, workflow
 from .repository_identity import repository_values
@@ -35,12 +36,38 @@ def event(kind: str, **payload: Any) -> Json:
     return {"kind": kind, "payload": payload}
 
 
+# Characters Git would read as a pattern rather than a literal path. A backslash
+# is refused too, so the only escape a written pattern holds is the one that
+# keeps a trailing space (see git_workspaces.pattern).
+PATTERN_CHARACTERS = frozenset("*?[]\\")
+
+
 def sparse_paths(value: Any) -> list[str]:
+    """Literal relative paths in any UTF-8 spelling, kept exactly as given.
+
+    No Unicode normalization: Git matches sparse patterns byte for byte, so a
+    normalized path could name nothing in the tree while `sparse-checkout list`
+    echoes it back as applied. Whether a spelling exists in the tree is checked
+    by the Git adapter before any Git change."""
     if value == []:
         return []
     paths = workflow.resource_paths(value)
-    if any(not re.fullmatch(r"[A-Za-z0-9_./-]+", path) for path in paths):
-        raise Rejected("invalid_input", "Sparse paths must be literal relative paths")
+    for path in paths:
+        try:
+            path.encode("utf-8")
+        except UnicodeError:
+            problem = "is not valid UTF-8"
+        else:
+            problem = (
+                "contains a control character"
+                if any(unicodedata.category(c) in {"Cc", "Zl", "Zp"} for c in path)
+                else "contains a pattern character (* ? [ ] \\)"
+                if PATTERN_CHARACTERS & set(path)
+                else ""
+            )
+        if problem:
+            raise Rejected("invalid_input",
+                           "Sparse paths must be literal relative paths: " + repr(path) + " " + problem)
     return paths
 
 
@@ -94,13 +121,21 @@ def same_repository(admitted: Json | None, original: Json) -> bool:
 # WI's workspaces. Requested, started, unknown and proven-absent effects may
 # still act (absence may begin a new round) and keep them.
 SETTLED_STATUSES = frozenset({"observed_success", "cancelled", "observed_failure"})
+# Effects that never write a workspace, so an ended WI's reclaim need not wait
+# for them. A verifier dispatch writes only its own dispatch directory
+# (`dispatch_root/<effect_id>`) from the journal's fixed candidate bytes, and
+# its verdict can no longer change an ended WI; an unknown or proven-absent
+# dispatch may stay so forever (no session file, nothing cancels it).
+WORKSPACE_FREE_KINDS = frozenset({"verification_dispatch"})
 
 
 def unsettled(state: Json) -> bool:
-    """Whether an original effect may still act, so retirement must wait."""
+    """Whether an original effect may still act on a workspace, so the ended
+    WI's retirement must wait."""
     return any(
         e["status"] not in SETTLED_STATUSES
         and e["effect_kind"] != "workspace_retire"
+        and e["effect_kind"] not in WORKSPACE_FREE_KINDS
         for e in state["effects"].values()
     )
 
@@ -585,7 +620,8 @@ def can_begin(state: Json, effect: Json) -> None:
 
 
 def withdrawal(state: Json, effect: Json) -> list[Json]:
-    """Undo the request of a cancelled allocation or revision that never acted.
+    """Undo the request of an allocation or revision that never acted: one
+    cancelled as obsolete, or one that failed before any Git change.
 
     A revision restores the resource's last confirmed record; an allocation
     removes its never-created resource and frees a replaced predecessor.

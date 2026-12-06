@@ -94,7 +94,7 @@ def test_hostile_text_is_escaped_and_only_web_links_survive(tmp_path):
     block = text.split('id="artifact-state">', 1)[1].split("</script>", 1)[0]
     assert "<" not in block and json.loads(block)["pull_requests"]["b#8"] == state[
         "pull_requests"]["b#8"]
-    assert "确认 PR javascript:alert(4)//x#8 是否合并" in text
+    assert "待确认合并 PR javascript:alert(4)//x#8" in text
     assert project_page.link("javascript:alert(1)", "x") == "x"
     assert project_page.link("data:text/html,x", "<b>") == "&lt;b&gt;"
 
@@ -186,6 +186,21 @@ def test_changes_requested_pr_names_the_resubmit_step(tmp_path):
     steps = project_page.next_steps(response)
     assert any("重新登记" in action and "60" in why for _, action, why in steps)
     assert "无待办" not in project_page.next_strip(response)
+
+
+def test_a_later_round_below_60_names_the_close_step(tmp_path):
+    from tests_rewrite.test_pull_requests import review, rig_with_pr, submit, view
+
+    rig, candidate = rig_with_pr(tmp_path)
+    original(review(rig, candidate, 70))
+    original(review(rig, original(submit(rig, "c" * 40))["candidate_id"], 59))
+    response = view(rig)
+    assert response["next_action"]["intent"] == "withdraw_pull_request"
+    steps = project_page.next_steps(response)
+    [(_, action, why)] = [s for s in steps if "PR" in s[1]]
+    assert action.startswith("关闭 PR") and why == "第 2 轮审核 59 分，低于 60"
+    # The close step already names the action: no duplicate raw command line.
+    assert not [s for s in steps if s[1] == "withdraw_pull_request"]
 
 
 def test_failed_sidecar_write_neither_misreports_nor_lets_an_old_commit_win(

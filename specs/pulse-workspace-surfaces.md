@@ -19,7 +19,7 @@ authority: one Pulse Agent and registered execution surfaces
 
 `pulse-space/` 持有共享 identity、MALIK、memory 和 Harness principal。每个 surface 定义自己的入口、能力和取证方式。一个 WI 在 surface 之间接续时仍是同一个 `pulse`，active authority 通过 checkpoint/dormant/adoption/recovery 迁移。
 
-`chatgpt-github-pulse-space/` 已删除，`surface_v1_chatgpt_github` 与 Vultr 的 `surface_v1_cloud_linux_b` 只在 `retired_surfaces` 中留作历史计量归属。`vultr-pulse-space/` 不再是执行面，只存放仍在使用的脚本、systemd 单元、skill、Specs 与历史 memo。
+`chatgpt-github-pulse-space/` 已删除，`surface_v1_chatgpt_github` 与 Vultr 的 `surface_v1_cloud_linux_b` 只在 `retired_surfaces` 中留作历史计量归属。`vultr-pulse-space/` 已于 2026-11-23 删除（WI215）：脚本与 unit 迁到 `Scripts/monitoring/`、`Scripts/relay-cron-runtime-state.py`、`Relay/deploy/`，memo 并入 `pulse-space/memo/`。
 
 ## 2. 文件拓扑
 

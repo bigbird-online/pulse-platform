@@ -1,15 +1,23 @@
-import { nextTurnSeq, type MaintenanceBarrier } from './maintenance-barrier.js';
+import {persistCustodyStrict,awaitRecoveryAdmission,replayPendingTurns} from './shutdown-interrupts.js';
+import {TurnCustodyTransferred,type RuntimeKillOptions,type CustodyBatch,type CustodyIntent} from './turn-custody.js';
+import { nextTurnSeq, type QueuedTurn, type MaintenanceBarrier } from './maintenance-barrier.js';
 import { ccToolUses, publicWorkEvents, toolTurnEffect } from './work-process-events.js';
 import { redactRuntimeDiagnostic } from './public-runtime-failure.js';
 import { humanMessageProof, createCollaborationCapture, type CapturedAttempt, type CollaborationCapture } from './collaboration-capture.js';
 import { isBoundConversationRuntime, runtimeAuthorityRef, usageRuntimeForConversation, type RuntimeUsageBinding } from './runtime-usage-binding.js';
 import { EventEmitter } from 'node:events';
+import {
+  beginConversationEntry, endConversationEntry, failConversationEntry, forgetConversationEntries, startConversationEntry,
+  type ConversationEntryHold,
+} from './conversation-address.js';
 import { randomUUID } from 'node:crypto';
 import { resolvePulseRuntimePriority } from './codex-defaults.js';
 import { RuntimeUsageSealError, type RuntimeUsageBaselineReadback, type RuntimeUsageSealReadback } from './runtime-usage-seal.js';
 import type { CcUsageMeasurement } from './cc-usage-measurement.js';
 import { isRuntimeNotificationTurnMessage, RUNTIME_NOTIFICATION_TURN_ORIGIN } from './runtime-background-work.js';
 import { ContextRolloverHints, carriesRolloverHint, withRolloverHint, withoutRolloverHint } from './context-rollover-hint.js';
+import { compactContinueTurn, compactTurn, compactTurnSession, isCompactContinueTurn, isCompactTurn, warnCompactContinueDropped,
+  warnCompactDropped } from './cc-compact.js';
 import { internalTurnRefused, settleInternalTurn, withoutInternalTurnFence } from './internal-turn-fence.js';
 import type {
   AgentConfig,
@@ -20,8 +28,15 @@ import type {
   ConversationRuntimeFallbackEvent,
   ConversationRuntimeId,
   ConversationTurnContext,
+  CompactDoneEvent,
+  CompactRequestEvent,
+  ContextUsage,
   TurnArrival,
   TurnSubmitOptions,
+  RecoveryControl,
+  RecoveryTicket,
+  RecoveryOwner,
+  RecoveryTaskRunner,
   ConversationTurnEffect,
   Pool,
   ProcessState,
@@ -32,28 +47,6 @@ import type {
   PoolExitMeta,
   TurnInputReceiver,
 } from './types.js';
-
-// CC triggers auto-compact at 80%; mirror the same threshold for Relay-injected /compact.
-const CC_AUTO_COMPACT_THRESHOLD = 80;
-
-/**
- * Extract context usage directly from CC's `result.context_window` field.
- * CC computes: total_input_tokens = input + cache_creation + cache_read,
- * used_percentage = min(100, round(total / context_window_size * 100)).
- * This is the same number shown in CC's own /context command, so it is the
- * authoritative source — no need for Relay to recompute or approximate.
- */
-function extractCcContextUsage(msg: StreamJsonMessage): { usedPct: number; windowSize: number } | undefined {
-  if (msg.type !== 'result') return undefined;
-  const cw = (msg as StreamJsonMessage & {
-    context_window?: { used_percentage?: number; context_window_size?: number };
-  }).context_window;
-  if (!cw) return undefined;
-  const usedPct = Number(cw.used_percentage);
-  const windowSize = Number(cw.context_window_size);
-  if (!Number.isFinite(usedPct) || !Number.isFinite(windowSize) || windowSize <= 0) return undefined;
-  return { usedPct, windowSize };
-}
 
 /** Percent string for UI. */
 export function formatContextSoftWarningPercent(ratio: number): string {
@@ -98,6 +91,8 @@ export interface ConversationProcess {
   /** Exact Host process admission; this does not reopen canonical usage. */
   measurementBaselineReference?:import('./canonical-measurement-baseline.js').CanonicalMeasurementBaselineReference;
   codexThreadId?: string;
+  /** CC pool: the spawn instance (CCProcess.instance) a process-fenced turn names. */
+  instance?: string;
   lastActivity: number;
   spawnedAt: number;
   restartCount: number;
@@ -151,7 +146,10 @@ export interface ConversationRuntimeAdapter {
   activateRuntimeUsageBaseline?(tenantId: string): Promise<RuntimeUsageBaselineReadback>;
   /** Seal host-bound usage and return a digest-validated artifact readback. */
   sealRuntimeUsage?(tenantId: string): Promise<RuntimeUsageSealReadback>;
-  kill(tenantId: string): Promise<void>;
+  prepareCustody?(tenantId?:string,intent?:CustodyIntent):CustodyBatch[];
+  custodyKeys?():string[];
+  releaseCustody?():void;
+  kill(tenantId: string,options?:RuntimeKillOptions): Promise<void>;
   killAll(): Promise<void>;
   get(tenantId: string): ConversationProcess | undefined;
   getAll(): ConversationProcess[];
@@ -178,6 +176,12 @@ export interface ConversationRuntimeAdapter {
   on(event: 'turn-effect', handler: (tenantId: string, effect: ConversationTurnEffect) => void): void;
   on(event: 'stream-delta', handler: (tenantId: string, delta: string, correlationId?: string) => void): void;
   on(event: 'native-trace', handler: (tenantId: string, trace: Record<string, unknown>) => void): void;
+  /** CC print mode: the occupancy a turn attempt committed with its own successful result. */
+  on(event: 'context-usage', handler: (tenantId: string, usage: ContextUsage) => void): void;
+  /** CC print mode: an Agent's request_compact, confirmed by its turn's own successful result. */
+  on(event: 'compact-request', handler: (tenantId: string, request: CompactRequestEvent) => void): void;
+  /** CC print mode: the compaction a compact turn ran is done, confirmed by that turn's own successful result. */
+  on(event: 'compact-done', handler: (tenantId: string, done: CompactDoneEvent) => void): void;
   emitShutdown(): Set<string>;
   /** Drain busy sessions until all transition out of busy state, or timeout.
    *  Returns the set of tenantIds still busy at timeout. Optional — adapters
@@ -190,6 +194,15 @@ export interface ConversationRuntimeManager extends Omit<ConversationRuntimeAdap
   register(adapter: ConversationRuntimeAdapter): void;
   send(tenantId: string, message: StreamJsonMessage, options?: TurnSubmitOptions): Promise<void>;
   sendIdempotent(tenantId: string, message: StreamJsonMessage, idempotencyKey: string, options?: TurnSubmitOptions): Promise<void>;
+  waitForRecovery(poolKey: string, ticket?: RecoveryTicket): Promise<void>;
+  beginRecoveryControl(poolKey: string,intent?:CustodyIntent): RecoveryControl;
+  prepareMaintenance():void;
+  maintenanceUnsecured():number;
+  releaseMaintenance():void;
+  prepareShutdown():void;
+  runRecovery(poolKey: string): Promise<void>;
+  registerRecovery(poolKey: string, operation: Parameters<RecoveryTaskRunner>[1], owner: RecoveryOwner): void;
+  retryRecovery(poolKey: string): Promise<void>;
   abortTurn(tenantId: string): Promise<void>;
   setModel(tenantId: string, model: ConversationModelRoute): Promise<void>;
   listModels(tenantId: string): Promise<ConversationRuntimeModelOption[]>;
@@ -303,6 +316,9 @@ export function createPoolConversationAdapter(
     preparesInput: pool.preparesInput === true,
     fencesInternalTurns: pool.fencesInternalTurns === true,
     injectInput: pool.injectInput,
+    prepareCustody:pool.prepareCustody,
+    custodyKeys:pool.custodyKeys,
+    releaseCustody:pool.releaseCustody,
     kill: pool.kill,
     killAll: pool.killAll,
     get(tenantId: string): ConversationProcess | undefined {
@@ -322,15 +338,45 @@ export function createPoolConversationAdapter(
   };
 }
 
-export function createConversationRuntimeManager(options: { collaborationCapture?: CollaborationCapture; env?: NodeJS.ProcessEnv; resolveMeteringAgent?: (poolKey: string) => string | undefined;
+export function createConversationRuntimeManager(options: {
+  /** Return manager-owned, unadmitted fallback turns to the existing pending list before control/shutdown. */
+  stateManager?:import('./types.js').StateManager;
+  retainQueuedTurns?: (turns:QueuedTurn[])=>void;
+  collaborationCapture?: CollaborationCapture; env?: NodeJS.ProcessEnv; resolveMeteringAgent?: (poolKey: string) => string | undefined;
+  /** Host readback includes committed native requests not yet adopted into session flags. */
+  nativeRecoveryPending?: (poolKey: string) => boolean;
   /** Deployment maintenance barrier: new turns wait while it is held. */
-  barrier?: Pick<MaintenanceBarrier, 'admit'> } = {}): ConversationRuntimeManager {
+  barrier?: Pick<MaintenanceBarrier, 'admit'> & Partial<Pick<MaintenanceBarrier, 'waitForRecovery' | 'beginRecoveryControl' | 'runRecovery' | 'retryRecovery' | 'registerRecovery'>> } = {}): ConversationRuntimeManager {
   const capture = options.collaborationCapture ?? createCollaborationCapture(
     (options.env ?? process.env)['PULSE_COMPUTECOST_RECEIPT_DIR'],
     {onError:()=>console.warn('ComputeCost execution evidence write failed')});
   const adapters = new Map<ConversationRuntimeId, ConversationRuntimeAdapter>();
   const tenantRuntime = new Map<string, ConversationRuntimeId>();
   const tenantConfig = new Map<string, ConversationSpawnConfig>();
+  type CustodyPause={confirmed:boolean;promise:Promise<void>;release():void;baseline?:Partial<import('./types.js').PersistedSession>;sessionId?:string;binding?:CustodyBatch['binding'];publication?:ConversationSpawnConfig['adoptionFence'];runtime?:ConversationRuntimeId;hadInFlight?:boolean;head?:ActiveTurn};
+  type AdoptionEpoch=AbortController&{custody?:CustodyPause};
+  const adoptionEpochs = new Map<string, AdoptionEpoch>();
+  let custodyFrozen=false,shutdownPrepared=false;
+  function pauseCustody(key:string):CustodyPause{
+    const epoch=adoptionEpoch(key);if(epoch.custody)return epoch.custody;
+    let release!:()=>void;const promise=new Promise<void>(resolve=>{release=resolve;});
+    return epoch.custody={confirmed:false,promise,release};
+  }
+  function finishCustody(key:string,expected?:CustodyPause):void{
+    const epoch=adoptionEpochs.get(key);if(!epoch?.custody||(expected&&epoch.custody!==expected))return;
+    epoch.custody.release();epoch.custody=undefined;
+  }
+  const adoptionControls = new Map<string, RecoveryControl>();
+  function adoptionEpoch(poolKey: string): AdoptionEpoch {
+    let epoch = adoptionEpochs.get(poolKey);
+    if (!epoch) { epoch = new AbortController(); adoptionEpochs.set(poolKey, epoch); }
+    return epoch;
+  }
+  function invalidateAdoptions(poolKey?: string): void {
+    if (poolKey !== undefined) { const old=adoptionEpochs.get(poolKey);old?.custody?.release();old?.abort();adoptionEpochs.set(poolKey,new AbortController());return; }
+    for (const epoch of adoptionEpochs.values()) epoch.abort();
+    adoptionEpochs.clear();
+  }
   const emitter = new EventEmitter();
   emitter.setMaxListeners(0);
 
@@ -339,6 +385,7 @@ export function createConversationRuntimeManager(options: { collaborationCapture
     receiptConfig?: ConversationSpawnConfig;
     message: StreamJsonMessage;
     sawResponse: boolean;
+    completed?: boolean;
     fallbackInProgress: boolean;
     recoveryRequiredEmitted: boolean;
     attemptedFallbacks: Set<ConversationRuntimeId>;
@@ -393,9 +440,6 @@ export function createConversationRuntimeManager(options: { collaborationCapture
   // belongs to the just-settled child, never to the next queued turn.
   const terminalResultErrors = new Set<string>();
 
-  // Dedup auto-compact injection per (tenantId, sessionId) so we only inject once
-  // per conversation. /new resets the sessionId naturally; explicit kill clears below.
-  const compactInjectedSessions = new Set<string>();
   // Context facts per (tenant, native session); a session's turns may carry a
   // rollover hint. Compaction counts are kept per native session across
   // restarts. Facts belong to the session of the process that produced them:
@@ -418,9 +462,13 @@ export function createConversationRuntimeManager(options: { collaborationCapture
     const config = tenantConfig.get(tenantId);
     return config?.computeCostBinding?.work_item_id ?? config?.meteringWorkItemId;
   };
-  /** The turn's input opened by the hint its receiving session calls for, and by no hint of another session. */
-  const hintedInput = (tenantId: string, input: StreamJsonMessage, session: string | undefined): StreamJsonMessage => {
-    const hint = rolloverHints.take(tenantId, session);
+  /** The turn's input opened by the hint its receiving session calls for, and by no hint of another session.
+   *  The rollover hint wins; the occupancy line only where `occupancy` (CC print mode), naming
+   *  request_compact only where the receiving process registered it (`compactEntry`). */
+  const hintedInput = (tenantId: string, input: StreamJsonMessage, session: string | undefined,
+    occupancy = false, compactEntry = false): StreamJsonMessage => {
+    const hint = rolloverHints.take(tenantId, session)
+      ?? (occupancy ? rolloverHints.occupancyHint(tenantId, session, compactEntry) : undefined);
     return hint ? withRolloverHint(input, hint) : withoutRolloverHint(input);
   };
   /** One turn's preparation: decided for each receiving session, kept as written when replayed into the same one. */
@@ -428,44 +476,14 @@ export function createConversationRuntimeManager(options: { collaborationCapture
     let preparedFor: string | undefined;
     return (input: StreamJsonMessage, receiver: TurnInputReceiver): StreamJsonMessage => {
       const session = nativeOf(tenantId, receiver.sessionId);
-      if (preparedFor !== undefined && preparedFor === session) return input;
-      preparedFor = session;
+      const receiving = JSON.stringify([session ?? null, receiver.compactEntry === true]);
+      if (preparedFor !== undefined && preparedFor === receiving) return input;
+      preparedFor = receiving;
       // Interactive CC reports no compaction boundaries to Relay: no hint there.
-      return receiver.mode === 'interactive' ? withoutRolloverHint(input) : hintedInput(tenantId, input, session);
+      return receiver.mode === 'interactive' ? withoutRolloverHint(input)
+        : hintedInput(tenantId, input, session, true, receiver.compactEntry === true);
     };
   };
-
-  function evaluateContextAutoCompact(adapter: ConversationRuntimeAdapter, tenantId: string, msg: StreamJsonMessage): void {
-    if (adapter.id !== 'cc') return;
-    const usage = extractCcContextUsage(msg);
-    if (!usage) return;
-    if (usage.usedPct < CC_AUTO_COMPACT_THRESHOLD) return;
-
-    const config = tenantConfig.get(tenantId);
-    const sessionId = config?.sessionId ?? 'unknown-session';
-    const dedupKey = `${tenantId}:${sessionId}`;
-    if (compactInjectedSessions.has(dedupKey)) return;
-    compactInjectedSessions.add(dedupKey);
-
-    console.warn({
-      ts: new Date().toISOString(),
-      level: 'warn',
-      msg: 'Context threshold reached, injecting /compact',
-      tenantId,
-      sessionId: sessionId.slice(0, 8),
-      usedPct: usage.usedPct,
-      windowSize: usage.windowSize,
-    });
-
-    // Inject /compact directly via the adapter (bypasses activeTurns so the
-    // in-flight user turn is not overwritten). /compact is supportsNonInteractive
-    // in CC so it runs in both print and interactive modes.
-    capture?.gap(activeTurns.get(tenantId)?.[0]?.receipt, 'automatic_compaction');
-    void adapter.send(tenantId, { type: 'human', content: '/compact' }).catch(() => {
-      // Best-effort: if the process is gone the session will end naturally.
-      compactInjectedSessions.delete(dedupKey);
-    });
-  }
 
   function adapterFor(runtime: ConversationRuntimeId): ConversationRuntimeAdapter {
     const adapter = adapters.get(runtime);
@@ -487,6 +505,13 @@ export function createConversationRuntimeManager(options: { collaborationCapture
     }
 
     throw new Error(`No conversation runtime process for tenant ${tenantId}`);
+  }
+
+  /** The entry each started run holds (conversation-address), released only by that run. */
+  const runEntries = new Map<string, ConversationEntryHold>();
+  function releaseRunEntry(tenantId: string, hold: ConversationEntryHold | undefined): void {
+    if (hold && runEntries.get(tenantId) === hold) runEntries.delete(tenantId);
+    endConversationEntry(tenantId, hold);
   }
 
   function isActiveAdapterEvent(adapter: ConversationRuntimeAdapter, tenantId: string): boolean {
@@ -518,10 +543,124 @@ export function createConversationRuntimeManager(options: { collaborationCapture
     return { computeCostBinding: undefined, measurementBaselineReference: undefined };
   }
 
-  async function fallbackActiveTurn(
+  type FallbackOperation={active:boolean;pending:Set<ActiveTurn>;promise:Promise<boolean>;released:Promise<void>;release():void;isCurrent():boolean};
+  const activeFallbacks=new Map<string,FallbackOperation>();
+  function prepareOwners(key?:string,intent:CustodyIntent='cancel'):void{
+    const batches=[...adapters.values()].flatMap(adapter=>adapter.prepareCustody?.(key,intent)??[]);
+    const unsupported=[...adapters.values()].filter(adapter=>!adapter.prepareCustody).flatMap(adapter=>adapter.getAll()).filter(proc=>key===undefined||proc.tenantId===key);
+    for(const proc of unsupported){pauseCustody(proc.tenantId).confirmed=false;}
+    if(unsupported.length)throw new Error('runtime_custody_unsupported');
+    for(const [tenantId,operation] of activeFallbacks){
+      if(key!==undefined&&key!==tenantId)continue;
+      if(!operation.pending.size)continue;
+      operation.active=false; // frozen, still the owner if strict confirmation fails
+      const owned=[...operation.pending];
+      batches.push({tenantId,runtime:tenantRuntime.get(tenantId)??'cc',turns:owned.map(turn=>({message:turn.message,
+        seq:turn.context.arrival!.seq,queuedAt:Date.now(),turn:turn.context})),
+        commit(){for(const turn of owned)operation.pending.delete(turn);if(!operation.pending.size){operation.release();if(activeFallbacks.get(tenantId)===operation)activeFallbacks.delete(tenantId);}}});
+    }
+    const affected=new Set(batches.filter(batch=>batch.turns.length||batch.interruption).map(batch=>batch.tenantId));
+    if(key!==undefined&&adoptionEpochs.get(key)?.custody)affected.add(key);
+    for(const tenantId of affected){
+      const paused=pauseCustody(tenantId);paused.confirmed=false;
+      paused.binding??=batches.find(batch=>batch.tenantId===tenantId&&batch.runtime===tenantRuntime.get(tenantId))?.binding;
+      paused.publication??=tenantConfig.get(tenantId)?.adoptionFence;paused.runtime??=tenantRuntime.get(tenantId);
+      if(paused.hadInFlight===undefined){paused.hadInFlight=batches.some(batch=>batch.tenantId===tenantId&&batch.interruption);if(paused.hadInFlight)paused.head=activeTurns.get(tenantId)?.[0];}
+      if(custodyFrozen&&!paused.baseline&&options.stateManager){const saved=options.stateManager.getSession(tenantId);if(saved){paused.sessionId=saved.sessionId;paused.baseline={wasBusyAtShutdown:saved.wasBusyAtShutdown,interruptedUserMessage:saved.interruptedUserMessage,shutdownInterruptedAt:saved.shutdownInterruptedAt};}}
+    }
+    const writable=batches.filter(batch=>batch.turns.length||batch.interruption);
+    let restoredInterruption=false;
+    if(options.stateManager)for(const [tenantId,epoch] of adoptionEpochs){
+      if(key!==undefined&&key!==tenantId)continue;
+      const paused=epoch.custody,session=options.stateManager.getSession(tenantId);
+      if(paused?.baseline&&session?.sessionId===paused.sessionId&&((intent==='cancel'&&!custodyFrozen)||!batches.some(batch=>batch.tenantId===tenantId&&batch.interruption))){
+        options.stateManager.updateSession(tenantId,paused.baseline);restoredInterruption=true;
+      }
+    }
+    if(writable.length||restoredInterruption){
+      if(options.stateManager)persistCustodyStrict(options.stateManager,writable);
+      else if(options.retainQueuedTurns){
+        const rows=writable.flatMap(batch=>batch.turns.map(turn=>({tenantId:batch.tenantId,runtime:batch.runtime,...turn})));
+        const result=options.retainQueuedTurns(rows) as unknown;
+        if(result&&typeof (result as Promise<unknown>).then==='function'){void Promise.resolve(result).catch(()=>{});throw new Error('fallback_retention_must_be_synchronous');}
+        for(const batch of writable)if(batch.interruption)batch.confirm?.();
+      }else for(const batch of writable){if(!batch.confirm)throw new Error('custody_persistence_unavailable');batch.confirm();}
+    }
+    for(const batch of batches)batch.commit('durable-pending');
+    for(const tenantId of affected)pauseCustody(tenantId).confirmed=true;
+  }
+  function missingCustodyPlan(key: string): Parameters<MaintenanceBarrier['retryRecovery']>[1] {
+    const epoch = adoptionEpochs.get(key), paused = epoch?.custody, state = options.stateManager;
+    if (!epoch || !paused?.confirmed || !state) return undefined;
+    return async ticket => {
+      const binding = paused.binding;
+      const epochCurrent = () => !epoch.signal.aborted && adoptionEpochs.get(key) === epoch;
+      const publicationCurrent = () => tenantConfig.get(key)?.adoptionFence === paused.publication
+        && tenantRuntime.get(key) === paused.runtime;
+      const nativePending = () => {
+        const current = state.getSession(key);
+        return !!(current?.pendingNativeRollover || current?.pendingWiSwitch
+          || !options.nativeRecoveryPending || options.nativeRecoveryPending(key));
+      };
+      const recovery: RecoveryTicket = { ...ticket,
+        canSubmit: () => ticket.canSubmit() && epochCurrent() && publicationCurrent() && !!binding?.isCurrent() && !nativePending(),
+      };
+      const check = (received = false) => {
+        const completedByReceipt = received && !epoch.custody && !state.getSession(key)?.pendingMaintenanceTurns?.length;
+        if (!epochCurrent() || (!completedByReceipt && epoch.custody !== paused) || !paused.confirmed
+          || !recovery.canSubmit()) throw new Error('recovery_cancelled');
+      };
+      const session = state.getSession(key), config = tenantConfig.get(key), proc = manager.get(key);
+      if (!session || !config || !binding || !publicationCurrent() || !epochCurrent()) throw new Error('custody_recovery_session_changed');
+      if (nativePending()) throw new Error('custody_recovery_requires_canonical');
+      if (session.sessionId !== binding.sessionId()) throw new Error('custody_recovery_session_changed');
+      check();
+      if (proc && proc.state !== 'dead') {
+        // SDK init may update this original owner's native id in place.
+        if (proc.sessionId !== binding.sessionId()) throw new Error('custody_recovery_session_changed');
+      } else {
+        // A completed print-mode child can exit while held. Resume only its
+        // original pool publication, without creating a new manager publication.
+        if (paused.runtime !== 'cc' || (paused.hadInFlight && !paused.head?.completed))
+          throw new Error('custody_recovery_requires_canonical');
+        const spawned = await adapterFor('cc').spawn({ ...config, sessionId: session.sessionId, recoveryTicket: recovery, resume: true });
+        check();
+        if (!spawned.process || manager.get(key)?.process !== spawned.process) throw new Error('recovery_cancelled');
+      }
+      await replayPendingTurns(state, key, (message, submit) => {
+        check();
+        let received = false;
+        // Until the actual receipt, late admission must still own this publication.
+        // Afterwards the runtime's queue owns the turn under the conversation epoch.
+        const admission: RecoveryTicket = { ...recovery, isCurrent: () => recovery.isCurrent() && (received || recovery.canSubmit()) };
+        return manager.send(key, message, { ...submit, recovery: admission, onAccepted: () => {
+          received = true; submit.onAccepted?.();
+        } });
+      }, recovery);
+      check(true);
+    };
+  }
+  function returnFallbackCustody(tenantId:string):void{prepareOwners(tenantId,'cancel');}
+  function fallbackActiveTurn(adapter:ConversationRuntimeAdapter,tenantId:string,error:Error):Promise<boolean>{
+    if(custodyFrozen)return Promise.resolve(true);
+    const existing=activeFallbacks.get(tenantId);if(existing&&(existing.isCurrent()||existing.pending.size))return existing.promise;
+    const fence=tenantConfig.get(tenantId)?.adoptionFence;
+    let release!:()=>void;const released=new Promise<void>(resolve=>{release=resolve;});
+    const operation:FallbackOperation={active:true,pending:new Set(),promise:Promise.resolve(true),released,release,
+      isCurrent:()=>operation.active&&(!fence||fence.isCurrent())};
+    activeFallbacks.set(tenantId,operation);
+    operation.promise=performFallback(adapter,tenantId,error,operation).finally(()=>{
+      operation.active=false;
+      if(operation.pending.size===0){operation.release();if(activeFallbacks.get(tenantId)===operation)activeFallbacks.delete(tenantId);}
+    });
+    return operation.promise;
+  }
+
+  async function performFallback(
     adapter: ConversationRuntimeAdapter,
     tenantId: string,
     error: Error,
+    operation:FallbackOperation,
   ): Promise<boolean> {
     const queuedTurns = activeTurns.get(tenantId);
     const turn = queuedTurns?.[0];
@@ -548,6 +687,20 @@ export function createConversationRuntimeManager(options: { collaborationCapture
       return false;
     }
 
+    let detached: CustodyBatch[];
+    try { detached=adapter.prepareCustody?.(tenantId,'cancel')??[]; }
+    catch { return false; } // No handoff happened: preserve the source owner and forward its failure.
+    const rows=detached.flatMap(batch=>batch.turns);
+    const snapshot:ActiveTurn[]=[turn];
+    for(const row of rows){
+      if(snapshot.some(item=>item.context.arrival?.seq===row.seq))continue;
+      const tracked=queuedTurns?.find(item=>item.context===row.turn||item.context.arrival?.seq===row.seq);
+      if(tracked)snapshot.push({...tracked,message:row.message,context:row.turn??tracked.context});
+      else if(row.turn)snapshot.push({message:row.message,context:row.turn,sawResponse:false,fallbackInProgress:false,recoveryRequiredEmitted:false,attemptedFallbacks:new Set()});
+    }
+    if(!adapter.prepareCustody)for(const tracked of queuedTurns??[])if(!snapshot.includes(tracked))snapshot.push(tracked);
+    operation.pending=new Set(snapshot);
+    for(const batch of detached)batch.commit('fallback-runtime');
     turn.fallbackInProgress = true;
     turn.attemptedFallbacks.add(nextRuntime);
     // Collect previous session info for fallback context injection.
@@ -555,10 +708,11 @@ export function createConversationRuntimeManager(options: { collaborationCapture
     const fallbackReason = sanitizeRuntimeError(error);
     try {
       try {
-        await adapter.kill(tenantId);
+        await adapter.kill(tenantId,{queueDisposition:'transfer'});
       } catch {
         // The adapter may already have exited after emitting the error.
       }
+      if(!operation.isCurrent())return true;
       // Build fallback context so the new session knows why it was created.
       const fallbackContext = previousProc ? {
         previousSessionJsonlPath: `session-id:${previousProc.sessionId}`,
@@ -571,6 +725,7 @@ export function createConversationRuntimeManager(options: { collaborationCapture
         runtime: nextRuntime,
         fallbackContext,
       });
+      if(!operation.isCurrent())return true;
       tenantRuntime.set(tenantId, nextRuntime);
       emitter.emit('runtime-fallback', {
         tenantId,
@@ -586,7 +741,8 @@ export function createConversationRuntimeManager(options: { collaborationCapture
       // adapter drops that queue, so replay the accepted head and its still-
       // pending tail with their original identities on the replacement.
       const replacement = adapterFor(nextRuntime);
-      for (const queuedTurn of [...(queuedTurns ?? [turn])]) {
+      for (const queuedTurn of snapshot) {
+        if(!operation.isCurrent())return true;
         if (queuedTurn.receipt) {
           capture?.finish(queuedTurn.receipt, 'failed');
           rememberAttempt(tenantId, queuedTurn.receipt);
@@ -595,6 +751,9 @@ export function createConversationRuntimeManager(options: { collaborationCapture
         // the replacement session is another one unless the routing names it.
         if (internalTurnRefused(queuedTurn.message, replacement.get(tenantId))) {
           settleInternalTurn(queuedTurn.message, 'refused');
+          if (isCompactTurn(queuedTurn.message)) warnCompactDropped(tenantId, compactTurnSession(queuedTurn.message), 'session_or_process_changed');
+          else if (isCompactContinueTurn(queuedTurn.message)) warnCompactContinueDropped(tenantId, queuedTurn.message, 'session_or_process_changed');
+          operation.pending.delete(queuedTurn);if(operation.pending.size===0)operation.release();
           const index = queuedTurns?.indexOf(queuedTurn) ?? -1;
           if (index >= 0) queuedTurns!.splice(index, 1);
           if (queuedTurns?.length === 0) activeTurns.delete(tenantId);
@@ -608,10 +767,16 @@ export function createConversationRuntimeManager(options: { collaborationCapture
           queuedTurn.receipt?.ref);
         queuedTurn.context.hostAttemptRef = queuedTurn.receipt?.ref;
         if (queuedTurn.receipt) { rememberAttempt(tenantId, queuedTurn.receipt); capture?.linkHuman(queuedTurn.receipt, humanMessageProof(queuedTurn.message)); }
-        await replacement.send(tenantId, queuedTurn.message, queuedTurn.context);
+        const arrival=queuedTurn.context.arrival;
+        await awaitRecoveryAdmission(async submit=>{
+          queuedTurn.context.arrival=arrival?{...arrival,accepted:()=>submit.onAccepted?.()}:undefined;
+          await replacement.send(tenantId,queuedTurn.message,queuedTurn.context);
+          if(!replacement.admitsTurns)submit.onAccepted?.();
+        },{seq:arrival?.seq,recovery:arrival?.recovery},()=>{if(!operation.isCurrent())throw new Error('fallback_cancelled');operation.pending.delete(queuedTurn);if(operation.pending.size===0)operation.release();arrival?.accepted();});
       }
       return true;
     } catch (fallbackError) {
+      if(!operation.isCurrent())return true;
       emitter.emit('error', tenantId, fallbackError instanceof Error ? fallbackError : new Error(String(fallbackError)));
       return true;
     } finally {
@@ -704,7 +869,6 @@ export function createConversationRuntimeManager(options: { collaborationCapture
           host_session_ref:runtimeAuthorityRef(resultSession.sessionId)}
         : delivered;
       emitter.emit('response', tenantId, correlated);
-      if (turn?.context.deliveryVisibility !== 'control') evaluateContextAutoCompact(adapter, tenantId, msg);
       const spawned = runningSession(tenantId, adapter);
       const recorded = adapter.id === 'cc' && typeof msg.session_id === 'string' && msg.session_id ? msg.session_id : undefined;
       if (recorded && msg.type === 'system' && msg.subtype === 'init' && spawned) {
@@ -714,6 +878,7 @@ export function createConversationRuntimeManager(options: { collaborationCapture
       if (msg.type === 'result' && queue) {
         if (msg.is_error === true) terminalResultErrors.add(tenantId);
         const settled = queue.shift();
+        if(settled)settled.completed=true;
         if (settled?.receipt) rememberAttempt(tenantId, settled.receipt);
         if (queue.length === 0) activeTurns.delete(tenantId);
       }
@@ -760,6 +925,8 @@ export function createConversationRuntimeManager(options: { collaborationCapture
     adapter.on('session-end', (tenantId, reason) => {
       if (!isActiveAdapterEvent(adapter, tenantId)) return;
       if (reason.type === 'idle-reclaimed') {
+        // The adapter removes this run: its entry goes with it (a later launch keeps its own).
+        releaseRunEntry(tenantId, runEntries.get(tenantId));
         // Adapters reclaim only a runtime with no turn in flight, so anything
         // still queued here is bookkeeping that never settled, not an
         // interrupted turn.
@@ -849,6 +1016,30 @@ export function createConversationRuntimeManager(options: { collaborationCapture
       if (!isActiveAdapterEvent(adapter, tenantId)) return;
       emitter.emit('native-trace', tenantId, trace);
     });
+    // CC print mode only: the occupancy a turn attempt's own successful result committed.
+    adapter.on('context-usage', (tenantId, usage) => {
+      if (!isActiveAdapterEvent(adapter, tenantId)) return;
+      rolloverHints.occupy(tenantId, usage.tokens, usage.sessionId ?? nativeOf(tenantId, runningSession(tenantId, adapter)));
+    });
+    // CC print mode only: an Agent's confirmed request_compact runs as a control turn, queued like
+    // any turn; its fences (cc-compact.ts) refuse it in any other session or process.
+    adapter.on('compact-request', (tenantId, request) => {
+      if (!isActiveAdapterEvent(adapter, tenantId)) return;
+      sendTurn(tenantId, compactTurn(request)).catch((error: unknown) => {
+        console.warn({ ts: new Date().toISOString(), level: 'warn', tenant: tenantId, msg: 'request_compact turn dropped',
+          error: error instanceof Error ? error.message : String(error) });
+      });
+    });
+    // CC print mode only: once the requested compaction is done, a public Host turn tells the Agent to
+    // go on, its reply delivered to the channel like any turn's; fenced like the compact turn. A turn
+    // already accepted for this conversation goes on by itself, so none is added then.
+    adapter.on('compact-done', (tenantId, done) => {
+      if (!isActiveAdapterEvent(adapter, tenantId) || activeTurns.get(tenantId)?.length) return;
+      const turn = compactContinueTurn(done);
+      sendTurn(tenantId, turn).catch((error: unknown) => {
+        warnCompactContinueDropped(tenantId, turn, error instanceof Error ? error.message : String(error));
+      });
+    });
   }
 
   async function sendTurn(
@@ -857,18 +1048,39 @@ export function createConversationRuntimeManager(options: { collaborationCapture
     durableIdempotencyKey?: string,
     submit?: TurnSubmitOptions,
   ): Promise<void> {
+    const assertRecovery = (recovery = submit?.recovery): void => {
+      if (recovery && !recovery.isCurrent()) throw new Error('recovery_cancelled');
+    };
+    assertRecovery();
+    if(custodyFrozen&&!submit?.onAccepted&&!durableIdempotencyKey)throw new Error('turn_custody_not_accepted');
+    const paused=adoptionEpochs.get(tenantId)?.custody;
+    if(paused&&!(paused.confirmed&&submit?.recovery?.canSubmit())){
+      if(paused.confirmed&&!custodyFrozen&&options.stateManager&&!options.stateManager.getSession(tenantId)?.pendingMaintenanceTurns?.length&&!adoptionControls.get(tenantId)?.canSubmit())await manager.waitForRecovery(tenantId);
+      else await paused.promise;
+    }
+    const fallback=activeFallbacks.get(tenantId);if(fallback?.pending.size)await fallback.released;
+    assertRecovery();
+    if (submit?.recovery && submit.recovery.poolKey !== tenantId) throw new Error('recovery_ticket_mismatch');
+    if (submit?.recovery && !submit.recovery.canSubmit()) throw new Error('recovery_cancelled');
     const hintable = carriesRolloverHint(message);
-    const arrival: TurnArrival = { seq: submit?.seq ?? nextTurnSeq(), accepted: () => submit?.onAccepted?.(),
-      owned: Boolean(submit?.onAccepted) || Boolean(durableIdempotencyKey), resume: submit?.resume };
+    const arrival: TurnArrival = { seq: submit?.seq ?? nextTurnSeq(), accepted: () => {
+      if (!arrival.recovery || arrival.recovery.isCurrent()) submit?.onAccepted?.();
+      if(!custodyFrozen&&options.stateManager&&adoptionEpochs.get(tenantId)?.custody?.confirmed&&!options.stateManager.getSession(tenantId)?.pendingMaintenanceTurns?.length)finishCustody(tenantId);
+    },
+      owned: Boolean(submit?.onAccepted) || Boolean(durableIdempotencyKey), resume: submit?.resume, recovery: submit?.recovery };
     // Queue, never drop: a held barrier delays the turn until it is released.
     // A resumed record of a turn waiting at the barrier goes out from there.
     if (await options.barrier?.admit(tenantId, tenantRuntime.get(tenantId) ?? 'unknown', message, arrival) === 'held_here') return;
+    assertRecovery(arrival.recovery);
+    if (arrival.recovery && !arrival.recovery.canSubmit()) throw new Error('recovery_cancelled');
     const adapter = adapterForTenant(tenantId);
     // An internal delivery that waited here (the barrier) for a conversation that has since
     // switched goes no further. The adapter's own check where it starts the turn is the one that
     // counts; an adapter without one has this check only.
     if (internalTurnRefused(message, adapter.get(tenantId))) {
       settleInternalTurn(message, 'refused');
+      if (isCompactTurn(message)) warnCompactDropped(tenantId, compactTurnSession(message), 'session_or_process_changed');
+      else if (isCompactContinueTurn(message)) warnCompactContinueDropped(tenantId, message, 'session_or_process_changed');
       arrival.accepted();
       return;
     }
@@ -938,7 +1150,8 @@ export function createConversationRuntimeManager(options: { collaborationCapture
         idempotencyKey: durableIdempotencyKey ?? correlationId,
         effect: 'no-effect',
         deliveryVisibility: message.delivery_visibility === 'control' ? 'control' : 'public',
-        ...(prepareInput ? {prepareInput} : {}),
+        ...(prepareInput ? {prepareInput, declaredWi: (session: string | undefined) =>
+          rolloverHints.declared(tenantId, nativeOf(tenantId, session))} : {}),
       },
     };
     const nativeSession = adapter.get(tenantId)?.sessionId;
@@ -955,19 +1168,99 @@ export function createConversationRuntimeManager(options: { collaborationCapture
     queue.push(turn);
     activeTurns.set(tenantId, queue);
     try {
+      assertRecovery(arrival.recovery);
       await adapter.send(tenantId, message, turn.context);
+      assertRecovery(arrival.recovery);
       if (!adapter.admitsTurns) arrival.accepted();
     } catch (error) {
+      // A durable hand-back or manager-owned fallback is an ownership outcome,
+      // not a failed user turn. Do not emit a second admission receipt here.
+      if(error instanceof TurnCustodyTransferred)return;
+      arrival.failed?.(error);
       if (turn.receipt) capture?.finish(turn.receipt, 'failed');
       const index = queue.indexOf(turn);
       if (index >= 0) queue.splice(index, 1);
-      if (queue.length === 0) activeTurns.delete(tenantId);
+      if (queue.length === 0 && activeTurns.get(tenantId) === queue) activeTurns.delete(tenantId);
       throw error;
     }
   }
 
   const manager: ConversationRuntimeManager = {
     id: 'cc',
+    async waitForRecovery(poolKey,ticket){
+      for(;;){
+        await options.barrier?.waitForRecovery?.(poolKey,ticket);
+        const paused=adoptionEpochs.get(poolKey)?.custody;
+        if(paused&&paused.confirmed&&!ticket&&!custodyFrozen&&!adoptionControls.get(poolKey)?.canSubmit()&&options.stateManager&&!options.stateManager.getSession(poolKey)?.pendingMaintenanceTurns?.length){finishCustody(poolKey,paused);continue;}
+        if(paused&&!(paused.confirmed&&ticket?.canSubmit())){await paused.promise;continue;}
+        const fallback=activeFallbacks.get(poolKey);if(fallback?.pending.size){await fallback.released;continue;}
+        return;
+      }
+    },
+    prepareMaintenance(){custodyFrozen=true;prepareOwners(undefined,'resume');},
+    maintenanceUnsecured(){
+      const keys=new Set([...adapters.values()].flatMap(adapter=>adapter.custodyKeys?.()??[]));
+      for(const [key,operation] of activeFallbacks)if(operation.pending.size)keys.add(key);
+      for(const [key,epoch] of adoptionEpochs)if(epoch.custody&&!epoch.custody.confirmed)keys.add(key);
+      return keys.size;
+    },
+    releaseMaintenance(){
+      custodyFrozen=false;for(const adapter of adapters.values())adapter.releaseCustody?.();
+      for(const [key,epoch] of adoptionEpochs){const paused=epoch.custody;if(!paused?.confirmed)continue;
+        // A released hold did not stop this process: undo only our anticipatory interruption flags.
+        const session=options.stateManager?.getSession(key);
+        const live=manager.get(key),headFinished=!paused.hadInFlight||paused.head?.completed;
+        const originalSession=paused.binding?paused.binding.isCurrent()&&session?.sessionId===paused.binding.sessionId()
+          &&((live&&live.state!=='dead')||headFinished):session?.sessionId===paused.sessionId;
+        if(paused.baseline&&originalSession)options.stateManager!.updateSession(key,paused.baseline);
+        if(options.stateManager)options.stateManager.flushStrict();
+        if(options.barrier?.retryRecovery)void options.barrier.retryRecovery(key,missingCustodyPlan(key)).then(()=>finishCustody(key,paused),error=>{
+          console.warn({module:'conversation-runtime',msg:'maintenance custody recovery blocked',tenantId:key,error:String(error)});
+        });
+        else if(!options.stateManager?.getSession(key)?.pendingMaintenanceTurns?.length)finishCustody(key,paused);
+      }
+    },
+    prepareShutdown(){custodyFrozen=true;prepareOwners(undefined,'resume');shutdownPrepared=true;},
+    beginRecoveryControl(poolKey,intent:CustodyIntent='cancel') {
+      const makeUnscoped = (): RecoveryControl => {
+        const controller = new AbortController(); let active = true;
+        return { poolKey, signal: controller.signal, isCurrent: () => !controller.signal.aborted, canSubmit: () => active && !controller.signal.aborted,
+          async finish(outcome) {
+            if (!active) throw new Error('recovery_control_superseded'); active = false;
+            if (outcome === 'failed') controller.abort();
+          } };
+      };
+      const base=options.barrier?.beginRecoveryControl
+        ?options.barrier.beginRecoveryControl(poolKey,()=>prepareOwners(poolKey,intent))
+        :(prepareOwners(poolKey,intent),makeUnscoped());
+      invalidateAdoptions(poolKey);
+      const control: RecoveryControl = { ...base, async finish(outcome) {
+        await base.finish(outcome);
+        if(outcome==='ready')finishCustody(poolKey);
+        if (adoptionControls.get(poolKey) === control) adoptionControls.delete(poolKey);
+      } };
+      adoptionControls.set(poolKey, control);
+      return control;
+    },
+    async runRecovery(poolKey) {
+      const fallback=activeFallbacks.get(poolKey);
+      if(adoptionEpochs.get(poolKey)?.custody?.confirmed===false||fallback?.pending.size&&!fallback.isCurrent())prepareOwners(poolKey,'resume');
+      if (!options.barrier?.runRecovery) throw new Error('recovery_operation_unavailable');
+      await options.barrier.runRecovery(poolKey);finishCustody(poolKey);
+    },
+    registerRecovery(poolKey, operation, owner) {
+      if (!options.barrier?.registerRecovery) throw new Error('recovery_registration_unavailable');
+      options.barrier.registerRecovery(poolKey, operation, owner);
+      // Reload invalidates ordinary not-yet-adopted spawns, while an explicit
+      // in-progress control keeps its own adoption identity across registration.
+      if (!adoptionControls.get(poolKey)?.canSubmit()) invalidateAdoptions(poolKey);
+    },
+    async retryRecovery(poolKey) {
+      const fallback=activeFallbacks.get(poolKey);
+      if(adoptionEpochs.get(poolKey)?.custody?.confirmed===false||fallback?.pending.size&&!fallback.isCurrent())prepareOwners(poolKey,'resume');
+      if (!options.barrier?.retryRecovery) throw new Error('recovery_operation_unavailable');
+      await options.barrier.retryRecovery(poolKey,missingCustodyPlan(poolKey));finishCustody(poolKey);
+    },
     register(adapter: ConversationRuntimeAdapter): void {
       if (adapters.has(adapter.id)) {
         throw new Error(`Conversation runtime adapter already registered: ${adapter.id}`);
@@ -984,12 +1277,34 @@ export function createConversationRuntimeManager(options: { collaborationCapture
       emitter.on('context-soft-warning', handler);
     },
     async spawn(config: ConversationSpawnConfig): Promise<ConversationProcess> {
+      // Each attempt gets a distinct publication identity, even if a caller reuses its config object.
+      const epoch = adoptionEpoch(config.tenantId), inherited = config.adoptionFence;
+      const signal = inherited ? AbortSignal.any([epoch.signal, inherited.signal]) : epoch.signal;
+      config = { ...config, adoptionFence: { signal,
+        isCurrent: () => !signal.aborted && adoptionEpochs.get(config.tenantId) === epoch && (!inherited || inherited.isCurrent()) } };
+      const assertRecovery = (): void => {
+        if (config.adoptionFence && !config.adoptionFence.isCurrent()) throw new Error('recovery_cancelled');
+        if (config.recoveryTicket && !config.recoveryTicket.isCurrent()) throw new Error('recovery_cancelled');
+      };
+      assertRecovery();
+      if (config.recoveryTicket && config.recoveryTicket.poolKey !== config.tenantId) throw new Error('recovery_ticket_mismatch');
+      if (config.recoveryTicket && !config.recoveryTicket.canSubmit()) throw new Error('recovery_cancelled');
+      let detach = (): void => {};
+      const aborted = new Promise<never>((_resolve, reject) => {
+        const abort = (): void => reject(new Error('recovery_cancelled'));
+        signal.addEventListener('abort', abort, { once: true }); detach = () => signal.removeEventListener('abort', abort);
+        if (signal.aborted) abort();
+      });
+      try { await Promise.race([options.barrier?.waitForRecovery?.(config.tenantId, config.recoveryTicket), aborted]); }
+      finally { detach(); }
+      assertRecovery();
       // Agent metadata comes from the Host's registered route, including ordinary
       // non-WI dispatches. A telemetry lookup must not alter business admission.
       try {
         const agentId = options.resolveMeteringAgent?.(config.tenantId);
         if (agentId) config = {...config, meteringAgentId: agentId};
       } catch { /* unresolved metadata remains unknown */ }
+      assertRecovery();
       const preference = resolveConversationRuntimePreference(config);
       if (
         config.conversationRuntime
@@ -1004,51 +1319,86 @@ export function createConversationRuntimeManager(options: { collaborationCapture
         );
       }
       const failures: Array<{ runtime: ConversationRuntimeId; error: unknown }> = [];
+      let publishedConfig: ConversationSpawnConfig | undefined;
       adapters.get('codex')?.setYoloDefaultMode?.(config.tenantId, config.codexYoloDefault === true);
-
-      for (let index = 0; index < preference.length; index++) {
-        const runtime = preference[index];
-        const entryReceipt = capture?.begin(runtime, config, 'spawn', undefined, false);
-        try {
-          // If previous runtimes failed, inject fallback context for the new session.
-          const spawnConfig = failures.length > 0
-            ? {
-                ...config,
-                ...usageBindingForRuntime(config, runtime),
-                runtime,
-                fallbackContext: {
-                  previousSessionJsonlPath: 'session-not-yet-created',
-                  previousRuntime: failures[failures.length - 1].runtime,
-                  reason: sanitizeRuntimeError(failures[failures.length - 1].error),
-                } satisfies import('./types.js').FallbackContext,
+      // Before any runtime proves its native session (an agy conversation is retained while it
+      // starts): the proof names this launch's channel as the entry. Every exit below that does not
+      // return a started run gives the record back, and only while this launch still holds it.
+      const entryHold = beginConversationEntry(config.tenantId, config.conversationEntry);
+      try {
+        for (let index = 0; index < preference.length; index++) {
+          assertRecovery();
+          const runtime = preference[index];
+          const entryReceipt = capture?.begin(runtime, config, 'spawn', undefined, false);
+          let spawned: ConversationProcess | undefined;
+          const adapter = adapterFor(runtime);
+          try {
+            // If previous runtimes failed, inject fallback context for the new session.
+            const spawnConfig = failures.length > 0
+              ? {
+                  ...config,
+                  ...usageBindingForRuntime(config, runtime),
+                  runtime,
+                  fallbackContext: {
+                    previousSessionJsonlPath: 'session-not-yet-created',
+                    previousRuntime: failures[failures.length - 1].runtime,
+                    reason: sanitizeRuntimeError(failures[failures.length - 1].error),
+                  } satisfies import('./types.js').FallbackContext,
+                }
+              : { ...config, runtime };
+            assertRecovery();
+            if (config.recoveryTicket && !config.recoveryTicket.canSubmit()) throw new Error('recovery_cancelled');
+            const process = spawned = await adapter.spawn(spawnConfig);
+            assertRecovery();
+            if (config.recoveryTicket && !config.recoveryTicket.canSubmit()) throw new Error('recovery_cancelled');
+            if (entryReceipt) capture?.finish(entryReceipt, 'completed');
+            tenantRuntime.set(config.tenantId, runtime);
+            // Recovery submission is a one-attempt capability. A future ordinary
+            // fallback/restart keeps its adoption epoch, not this spent permit.
+            const { recoveryTicket: _recoveryTicket, ...retainedConfig } = config;
+            publishedConfig = retainedConfig;
+            tenantConfig.set(config.tenantId, publishedConfig);
+            if (failures.length > 0) {
+              const previous = failures[failures.length - 1];
+              emitter.emit('runtime-fallback', {
+                tenantId: config.tenantId,
+                from: previous.runtime,
+                to: runtime,
+                reason: sanitizeRuntimeError(previous.error),
+                attemptIndex: index,
+              } satisfies ConversationRuntimeFallbackEvent);
+            }
+            assertRecovery();
+            if (startConversationEntry(config.tenantId, entryHold)) runEntries.set(config.tenantId, entryHold);
+            return { ...process, runtime };
+          } catch (error) {
+            if (entryReceipt) capture?.finish(entryReceipt, 'failed');
+            if ((config.adoptionFence && !config.adoptionFence.isCurrent()) || (config.recoveryTicket && (!config.recoveryTicket.isCurrent() || !config.recoveryTicket.canSubmit()))) {
+              // Never remove a replacement that appeared while the old spawn was pending.
+              const current = adapter.get(config.tenantId);
+              if (spawned && (current === spawned || (spawned.process && current?.process === spawned.process))) {
+                try { await adapter.kill(config.tenantId); } catch { /* The cancelled attempt is not eligible for fallback. */ }
               }
-            : { ...config, runtime };
-          const process = await adapterFor(runtime).spawn(spawnConfig);
-          if (entryReceipt) capture?.finish(entryReceipt, 'completed');
-          tenantRuntime.set(config.tenantId, runtime);
-          tenantConfig.set(config.tenantId, config);
-          if (failures.length > 0) {
-            const previous = failures[failures.length - 1];
-            emitter.emit('runtime-fallback', {
-              tenantId: config.tenantId,
-              from: previous.runtime,
-              to: runtime,
-              reason: sanitizeRuntimeError(previous.error),
-              attemptIndex: index,
-            } satisfies ConversationRuntimeFallbackEvent);
+              if (publishedConfig && tenantConfig.get(config.tenantId) === publishedConfig) {
+                tenantConfig.delete(config.tenantId);
+                tenantRuntime.delete(config.tenantId);
+              }
+              throw new Error('recovery_cancelled');
+            }
+            failures.push({ runtime, error });
           }
-          return { ...process, runtime };
-        } catch (error) {
-          if (entryReceipt) capture?.finish(entryReceipt, 'failed');
-          failures.push({ runtime, error });
         }
-      }
 
-      if (failures.length === 1) {
-        throw failures[0].error;
+        if (failures.length === 1) {
+          throw failures[0].error;
+        }
+        const summary = failures.map((failure) => `${failure.runtime}: ${sanitizeRuntimeError(failure.error)}`).join('; ');
+        throw new Error(`All conversation runtimes failed: ${summary}`);
+      } catch (error) {
+        // No run started (failed, cancelled or superseded): the run before it, if any, stands again.
+        failConversationEntry(config.tenantId, entryHold);
+        throw error;
       }
-      const summary = failures.map((failure) => `${failure.runtime}: ${sanitizeRuntimeError(failure.error)}`).join('; ');
-      throw new Error(`All conversation runtimes failed: ${summary}`);
     },
     async send(tenantId: string, message: StreamJsonMessage, submit?: TurnSubmitOptions): Promise<void> {
       await sendTurn(tenantId, message, undefined, submit);
@@ -1141,21 +1491,32 @@ export function createConversationRuntimeManager(options: { collaborationCapture
       return adapter.sealRuntimeUsage(tenantId);
     },
     async kill(tenantId: string): Promise<void> {
-      await adapterForTenant(tenantId).kill(tenantId);
-      for (const turn of activeTurns.get(tenantId) ?? []) if (turn.receipt) {
-        capture?.finish(turn.receipt, 'cancelled');
-        rememberAttempt(tenantId, turn.receipt);
+      if(custodyFrozen&&!shutdownPrepared)throw new Error('maintenance_in_progress');
+      returnFallbackCustody(tenantId);
+      const selected=tenantRuntime.get(tenantId);
+      const adapter=selected?adapters.get(selected):[...adapters.values()].find(candidate=>candidate.get(tenantId));
+      if(!adapter)return;
+      const config = tenantConfig.get(tenantId), runtime = tenantRuntime.get(tenantId);
+      const queue = activeTurns.get(tenantId), process = adapter.get(tenantId), entryHold = runEntries.get(tenantId);
+      await adapter.kill(tenantId);
+      const current = adapter.get(tenantId);
+      const replaced = current && current !== process && !(process?.process && current.process === process.process);
+      if (replaced) return;
+      if (activeTurns.get(tenantId) === queue) {
+        for (const turn of queue ?? []) if (turn.receipt) {
+          capture?.finish(turn.receipt, 'cancelled'); rememberAttempt(tenantId, turn.receipt);
+        }
+        activeTurns.delete(tenantId);
       }
-      tenantRuntime.delete(tenantId);
-      tenantConfig.delete(tenantId);
-      activeTurns.delete(tenantId);
-      for (const key of compactInjectedSessions) {
-        if (key.startsWith(`${tenantId}:`)) compactInjectedSessions.delete(key);
+      if (tenantConfig.get(tenantId) === config && tenantRuntime.get(tenantId) === runtime) {
+        tenantRuntime.delete(tenantId); tenantConfig.delete(tenantId);
+        rolloverHints.forget(tenantId); nativeSessions.delete(tenantId);
+        releaseRunEntry(tenantId, entryHold);
       }
-      rolloverHints.forget(tenantId);
-      nativeSessions.delete(tenantId);
     },
     async killAll(): Promise<void> {
+      for(const tenantId of activeFallbacks.keys())returnFallbackCustody(tenantId);
+      invalidateAdoptions();
       await Promise.all(Array.from(adapters.values(), (adapter) => adapter.killAll()));
       for (const [tenantId, turns] of activeTurns) for (const turn of turns) if (turn.receipt) {
         capture?.finish(turn.receipt, 'cancelled');
@@ -1165,8 +1526,9 @@ export function createConversationRuntimeManager(options: { collaborationCapture
       tenantConfig.clear();
       activeTurns.clear();
       terminalResultErrors.clear();
-      compactInjectedSessions.clear();
       nativeSessions.clear();
+      runEntries.clear();
+      forgetConversationEntries();
     },
     get(tenantId: string): ConversationProcess | undefined {
       const runtime = tenantRuntime.get(tenantId);
@@ -1181,8 +1543,14 @@ export function createConversationRuntimeManager(options: { collaborationCapture
     getAll(): ConversationProcess[] {
       return Array.from(adapters.values()).flatMap((adapter) => adapter.getAll());
     },
-    getStatus(): ConversationStatusInfo[] {
-      return Array.from(adapters.values()).flatMap((adapter) => adapter.getStatus());
+    getStatus():ConversationStatusInfo[]{
+      const status=Array.from(adapters.values()).flatMap(adapter=>adapter.getStatus());
+      const ownedKeys=new Set([...adapters.values()].flatMap(adapter=>adapter.custodyKeys?.()??[]));
+      for(const [key,operation] of activeFallbacks)if(operation.pending.size)ownedKeys.add(key);
+      for(const [key,epoch] of adoptionEpochs)if(epoch.custody&&!epoch.custody.confirmed)ownedKeys.add(key);
+      for(const tenantId of ownedKeys)if(!status.some(row=>row.tenantId===tenantId&&row.state==='busy'))
+        status.push({tenantId,runtime:tenantRuntime.get(tenantId)??'cc',state:'busy',pid:undefined,lastActivity:Date.now(),spawnedAt:Date.now(),restartCount:0});
+      return status;
     },
     setYoloMode(tenantId: string, enabled: boolean): void {
       const adapter = adapters.get('codex');
@@ -1209,6 +1577,8 @@ export function createConversationRuntimeManager(options: { collaborationCapture
       emitter.on(event, handler as (...args: any[]) => void);
     },
     emitShutdown(): Set<string> {
+      if(!shutdownPrepared)manager.prepareShutdown();
+      invalidateAdoptions();
       const notified = new Set<string>();
       for (const adapter of adapters.values()) {
         for (const id of adapter.emitShutdown()) notified.add(id);
@@ -1230,6 +1600,8 @@ export function createConversationRuntimeManager(options: { collaborationCapture
       return remaining;
     },
     dispose(): void {
+      invalidateAdoptions();
+      adoptionControls.clear();
       for (const adapter of adapters.values()) adapter.dispose();
       adapters.clear();
       tenantRuntime.clear();
@@ -1237,7 +1609,6 @@ export function createConversationRuntimeManager(options: { collaborationCapture
       activeTurns.clear();
       clearAttempts();
       terminalResultErrors.clear();
-      compactInjectedSessions.clear();
       emitter.removeAllListeners();
     },
   } as ConversationRuntimeManager;

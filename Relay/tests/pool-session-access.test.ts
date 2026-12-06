@@ -9,12 +9,19 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { createPool } from '../src/pool.js';
-import { ccPiEnv, ccPiState, ccPiWrites, ccSandboxEnv } from '../src/cc-write-boundary.js';
+import { WRITE_BOUNDARY_MATCHER, ccPiEnv, ccPiState, ccPiWrites, ccSandboxEnv } from '../src/cc-write-boundary.js';
 import { createConversationRuntimeManager, createPoolConversationAdapter } from '../src/conversation-runtime.js';
 import { createMaintenanceBarrier } from '../src/maintenance-barrier.js';
 import { persistQueuedTurns } from '../src/shutdown-interrupts.js';
 import type { PersistedSession, StreamJsonMessage } from '../src/types.js';
 import { resetStandingAccessCache, standingAccessFor } from '../src/standing-access.js';
+import { CC_COMPACT_TOOL, type CcSessionWiMcp } from '../src/cc-session-wi-mcp.js';
+import { COMPACT_CONTINUE_PROMPT } from '../src/cc-compact.js';
+
+/** The file-write boundary hook among the PreToolUse groups of one --settings value. */
+function boundaryHook(settings: { hooks: { PreToolUse: Array<{ matcher: string; hooks: Array<{ args: string[] }> }> } }) {
+  return settings.hooks.PreToolUse.find((group) => group.matcher === WRITE_BOUNDARY_MATCHER)!.hooks[0];
+}
 
 /** The sandbox write list without Pi's writes (ccPiWrites): the session roots the hook judges. */
 function sessionRoots(allowWrite: string[]): string[] {
@@ -98,6 +105,24 @@ describe('pool — human-approved session access', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  for(const durable of [false,true])it(`writes an acknowledged prompt exactly once after a same-session access refresh (durable callback ${durable})`,async()=>{
+    const workspace=mkdtempSync(join(tmpdir(),'access-refresh-delivery-')),before=child(9251),after=child(9252),onShutdownQueued=vi.fn();
+    const input:string[]=[];before.stdin.on('data',chunk=>input.push(`old:${chunk}`));after.stdin.on('data',chunk=>input.push(`new:${chunk}`));
+    mockSpawn=vi.fn().mockReturnValueOnce(before).mockReturnValueOnce(after);
+    pool=createPool({cleanupIntervalMs:999999,ccMode:'print',...(durable?{onShutdownQueued}:{})});
+    const runtime=createConversationRuntimeManager();runtime.register(createPoolConversationAdapter(pool));
+    try{
+      await runtime.spawn({tenantId:'owner:refresh',runtime:'cc',workspace,sessionId:'same-session',ccModel:'opus'});
+      access.mockResolvedValue([{path:workspace,mode:'write'}]);
+      let accepted=0;await runtime.send('owner:refresh',{type:'human',content:'deliver after grant refresh'},{seq:50,onAccepted:()=>{accepted++;}});
+      expect(accepted).toBeGreaterThan(0);expect(mockSpawn).toHaveBeenCalledTimes(2);
+      expect(runtime.get('owner:refresh')?.sessionId).toBe('same-session');expect(runtime.get('owner:refresh')?.process?.pid).toBe(9252);
+      expect(input.filter(text=>text.includes('deliver after grant refresh'))).toHaveLength(1);
+      expect(input.find(text=>text.includes('deliver after grant refresh'))).toMatch(/^new:/);
+      expect(onShutdownQueued).not.toHaveBeenCalled();
+    }finally{runtime.dispose();rmSync(workspace,{recursive:true,force:true});}
+  });
+
   it('lists the shared repositories and SSOT read-only for every session without opening them for writing', async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'coevo-')));
     const workspace = join(root, 'PARA', 'aki-space');
@@ -122,7 +147,7 @@ describe('pool — human-approved session access', () => {
     const addDirs = args.filter((arg, index) => args[index - 1] === '--add-dir');
     const settings = JSON.parse(args[args.lastIndexOf('--settings') + 1]);
     const roots = sessionRoots(settings.sandbox.filesystem.allowWrite as string[]);
-    expect(settings.hooks.PreToolUse[0].hooks[0].args[1]).toBe(JSON.stringify(roots));
+    expect(boundaryHook(settings).args[1]).toBe(JSON.stringify(roots));
     for (const path of [...repos, ssot]) {
       expect(addDirs).not.toContain(path);
       expect(roots).not.toContain(path);
@@ -207,7 +232,7 @@ describe('pool — human-approved session access', () => {
     cc.emit('exit', 0, null);
     expect(existsSync(pi.agentDir)).toBe(false);
     expect(existsSync(`${pi.agentDir}.owner`)).toBe(false);
-    expect(settings.hooks.PreToolUse[0].hooks[0]).toMatchObject({ args: [expect.any(String), JSON.stringify(roots), '[]'], onFailure: 'block' });
+    expect(boundaryHook(settings)).toMatchObject({ args: [expect.any(String), JSON.stringify(roots), '[]'], onFailure: 'block' });
     expect(settings.sandbox.filesystem.denyWrite).toContain(join(realpathSync(workspace), '.claude'));
     expect(args.filter((arg, index) => args[index - 1] === '--add-dir')).toEqual([writable]);
     expect(args[args.indexOf('--append-system-prompt') + 1]).toContain('写入边界由系统强制');
@@ -232,7 +257,7 @@ describe('pool — human-approved session access', () => {
     expect(settings.sandbox.filesystem.denyWrite).toEqual(expect.arrayContaining(
       [join(repo, '.git', 'hooks'), join(repo, '.git', 'config')]));
     expect(settings.sandbox.network).toEqual({ allowedDomains: ['github.com', 'api.github.com'] });
-    expect(settings.hooks.PreToolUse[0].hooks[0].args[1]).not.toContain(join(repo, '.git'));
+    expect(boundaryHook(settings).args[1]).not.toContain(join(repo, '.git'));
     const prompt = args[args.indexOf('--append-system-prompt') + 1];
     expect(prompt).toContain(`可提交的仓库：${repo}`);
     expect(prompt).toContain('放行出网的域名：github.com、api.github.com');
@@ -314,7 +339,7 @@ describe('pool — human-approved session access', () => {
     // The kernel's denials join the policy paths, which still hold inside every new root.
     expect(settings.sandbox.filesystem.denyWrite).toEqual(expect.arrayContaining([
       ...allocated.deny, join(path, '.claude'), join(path, '.git', 'hooks'), join(path, '.git', 'config')]));
-    expect(settings.hooks.PreToolUse[0].hooks[0].args.slice(1)).toEqual(
+    expect(boundaryHook(settings).args.slice(1)).toEqual(
       [JSON.stringify(roots), JSON.stringify(allocated.deny)]);
     expect(args.filter((arg, index) => args[index - 1] === '--add-dir')).toEqual([path]);
     expect(args[args.indexOf('--append-system-prompt') + 1]).toContain(`内核分配的工作区（可读写）：${path}/（wi_1 的 workspace.op_1.0；`);
@@ -398,5 +423,180 @@ describe('pool — human-approved session access', () => {
     expect(sessions['owner:hestia']!.pendingMaintenanceTurns).toHaveLength(1);
     runtime.dispose();
     rmSync(dir, { recursive: true, force: true });
+  });
+
+  describe('request_compact confirmed in a turn that also changed the session access', () => {
+    const SESSION = 'compact-across-access';
+    const line = (record: unknown) => `${JSON.stringify(record)}\n`;
+    const server = { type: 'stdio' as const, command: '/reviewed/python', args: ['/release/request-purpose.py', '--host', 'cc'] };
+    const mcp: CcSessionWiMcp = { server, compactServer: { ...server, args: [...server.args, '--request-compact'] } };
+    const request = (note: string) => line({ type: 'assistant', session_id: SESSION, message: { id: 'msg-1', stop_reason: 'tool_use',
+      content: [{ type: 'tool_use', id: 'toolu_1', name: CC_COMPACT_TOOL, input: { note } }] } })
+      + line({ type: 'user', session_id: SESSION, message: { role: 'user',
+        content: [{ type: 'tool_result', tool_use_id: 'toolu_1', is_error: false, content: [{ type: 'text', text: '已受理' }] }] } });
+    const result = (session = SESSION) => line({ type: 'result', subtype: 'success', is_error: false, session_id: session });
+    const written = (proc: ReturnType<typeof child>) => { const out: string[] = [];
+      proc.stdin.on('data', (chunk: Buffer) => out.push(chunk.toString()));
+      return () => out.join('').split('\n').filter(Boolean).map(raw => String(JSON.parse(raw).message?.content)); };
+
+    async function requestingTurn(resultSession?: string) {
+      const workspace = mkdtempSync(join(tmpdir(), 'compact-access-'));
+      const before = child(9701), after = child(9702);
+      const oldInput = written(before), newInput = written(after);
+      mockSpawn = vi.fn().mockReturnValueOnce(before).mockReturnValueOnce(after);
+      pool = createPool({ cleanupIntervalMs: 999999, ccMode: 'print', sessionWiMcp: mcp });
+      const runtime = createConversationRuntimeManager();
+      runtime.register(createPoolConversationAdapter(pool));
+      runtime.on('error', () => {});
+      access.mockResolvedValue([]);
+      const spawned = runtime.spawn({ tenantId: 'owner:amanda', runtime: 'cc', workspace, sessionId: SESSION, ccModel: 'opus' });
+      before.stdout.write(line({ type: 'system', subtype: 'init', session_id: SESSION }));
+      await spawned;
+      void runtime.send('owner:amanda', { type: 'human', content: 'turn A' });
+      await vi.waitFor(() => expect(oldInput().some(text => text.includes('turn A'))).toBe(true));
+      // In the same turn the Agent grants itself a path (effective next turn) and asks for a compaction.
+      access.mockResolvedValue([{ path: workspace, mode: 'read' }]);
+      before.stdout.write(request('保留 WI 与下一步') + result(resultSession));
+      return { workspace, before, after, oldInput, newInput, runtime };
+    }
+
+    it('runs /compact with the note in the requesting process before the access reopens the session', async () => {
+      const { workspace, before, after, oldInput, newInput, runtime } = await requestingTurn();
+      await vi.waitFor(() => expect(oldInput().filter(text => text.startsWith('/compact'))).toEqual(['/compact 保留 WI 与下一步']));
+      expect(mockSpawn).toHaveBeenCalledTimes(1);
+      before.stdout.write(line({ type: 'system', subtype: 'compact_boundary', compact_metadata: { trigger: 'manual' } }) + result());
+      // The continuation turn reads the access and follows the same session into the reopened process.
+      after.stdout.write(line({ type: 'system', subtype: 'init', session_id: SESSION }));
+      await vi.waitFor(() => expect(newInput().some(text => text.includes(COMPACT_CONTINUE_PROMPT))).toBe(true));
+      expect(oldInput().some(text => text.includes(COMPACT_CONTINUE_PROMPT))).toBe(false);
+      after.stdout.write(result());
+      // The next human turn reaches the same reopened session.
+      void runtime.send('owner:amanda', { type: 'human', content: 'turn B' });
+      await vi.waitFor(() => expect(newInput().some(text => text.includes('turn B'))).toBe(true));
+      const args = mockSpawn.mock.calls[1][1] as string[];
+      // The same session (--resume, or --session-id while the fixture has no transcript on disk).
+      expect(args).toContain(SESSION);
+      expect(args.filter((arg, index) => args[index - 1] === '--add-dir')).toContain(workspace);
+      expect(newInput().filter(text => text.startsWith('/compact'))).toEqual([]);
+      runtime.dispose();
+      rmSync(workspace, { recursive: true, force: true });
+    });
+
+    it('a human turn sent while /compact runs waits for it, then reads the access and reaches the reopened session', async () => {
+      const { workspace, before, after, oldInput, newInput, runtime } = await requestingTurn();
+      await vi.waitFor(() => expect(oldInput().filter(text => text.startsWith('/compact'))).toEqual(['/compact 保留 WI 与下一步']));
+      // Turn B arrives while the compaction runs: it queues behind it.
+      after.stdout.write(line({ type: 'system', subtype: 'init', session_id: SESSION }));
+      void runtime.send('owner:amanda', { type: 'human', content: 'turn B' });
+      await new Promise(resolve => setTimeout(resolve, 50));
+      expect(oldInput().some(text => text.includes('turn B'))).toBe(false);
+      expect(mockSpawn).toHaveBeenCalledTimes(1);
+      before.stdout.write(line({ type: 'system', subtype: 'compact_boundary', compact_metadata: { trigger: 'manual' } }) + result());
+      await vi.waitFor(() => expect(newInput().some(text => text.includes('turn B'))).toBe(true));
+      expect(oldInput().some(text => text.includes('turn B'))).toBe(false);
+      const args = mockSpawn.mock.calls[1][1] as string[];
+      expect(args).toContain(SESSION);
+      expect(args.filter((arg, index) => args[index - 1] === '--add-dir')).toContain(workspace);
+      runtime.dispose();
+      rmSync(workspace, { recursive: true, force: true });
+    });
+
+    for (const queued of [true, false]) it(`a ${queued ? 'queued' : 'direct'} human turn whose readback outlives its process reaches the replacement`, async () => {
+      const { workspace, before, after, oldInput, newInput, runtime } = await requestingTurn();
+      const third = child(9703), thirdInput = written(third);
+      mockSpawn.mockReturnValueOnce(third);
+      await vi.waitFor(() => expect(oldInput().filter(text => text.startsWith('/compact'))).toEqual(['/compact 保留 WI 与下一步']));
+      // Turn B's readback is held until the process it was read for has gone.
+      let releaseReadback!: () => void;
+      const holdReadback = () => access.mockImplementationOnce(() => new Promise(resolve => { releaseReadback = () => resolve([]); }));
+      const compactEnds = () => before.stdout.write(
+        line({ type: 'system', subtype: 'compact_boundary', compact_metadata: { trigger: 'manual' } }) + result());
+      if (queued) {
+        holdReadback();
+        void runtime.send('owner:amanda', { type: 'human', content: 'turn B' });
+        await new Promise(resolve => setTimeout(resolve, 30));
+        compactEnds();
+      } else {
+        // With nothing queued the continuation turn goes first; its readback finds no change and it
+        // runs to its result in the same process.
+        access.mockResolvedValueOnce([]);
+        holdReadback();
+        compactEnds();
+        await vi.waitFor(() => expect(oldInput().some(text => text.includes(COMPACT_CONTINUE_PROMPT))).toBe(true));
+        before.stdout.write(result());
+        await new Promise(resolve => setTimeout(resolve, 30));
+        void runtime.send('owner:amanda', { type: 'human', content: 'turn B' });
+      }
+      await vi.waitFor(() => expect(releaseReadback).toBeTypeOf('function'));
+      // The old CC exits; Relay resumes the same session in a replacement, which comes up idle.
+      before.emit('exit', 1, null);
+      await vi.waitFor(() => expect(mockSpawn).toHaveBeenCalledTimes(2));
+      after.stdout.write(line({ type: 'system', subtype: 'init', session_id: SESSION }));
+      await new Promise(resolve => setTimeout(resolve, 50));
+      releaseReadback();
+      // B is read again for the process now current and written once, never to the exited one.
+      third.stdout.write(line({ type: 'system', subtype: 'init', session_id: SESSION }));
+      const delivered = () => [...newInput(), ...thirdInput()].filter(text => text.includes('turn B'));
+      await vi.waitFor(() => expect(delivered()).toHaveLength(1), { timeout: 3000 });
+      expect(oldInput().some(text => text.includes('turn B'))).toBe(false);
+      const last = mockSpawn.mock.calls.at(-1)![1] as string[];
+      expect(last.filter((arg, index) => last[index - 1] === '--add-dir')).toContain(workspace);
+      runtime.dispose();
+      rmSync(workspace, { recursive: true, force: true });
+    });
+
+    for (const [ending, error] of [['restart budget is spent', 'CC process crashed unrecoverably'],
+      ['replacement fails to start', 'CC restart failed after crash']] as const)
+      for (const queuedB of [true, false]) it(`when the ${ending}, a ${queuedB ? 'drained' : 'direct'} turn still reading its access ends as the queue behind it does`, async () => {
+        const workspace = mkdtempSync(join(tmpdir(), 'readback-terminal-'));
+        const first = child(9801), late = child(9802);
+        const input: string[] = [];
+        first.stdin.on('data', (chunk: Buffer) => input.push(chunk.toString()));
+        late.stdin.on('data', (chunk: Buffer) => input.push(chunk.toString()));
+        mockSpawn = vi.fn().mockReturnValueOnce(first);
+        if (ending === 'replacement fails to start') mockSpawn.mockImplementationOnce(() => { throw new Error('spawn failed'); });
+        mockSpawn.mockReturnValue(late);
+        pool = createPool({ cleanupIntervalMs: 999999, ccMode: 'print',
+          maxRestartsPerHour: ending === 'restart budget is spent' ? 0 : 3 });
+        await pool.spawn({ tenantId: 'owner:ended', workspace, sessionId: 'ended-session', ccModel: 'opus' });
+        access.mockResolvedValue([]);
+        const outcome = (sent: Promise<void>) => sent.then(() => 'written', (e: Error) => e.message);
+        let releaseReadback!: () => void;
+        const holdReadback = () => access.mockImplementationOnce(() => new Promise(resolve => { releaseReadback = () => resolve([]); }));
+        let b: Promise<string>;
+        if (queuedB) {
+          void pool.send('owner:ended', { type: 'human', content: 'turn A' }).catch(() => {});
+          await vi.waitFor(() => expect(input.join('')).toContain('turn A'));
+          b = outcome(pool.send('owner:ended', { type: 'human', content: 'turn B' }));
+          holdReadback();
+          first.stdout.write(`${JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: 'ended-session' })}\n`);
+        } else {
+          holdReadback();
+          b = outcome(pool.send('owner:ended', { type: 'human', content: 'turn B' }));
+        }
+        await vi.waitFor(() => expect(releaseReadback).toBeTypeOf('function'));
+        const c = outcome(pool.send('owner:ended', { type: 'human', content: 'turn C' }));
+        first.emit('exit', 1, null);
+        await expect(c).resolves.toBe(error);
+        // The readback returns after the end: B ends the same way and is not queued again.
+        releaseReadback();
+        await expect(b).resolves.toBe(error);
+        await pool.spawn({ tenantId: 'owner:ended', workspace, sessionId: 'ended-session', ccModel: 'opus' });
+        await new Promise(resolve => setTimeout(resolve, 50));
+        expect(input.join('')).not.toContain('turn B');
+        expect(input.join('')).not.toContain('turn C');
+        rmSync(workspace, { recursive: true, force: true });
+      });
+
+    it('drops the request, with a warn naming the session and reason, when the turn names another session', async () => {
+      const warn = vi.spyOn(console, 'warn');
+      const { workspace, oldInput, newInput, runtime } = await requestingTurn('another-session');
+      await vi.waitFor(() => expect(warn).toHaveBeenCalledWith(expect.objectContaining({
+        tenant: 'owner:amanda', session: SESSION, msg: 'request_compact dropped', reason: 'session_changed' })));
+      await new Promise(resolve => setTimeout(resolve, 50));
+      expect([...oldInput(), ...newInput()].filter(text => text.startsWith('/compact'))).toEqual([]);
+      runtime.dispose();
+      rmSync(workspace, { recursive: true, force: true });
+    });
   });
 });

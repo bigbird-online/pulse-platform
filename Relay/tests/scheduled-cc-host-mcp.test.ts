@@ -1,12 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
-import { CC_SESSION_WI_SERVER, CC_SESSION_WI_TOOL, type CcSessionWiMcp } from '../src/cc-session-wi-mcp.js';
+import { CC_COMPACT_TOOL, CC_SESSION_WI_SERVER, CC_SESSION_WI_TOOL, type CcSessionWiMcp } from '../src/cc-session-wi-mcp.js';
 import { createCcBatchRuntimeAdapter, createCcInteractiveBatchRuntimeAdapter } from '../src/runtime.js';
 import { ccPiState, ccPiWrites } from '../src/cc-write-boundary.js';
+import { CC_CHILD_SETTINGS, CC_DISALLOWED_TOOLS, CC_GIT_RULES, ccAgentWorktreeGuardSettings, type CcPromptOptions } from '../src/cc-session-settings.js';
 import { createPool } from '../src/pool.js';
 import { issueAgentJobsKey } from '../src/agent-jobs-auth.js';
 
@@ -78,7 +79,7 @@ describe('scheduled CC runs get the conversation Host MCP servers', () => {
     rmSync(home, { recursive: true, force: true });
   });
 
-  async function batchArgs(input: { ccWriteBoundary?: boolean; ccRepoAccess?: { allowedDomains?: string[] } } = {}, mcp: CcSessionWiMcp | null = sessionWiMcp) {
+  async function batchArgs(input: { ccWriteBoundary?: boolean; ccRepoAccess?: { allowedDomains?: string[] }; ccPrompt?: CcPromptOptions } = {}, mcp: CcSessionWiMcp | null = sessionWiMcp) {
     spawnMock.mockImplementation(() => child(false));
     await createCcBatchRuntimeAdapter({ sessionWiMcp: mcp ?? undefined }).run({ workspace: home, prompt: 'review', timeoutMs: 5000, ...input });
     return spawnMock.mock.calls.at(-1)![1] as string[];
@@ -95,6 +96,19 @@ describe('scheduled CC runs get the conversation Host MCP servers', () => {
       PULSE_WORK_ITEM_CORE_HOST: JSON.stringify(fixture.core),
       PULSE_CORE_REQUEST_STATE_ROOT: join(fixture.data!, 'native-requests'),
     });
+  });
+
+  it('neither CC batch offers request_compact, though the server could', async () => {
+    const compactMcp: CcSessionWiMcp = { ...sessionWiMcp, compactServer: { ...sessionWiMcp.server,
+      args: [...sessionWiMcp.server.args, '--request-compact'] } };
+    const printArgs = await batchArgs({}, compactMcp);
+    spawnMock.mockImplementation(() => child(true));
+    await createCcInteractiveBatchRuntimeAdapter({ sessionWiMcp: compactMcp }).run({ workspace: home, prompt: 'review', timeoutMs: 1000 });
+    const interactiveArgs = spawnMock.mock.calls.at(-1)![1] as string[];
+    for (const args of [printArgs, interactiveArgs]) {
+      expect(mcpConfig(args).mcpServers[CC_SESSION_WI_SERVER]).toEqual(sessionWiMcp.server);
+      expect(args.join(' ')).not.toContain(CC_COMPACT_TOOL);
+    }
   });
 
   it('the interactive batch passes the same servers past --bare', async () => {
@@ -145,6 +159,44 @@ describe('scheduled CC runs get the conversation Host MCP servers', () => {
     }
   });
 
+  it('turns CC auto memory off in both CC batches, whatever the caller environment says', async () => {
+    spawnMock.mockImplementation(() => child(false));
+    await createCcBatchRuntimeAdapter({ sessionWiMcp }).run({ workspace: home, prompt: 'review', timeoutMs: 5000,
+      env: { CLAUDE_CODE_DISABLE_AUTO_MEMORY: '0' } });
+    expect(spawnMock.mock.calls.at(-1)![2].env.CLAUDE_CODE_DISABLE_AUTO_MEMORY).toBe('1');
+    spawnMock.mockImplementation(() => child(true));
+    await createCcInteractiveBatchRuntimeAdapter({ sessionWiMcp }).run({ workspace: home, prompt: 'review', timeoutMs: 1000 });
+    expect(spawnMock.mock.calls.at(-1)![2].env.CLAUDE_CODE_DISABLE_AUTO_MEMORY).toBe('1');
+  });
+
+  it('caps the auto-compact window at 400k in both CC batches, whatever the caller environment says', async () => {
+    const cap = { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '400000' };
+    spawnMock.mockImplementation(() => child(false));
+    await createCcBatchRuntimeAdapter({ sessionWiMcp }).run({ workspace: home, prompt: 'review', timeoutMs: 5000,
+      ccModel: 'claude-sonnet-5-20260801', env: { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '1000000' } });
+    spawnMock.mockImplementation(() => child(true));
+    await createCcInteractiveBatchRuntimeAdapter({ sessionWiMcp }).run({ workspace: home, prompt: 'review', timeoutMs: 1000,
+      ccModel: 'opus', env: { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '1000000' } });
+    for (const [, args, options] of spawnMock.mock.calls.slice(-2) as Array<[string, string[], { env: NodeJS.ProcessEnv }]>) {
+      expect(options.env).toMatchObject(cap);
+      expect(JSON.parse(args[args.lastIndexOf('--settings') + 1]).env).toMatchObject(cap);
+    }
+  });
+
+  it('removes the tools a Relay Agent cannot use from both CC batches', async () => {
+    for (const args of [await batchArgs(), await interactiveArgs()]) {
+      const at = args.indexOf('--disallowed-tools');
+      expect(args.slice(at + 1, at + 1 + CC_DISALLOWED_TOOLS.length)).toEqual([...CC_DISALLOWED_TOOLS]);
+      expect(args[at + 1 + CC_DISALLOWED_TOOLS.length].startsWith('--')).toBe(true);
+    }
+  });
+
+  it('refuses Agent worktree isolation through the batch --settings hook', async () => {
+    const args = await batchArgs();
+    const settings = JSON.parse(args[args.indexOf('--settings') + 1]);
+    expect(settings.hooks.PreToolUse.map((group: { matcher: string }) => group.matcher)).toContain('Agent');
+  });
+
   it('keeps the write boundary in the single --settings value beside the servers', async () => {
     const args = await batchArgs({ ccWriteBoundary: true });
     expect(args.filter((arg) => arg === '--settings')).toHaveLength(1);
@@ -155,6 +207,64 @@ describe('scheduled CC runs get the conversation Host MCP servers', () => {
     expect(settings.sandbox.network).toBeUndefined();
     const access = await batchArgs({ ccWriteBoundary: true, ccRepoAccess: { allowedDomains: ['github.com'] } });
     expect(JSON.parse(access[access.indexOf('--settings') + 1]).sandbox.network).toEqual({ allowedDomains: ['github.com'] });
+  });
+
+  async function interactiveArgs(ccPrompt?: CcPromptOptions) {
+    spawnMock.mockImplementation(() => child(true));
+    await createCcInteractiveBatchRuntimeAdapter({ sessionWiMcp }).run({ workspace: home, prompt: 'review', timeoutMs: 1000, ccPrompt });
+    return spawnMock.mock.calls.at(-1)![1] as string[];
+  }
+
+  function subscription() {
+    const file = join(home, 'cc-oauth.env');
+    writeFileSync(file, 'CLAUDE_CODE_OAUTH_TOKEN=fixture-subscription-token\n', { mode: 0o600 });
+    vi.stubEnv('RELAY_CC_OAUTH_ENV_FILE', file);
+  }
+
+  /** The argv apart from the session id each run draws afresh. */
+  function stable(args: string[]) {
+    return args.map((arg, index) => args[index - 1] === '--session-id' ? '<session>' : arg);
+  }
+
+  it("applies the owner's gitStatus: false to both CC batches in the single --settings value", async () => {
+    subscription();
+    const bounded = await batchArgs({ ccWriteBoundary: true, ccPrompt: { gitStatus: false } });
+    expect(bounded.filter((arg) => arg === '--settings')).toHaveLength(1);
+    const settings = JSON.parse(bounded[bounded.indexOf('--settings') + 1]);
+    expect(settings).toMatchObject({ includeGitInstructions: false, apiKeyHelper: '',
+      env: { ANTHROPIC_BASE_URL: 'https://api.anthropic.com' }, sandbox: { enabled: true } });
+    expect(settings.hooks.PreToolUse.map((group: { matcher: string }) => group.matcher))
+      .toEqual(['Agent', 'Edit|Write|MultiEdit|NotebookEdit']);
+    expect(bounded.filter((arg) => arg === '--append-system-prompt')).toHaveLength(1);
+    expect(bounded[bounded.indexOf('--append-system-prompt') + 1]).toBe(CC_GIT_RULES);
+    // A batch run is a new session each time: nothing is recorded for a resume.
+    expect(bounded).not.toContain('--resume');
+
+    const interactive = await interactiveArgs({ gitStatus: false });
+    expect(interactive).toContain('--bare');
+    expect(interactive.filter((arg) => arg === '--settings')).toHaveLength(1);
+    expect(JSON.parse(interactive[interactive.indexOf('--settings') + 1])).toMatchObject({
+      includeGitInstructions: false, apiKeyHelper: '', env: { ANTHROPIC_BASE_URL: 'https://api.anthropic.com' } });
+    expect(interactive[interactive.indexOf('--append-system-prompt') + 1]).toBe(CC_GIT_RULES);
+  });
+
+  it('keeps both CC batch argvs as they were without gitStatus: false', async () => {
+    subscription();
+    const batch = stable(await batchArgs());
+    const interactive = stable(await interactiveArgs());
+    for (const ccPrompt of [{}, { gitStatus: true }, { systemPrompt: 'replace' as const }]) {
+      expect(stable(await batchArgs({ ccPrompt }))).toEqual(batch);
+      expect(stable(await interactiveArgs(ccPrompt))).toEqual(interactive);
+    }
+    expect(batch).not.toContain('--append-system-prompt');
+    expect(JSON.parse(batch[batch.indexOf('--settings') + 1])).not.toHaveProperty('includeGitInstructions');
+    // Without the subscription credential the child settings, the worktree guard and the flag make the single --settings value.
+    vi.stubEnv('RELAY_CC_OAUTH_ENV_FILE', undefined as unknown as string);
+    const plain = await batchArgs();
+    expect(JSON.parse(plain[plain.indexOf('--settings') + 1])).toEqual({ ...CC_CHILD_SETTINGS, ...ccAgentWorktreeGuardSettings() });
+    const alone = await batchArgs({ ccPrompt: { gitStatus: false } });
+    expect(JSON.parse(alone[alone.indexOf('--settings') + 1]))
+      .toEqual({ includeGitInstructions: false, ...CC_CHILD_SETTINGS, ...ccAgentWorktreeGuardSettings() });
   });
 
   it('registers only what resolved', async () => {

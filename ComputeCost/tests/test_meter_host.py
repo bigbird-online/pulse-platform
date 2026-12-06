@@ -267,10 +267,10 @@ class HostTest(unittest.TestCase):
         finally:
             conn.close()
 
-    def test_agy_gemini_cache_write_is_zero(self):
+    def test_agy_cache_write_is_zero_for_every_model(self):
         self.agents_after_tail({})
         got = {k: (v["input_uncached"], v["cache_read"], v["cache_write"], v["output"]) for k, v in self.usage_rows().items()}
-        self.assertEqual(got, {"g1": (10150, 0, 0, 457), "g2": (1, 0, None, 1)})   # 非 Gemini 仍未知
+        self.assertEqual(got, {"g1": (10150, 0, 0, 457), "g2": (1, 0, 0, 1)})   # 写入量含在 input_tokens 里
 
     def test_job_owner_from_relay_path_map(self):
         cron = self.cron_file("managed-cron.json")

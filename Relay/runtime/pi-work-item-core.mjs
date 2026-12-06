@@ -49,7 +49,7 @@ export function invokeOperation(host, operation) {
   const args = [operation.action];
   if (operation.work_item_id) args.push('--wi', operation.work_item_id);
   if (operation.action === 'inspect' && operation.view) args.push('--view', operation.view);
-  if (operation.action === 'inspect' && operation.request_id) args.push('--request-id', operation.request_id);
+  if (['inspect','resume'].includes(operation.action) && operation.request_id) args.push('--request-id', operation.request_id);
   if (operation.action === 'inspect' && operation.view === 'guide' && operation.intent) args.push('--intent', operation.intent);
   if (operation.after !== undefined) args.push('--after', String(operation.after));
   if (operation.limit !== undefined) args.push('--limit', String(operation.limit));
@@ -80,13 +80,6 @@ export function persistOriginalSession(manager) {
   }
   manager.flushed = true;
 }
-
-const RESULT_GUIDANCE =
-  'This is the installed native core result. A rejected, pending, unknown, or human_decision_required result is not successful takeover. '+
-  'When business affiliation is missing, review the existing requirements and recorded decisions now; ask the human only about undecided choices. '+
-  'Do not finish with a promise of background activation. No background retry is implied. '+
-  'After an actual decision, record it through record_affiliation with its Host human input reference and resume the same WI. '+
-  'Preserve existing decisions and completed work. A request to understand and align does not authorize implementation.';
 
 // The core returns whole WI views (megabytes for a large WI). What the model
 // sees by default is a brief of at most BRIEF_LIMIT characters: the decision,
@@ -241,6 +234,32 @@ function keepOriginal(requestId, result) {
 }
 
 // One page of the part of the result at a dotted path ('' for the whole result).
+/**
+ * This call's own outcome, kept apart from what it read (`details.call`). A
+ * read (identity, list, inspect, resume) is ok once the core answered it: any
+ * status but unknown, pending or rejected (human_decision_required is an
+ * answer), identity by its schema. An execute is ok only once committed
+ * (`local_committed`); unknown, pending, rejected and human_decision_required
+ * are failed. `kernel_status` is the status of the
+ * core's answer to this call; a request read-back adds `request_status`, the
+ * state of the request it read. An execute adds `request_id`, the envelope
+ * request_id it sent to the kernel (the kernel's session writes carry the same
+ * id); `work_item_id` is the WI the kernel resolved, else the argument. The CC
+ * bridge hands this to ComputeCost's evidence hook (work-item-call-mark.mjs),
+ * which joins each kernel write to the call that made it by request_id.
+ */
+export function callOutcome(action, result, call = {}) {
+  const kernel = typeof result?.status === 'string' ? result.status : null;
+  const ok = action === 'execute' ? kernel === 'local_committed'
+    : action === 'identity' ? result?.schema === 'harness.native_identity/v1'
+    : kernel !== null && !['unknown', 'pending', 'rejected'].includes(kernel);
+  const read = result?.result?.request_observation?.state;
+  const wi = [result?.work_item?.id, call.work_item_id].find(value => typeof value === 'string' && value);
+  return {call_status: ok ? 'ok' : 'failed', kernel_status: kernel, ...(typeof read === 'string' ? {request_status: read} : {}),
+    ...(typeof call.request_id === 'string' && call.request_id ? {request_id: call.request_id} : {}),
+    ...(wi ? {work_item_id: wi} : {})};
+}
+
 export function pageText(result, path, page=0) {
   let value = result;
   for (const key of path ? path.split('.') : []) {
@@ -345,9 +364,10 @@ export function installPiWorkItemCore(pi, host, run = invoke, runOperation = inv
   // written here and no WI authority is granted or checked.
   pi.registerTool({
     name:'declare_session_wi', label:'Declare request WI',
-    description:'登记当前原生请求的归属。要改文件、提 PR 或动生产时声明所属 WI；闲聊、只读查询、解释说明声明 none，不要为此新建 WI。每个新的人类请求或独立任务各自声明；复用会话不继承前一请求的归属。当前请求的子任务保留原始请求归属。'+
-      '一个会话只为一个 WI 谱系（一个 WI 及其子 WI）写代码、提 PR：声明过谱系外 WI 的会话，其提交登记会被拒；谱系外 WI 的写工作请人类 /new 后在新会话声明。'+
-      '本请求已声明 none 后不再改声明，写操作留到下一条请求。首行为 [WI: 子WI] 的子代理为该子 WI 工作，其提交与成本归该子 WI；一个请求可派多个这样的子代理，并行推进多个子 WI；谱系内的提交可登记在谱系任一 WI 上。',
+    description:'登记当前原生请求的归属。要改文件、提 PR 或动生产时声明所属 WI；闲聊、只读查询、解释说明声明 none，不要为此新建 WI。'+
+      '每条新的人类请求或独立任务各自声明，不跨请求沿用（只有 Claude Code 会话沿用）；同一请求里写操作被拦、要换 WI 或改 none 时再声明。Relay 投递的续接、PR 结果、合同等消息会点名所属 WI，照它声明。当前请求的子任务保留原始请求归属。'+
+      '一个会话只为一个 WI 谱系（一个 WI 及其子 WI）写代码、提 PR：声明过谱系外 WI 的会话，其提交登记会被拒；谱系外 WI 的写工作不在本会话做，换会话见 pulse_work_item 说明的“换会话”。'+
+      '首行为 [WI: 子WI] 的子代理为该子 WI 工作，其提交与成本归该子 WI；一个请求可派多个这样的子代理，并行推进多个子 WI；谱系内的提交可登记在谱系任一 WI 上。细则见 work-item-lifecycle Skill 第 2 节。',
     promptSnippet:'At the start of each new human request or independent task, call declare_session_wi once: the WI it belongs to, or none for chat and read-only work.',
     parameters:{type:'object', properties:{wi:{type:'string',pattern:'^(?:wi_[0-9]{8}_[0-9]{3}|none)$'}},
       required:['wi'], additionalProperties:false},
@@ -360,23 +380,33 @@ export function installPiWorkItemCore(pi, host, run = invoke, runOperation = inv
   });
   pi.registerTool({
     name:'pulse_work_item', label:'Native WorkItem',
-    description:'Read, resume, or execute a WorkItem decision through the installed new SCL core on the production ledger. The result returns in this turn.',
-    promptSnippet:'Use the native SCL for WorkItem operations; handle its decision result in this turn.',
-    promptGuidelines:[RESULT_GUIDANCE,
-      'Every result is a brief of at most 512 characters: status, request_id, WI, error, next_action, this request\'s own result and "more:" naming the largest parts with their sizes. Read a part only when you need it: repeat the read (inspect, resume or list) with path (a dotted path from more:, or "" for the whole result) and page (0, 1, … pages of 4000 characters); an execute is never repeated, read its result back with inspect view request, its request_id and path: this process keeps its original execute responses (rejected and unknown ones included, which the core may not have journaled), otherwise the core\'s record of the request is read. When unsure of an intent\'s input, first read its guide: action inspect, view guide, intent <name> (no WI needed; without intent it lists the intents): fields, a complete example envelope and common refusals with fixes; a refusal for input shape carries error.input_guide. The usage guide is also the work-item-lifecycle skill (ssot/skills/ops/work-item-lifecycle/SKILL.md): its decision tree and its table of rejection texts with their fixes.',
-      'For an unknown command result, follow its next_action. It inspects the original request, or reuses the exact request when creation has not returned a WI ID. If absent, repeat the same execute input with the returned request_id; if committed, resume the WI. Do not use a new request ID or shell reconstruction.',
-      'Use inspect/resume to understand an existing WI before WI implementation. Do not invoke an old SCL or create a replacement WI. Before writing on a WI, check capability local_work: current_grant means this session holds it; held_by_same_agent_in_another_session means the human must send /wi continue <WI> in this session first (checkpoint and record_work stay open meanwhile).',
-      'retry_effect only restarts an effect read back as observed_absence. For unknown or attempt_started, resume the WI to read it back; an interrupted independent verifier continues through the holder\'s resume, not retry_effect.',
-      'submit_pull_request takes {repository, number, head_sha (40 hex)}; the head must be a git commit made by this session or a sub-agent it spawned, one command per commit starting with cd <literal absolute path> &&. The request_id is the identity of a request: reuse it only to read back or resume an unknown result. After a settled failure (e.g. checks failed, then rerun green) registering the same head again is a new attempt: give it a new request_id; the passed review of that head is reused. immediately only changes review dispatch timing.',
-      'Before creating a WI, decide whether the new matter belongs to the current WI; if it does, record or plan it there instead of creating one. Chat, read-only queries and explanations need no WI.',
-      'A new matter with a different goal or acceptance becomes a child WI: the session holding the current WI executes create_child with the create_lightweight input plus parent: <current WI> (one level only; a child cannot have children), then spawns a sub-agent whose prompt starts with the line [WI: <child WI>]; the sub-agent does not declare a WI. A child is lightweight and is held by the same session. When the sub-agent reports back, the main session executes review_child on the child WI (work_item_id: <child WI>) with input {decision: approved|returned, reason}; approved checks the child work records and closes it, returned keeps it active. A parent WI cannot end while a child is open.',
-      'To start new work, execute intent create_lightweight (or create_draft for a plan the human confirms) with input {summary: one plain line of at most 120 characters, why, what, acceptance: [nonempty texts], resources: [logical scopes such as "repo"]}; the owner is you. The result returns the new WI ID: declare it, then start_work with {}.',
-      'To attach result files (record_work artifacts), pass files {name: {path: absolute file under your admitted roots, logical: "repo/<path>", version: label, access?: "team"}} and reference each in input as {file: name}; the core captures the bytes and fills sha256/size. Never write hashes yourself.',
-      'To offer a collaboration contract, execute offer_collaboration with main_only stated; default to true with target_work_item_id. true sends it to the recipient\'s main session: choose it when the work uses the recipient\'s ongoing work (unmerged changes, authorizations it holds, a WI it is advancing) or needs write access. false lets an unattended fork handle it: choose it only when read-only work on what main already has completes the contract. A main-only Agent recipient takes target_work_item_id, the WI it handles the contract on; omitted, the one active WI it holds is used, and a refusal lists the candidates.',
-      'When the context is nearly full or compacted repeatedly (the Host may say so) and work on the WI you hold remains, hand it to a fresh session of yourself: checkpoint {summary: done, pending, next action, resources}, then at once execute request_rollover with input {summary}, record nothing more and end the turn. No human decision is needed; the Host changes sessions after the turn ends and the successor resumes from that checkpoint.',
-      'To move this conversation to another WI of yours (as /wi switch does; never ask the human to switch), checkpoint {summary: done, pending, next action, resources} on the WI you hold, then at once execute request_switch on it with input {target: the other WI, summary}, record nothing more and end the turn. The Host then opens the target\'s session or a new one and hands it to you there; the WI you leave stays held by this session. A target that is your WI or its child answers no_switch: keep working here.',
-      'To close a lightweight WI after human acceptance, execute complete_lightweight with input {record_ids: every WorkRecorded record_id (not checkpoints), acceptance_refs: ["AC-1", … "AC-n"] in definition order} and the acceptance message as top-level human_input_ref. Each intent\'s fields: inspect view guide with intent; the full operations guide is OPERATIONS.md inside the installed harness.pyz (read it with unzip -p <scl-core>/active/harness.pyz OPERATIONS.md).',
-      'This tool governs WI lifecycle and recorded resources, not OS permissions or separately authorized Host maintenance. Missing WI scope is not proof of filesystem denial. Follow explicit user authorization, actual Host limits and the target writer contract; do not invent an SCL production-file admission requirement.'],
+    description:'经 SCL 内核在生产账本上读取、接续或执行 WI（持久工作项）操作。',
+    promptSnippet:'Use pulse_work_item for WorkItem operations; handle its result in this turn.',
+    promptGuidelines:[
+      '开工判读：写 WI 前先 resume 该 WI、path 填 capabilities，按 local_work 的 reason 办。current_grant：本会话持有，可写。'+
+      'held_by_same_agent_in_another_session：本 Agent 另一会话持有，本会话只可追加 checkpoint、record_work；要在这里接着做，请人类在本会话发 /wi continue <WI>，'+
+      '或人类已在本对话要你接手时 execute continue_here，input {reason}，顶层 human_input_ref 填那条消息（子 WI 跟随父 WI：在父 WI 上做，仅人类明确要接续父 WI 时用那条消息，成功后回子 WI 核对 local_work）。'+
+      'frozen_candidate_requires_rework：按 next_action 推进（可能是 assign_verification），仅指向 revise_work 时返工。no_current_execution_grant：不写；自己的草稿按建 WI 一条开工，他人的 WI 用 offer_collaboration，接管由人类 /wi reinit 决定。',
+      '建 WI：记作当前 WI 的一条记录、或已有同一结果的 WI，就不新建。'+
+      '新结果：execute create_lightweight（计划要人类确认用 create_draft），input {summary: 一行、≤120 字, why, what, acceptance: [文本], resources: ["repo" 等逻辑范围]}；'+
+      '返回新 WI ID 后先 declare_session_wi，再按 resume 的 next_action 开工：轻量 WI start_work {}；标准 WI 先 adopt_plan（人类确认计划），再 start_work {graph_revision: 采纳版本}。'+
+      '目标或验收不同的事：持有父 WI 的会话 execute create_child，input 同上加 parent（只一层，无需 start_work）；'+
+      '子代理交回后在子 WI 上 review_child {decision: approved|returned, reason}；子 WI 未结束，父 WI 不能结束。',
+      'record_work 的文件经顶层 files 捕获，input 写 {file: 名}，不自己写哈希。'+
+      'submit_pull_request {repository, number, head_sha: 40 位}：head 须由本会话、它派的子代理或登记目标 WI 自己的前任持有会话 git commit 做出（子 WI 不继承父的前任，这类 head 改登父 WI）。'+
+      'offer_collaboration 必写 main_only：默认 true（交对方主身）并写 target_work_item_id；只读对方已有内容即可完成时才用 false（交无人值守分身）。'+
+      'complete_lightweight 的顶层 human_input_ref 填人类验收消息。',
+      '换会话（只在 Relay 对话里）：上下文已压缩多次（CC 会话由 Host 提示）、所持 WI 仍有工作时，checkpoint {summary: 已做、待做、下一步, resources}，随即 execute request_rollover {summary}，不再记录、结束本轮；'+
+      'Host 会在新会话交回 WI，从这条 checkpoint 续做。转去推进自己另一个根 WI 时（同 /wi switch，不请人类），同样先 checkpoint，再在所持 WI 上 request_switch {target, summary}，结束本轮；'+
+      '目标是本 WI 或其子 WI 时答 no_switch，留在这里做。不在 Relay 对话里：checkpoint 后请人类开新会话发 /wi continue <WI>。',
+      '读结果：每次返回 ≤512 字摘要；要细节就带 path（parts 里的点路径，"" 为全部）和 page（每页 4000 字）重复这次 inspect、resume 或 list。'+
+      'execute 从不重复，用 inspect view=request 加它的 request_id 读回。rejected、pending、unknown、human_decision_required 都不是成功，不在后台重试。'+
+      'unknown：照 next_action 读回，absent 就同输入、同 request_id 重发，committed 就 resume；不换 request_id，不另建 WI。'+
+      '检查失败、重跑转绿后再登记同一 head 是新请求：换新 request_id。retry_effect 只用于读回为 observed_absence 的效果。'+
+      'human_decision_required 或缺业务归属：先读已有需求与决定，只问人类未决的选择，这不是开工授权；人类定了，带那条消息 record_affiliation，再 resume。',
+      'human_input_ref 是人类消息的 64 位引用，放 execute 顶层：Relay 对话取消息末尾 [Host human input reference: …] 的值，其他会话取 identity 的 latest_human_input_ref。'+
+      '常用 intent 的字段与常见拒绝：inspect view=guide intent=<名>。判定树见 ssot/skills/ops/work-item-lifecycle。'+
+      'WI 范围缺失不等于文件系统拒绝。'],
     parameters:{type:'object', properties:{
       action:{type:'string',enum:['identity','list','inspect','resume','execute']},
       work_item_id:{type:'string',pattern:'^wi_[A-Za-z0-9_]+$'},
@@ -405,7 +435,9 @@ export function installPiWorkItemCore(pi, host, run = invoke, runOperation = inv
         throw new Error('path and page read inspect, resume or list results; read an execute result back with action inspect, view request and its request_id');
       if (call.action === 'inspect' && call.view === 'request' && path !== undefined && ORIGINALS.has(call.request_id))
         return {content:[{type:'text',text:'original execute response, ' + pageText(ORIGINALS.get(call.request_id), path, page ?? 0)}],
-          details:{backend:'native_core',result:ORIGINALS.get(call.request_id)}};
+          // This read-back is served here and succeeds; the request it reads keeps its own status.
+          details:{backend:'native_core',result:ORIGINALS.get(call.request_id),
+            call:{call_status:'ok', kernel_status:null, request_status:ORIGINALS.get(call.request_id).status ?? null}}};
       params = call;
       const operation = {...params};
       const identity = createHash('sha256').update(canonical(Object.fromEntries(
@@ -426,10 +458,46 @@ export function installPiWorkItemCore(pi, host, run = invoke, runOperation = inv
       }
       const result = await runOperation(host, operation);
       if(handover && !handoverAccepted) result.host_handover_diagnostic={status:handover.status,error:handover.error};
+      const postedNotice = (wi, requestId) => {
+        // The CLI may resolve an omitted execute WI from its one current binding.
+        // Only its authoritative response may supply that WI, never the notice
+        // alone, a guessed current WI, or another source's custody.
+        const bindings = [wi, result.work_item?.id, result.result?.original_request_result?.work_item_id]
+          .filter(value => value !== undefined);
+        const resolved = bindings[0];
+        return typeof resolved === 'string' && /^wi_[A-Za-z0-9_]+$/.test(resolved)
+          && bindings.every(value => value === resolved)
+          && (result.request_id === undefined || result.request_id === requestId)
+          && result.session_handover_request?.status === 'posted'
+          && result.session_handover_request.work_item_id === resolved
+          && result.session_handover_request.request_id === requestId
+          && /^[a-f0-9]{64}$/.test(result.session_handover_request.ref ?? '');
+      };
+      const terminal = !['unknown','pending','rejected'].includes(result.status)
+        && !result.error?.retryable && result.error?.code !== 'ledger_commit_unknown';
       if (operation.envelope && !['unknown','pending'].includes(result.status) &&
-          !result.error?.retryable && result.error?.code !== 'ledger_commit_unknown') {
-        pending.delete(identity);
+          !result.error?.retryable && result.error?.code !== 'ledger_commit_unknown'
+          && (operation.envelope.intent !== 'request_rollover'
+            || (terminal && postedNotice(params.work_item_id, operation.envelope.request_id)))) {
         pi.appendEntry?.(entryType, {identity, request_id:operation.envelope.request_id, unresolved:false});
+        pending.delete(identity);
+      }
+      if (params.action === 'resume' && params.request_id && terminal
+          && postedNotice(params.work_item_id, params.request_id)) {
+        const originals = [...pending].filter(([,requestId]) => requestId === params.request_id);
+        if (originals.length === 1) {
+          const [originalIdentity, requestId] = originals[0];
+          // The current source's custody owns the original identity, not this resume call's hash.
+          // A failed metadata write leaves the in-memory original pending as well.
+          pi.appendEntry?.(entryType, {identity:originalIdentity, request_id:requestId, unresolved:false});
+          pending.delete(originalIdentity);
+        } else if (originals.length > 1) {
+          result.status = 'unknown';
+          result.request_id = params.request_id;
+          result.error = {code:'native_request_custody_ambiguous', retryable:false,
+            reason:'The notice was posted, but the current source has multiple custody identities for the original request; none was cleared'};
+          result.next_action = {action:'resume',work_item_id:params.work_item_id,request_id:params.request_id};
+        }
       }
       if (operation.envelope) keepOriginal(result.request_id ?? operation.envelope.request_id, result);
       if (result.status === 'unknown' && !result.next_action) {
@@ -441,7 +509,8 @@ export function installPiWorkItemCore(pi, host, run = invoke, runOperation = inv
       }
       return {content:[{type:'text',text:path === undefined ? resultText(result, '', params.action === 'execute')
         : pageText(result, path, page ?? 0)}],
-        details:{backend:'native_core',result}, isError:result.status === 'rejected'};
+        details:{backend:'native_core',result,call:callOutcome(params.action, result,
+          {request_id:operation.envelope?.request_id, work_item_id:params.work_item_id})}, isError:result.status === 'rejected'};
     },
   });
   // Persisted channel provenance is consumed exactly once, including unknown results.

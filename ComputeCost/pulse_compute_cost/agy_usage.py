@@ -2,19 +2,21 @@
 
 agy writes ``brain/<conversation>/.system_generated/logs/transcript_full.jsonl``
 under the account HOME. Each ``PLANNER_RESPONSE`` row is one model step and
-records its own ``model``, ``input_tokens`` (uncached input),
-``cache_read_tokens``, ``output_tokens`` (thinking included) and
-``created_at`` (UTC, whole seconds). The rows name no session: the conversation
-directory does. A missing or non-count token field is an unknown quantity,
-never zero. agy's CLI reports no cache-write class: it is recorded as 0 only
-for a Gemini model beside an observed count (agy's ACP reports Gemini's
-``cachedWriteTokens`` as 0); for any other or unknown model it is unknown.
+records its own ``model``, ``input_tokens`` (input not read from cache,
+including what the step writes to cache), ``cache_read_tokens``,
+``output_tokens`` (thinking included) and ``created_at`` (UTC, whole seconds).
+The rows name no session: the conversation directory does. A missing or
+non-count token field is an unknown quantity, never zero. agy reports no
+cache-write class; beside an observed count it is recorded as 0 and the
+writes are valued with the input (``receipt_sources.normalize_usage``).
 
 The WI comes from the Host: Relay starts agy under a runtime usage binding
 and records the turn's execution and usage (``agy_result.v1``) with this
 conversation's native scope. ``collaboration_query.reconcile_usage`` joins
-the steps to that turn only on exact token conservation. agy has no public
-per-token price, so valuation reports these rows as unpriced.
+the steps to that turn only on exact token conservation. Like every runtime,
+a row is valued at its model's OpenRouter standard Token price (the model id
+without agy's thinking-level suffix, ``wi_pricing._or_model_id``), not at
+the subscription's charge; a row with an unknown quantity stays unpriced.
 """
 from __future__ import annotations
 
@@ -31,7 +33,6 @@ TRANSCRIPT_MAPPING = "agy_transcript.v1"
 RESULT_MAPPING = "agy_result.v1"
 TRANSCRIPT = Path(".system_generated/logs/transcript_full.jsonl")
 TOKEN_NAMES = ("input_tokens", "cache_read_tokens", "output_tokens")
-UNPRICED_REASON = "agy_price_unknown"
 _CONVERSATION = re.compile(r"^[A-Za-z0-9-]{1,128}$")
 
 

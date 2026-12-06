@@ -4,7 +4,7 @@
 > status: `reverse_engineered_from_code`
 > authority: 会话运行时选择、进程池生命周期与 state 落盘的**现行实现契约**
 > owner: Pulse（wi_20260804_070 · KR2a）
-> modified: `2026-10-21`
+> modified: `2026-12-02`
 > 版本史：只看 git log
 
 **取证基础**：2026-08-09 代码普查 + spec-anchor 机器验证全绿。
@@ -47,23 +47,84 @@
   `@anchor symbol effectiveYoloMode`
   `@anchor test Relay/tests/codex-conversation-runtime.test.ts :: "uses spawn codexYoloDefault for the turn command"`
 - [x] WI 声明保障由 agent 的 `sessionWiGuard` 开启（缺省关闭，未开启的 agent 行为不变）。
-  CC：Relay 发出的每条消息都开启新的原生请求，发送时在消息末尾附一行提醒（`/` 开头的
-  命令除外）；另以 `--settings` 注册 PreToolUse hook `runtime/cc-session-wi-guard.mjs`，
-  在本请求未声明时拒绝 `git commit`、`git push`、`gh pr merge`（含 `pulse-gh.py`）、
-  `launchctl bootstrap/bootout` 与 `pulse_work_item` 的 `execute`，其余调用放行。
-  判定读取主 transcript：最近一条主链人类输入及其 promptId 下、成功配对的
-  `declare_session_wi` 确认（与 collector 的请求边界一致）；transcript 不可读或尚无请求时放行。
-  声明为 `none`（闲聊、只读查询）的请求仍按未声明 WI 拒绝上述写操作，直到同一请求再声明一个 WI；
-  Pi 扩展同此。提醒行只提示本请求尚未声明，不复述规则；规则只在声明工具自身一处：CC 为
-  `pulse-request-purpose` 的 MCP 服务说明（CC 每个会话都展示），Pi 与 Codex 为工具说明。Relay 的
-  `--append-system-prompt` 不再附这段规则。
-  CC 会话另经 `cc-session-settings.ts` 裁去 Relay 对话用不上的内容：`--exclude-dynamic-system-prompt-sections`
-  把记忆说明与环境段移到首条消息、去掉快速模式一行与 CC 的会话指引；`skillOverrides` 关掉终端或 CC 自身设置才用的
-  内置 skill；关掉账户级 Telegram 插件。`ensureClaudeProjectRegistered` 在工作区所在 git 仓库的项目项上批准 CLAUDE.md
+  CC：声明随会话沿用到下一次声明。Relay 把消息写进 CC 时读接收会话的当前 WI 指针（只用于决定附不附提醒，
+  缺失或落后至多多附或少附一次）：ComputeCost 切换点 hook 在每次主线程声明成功后按会话加锁、不让旧声明覆盖新声明地替换的 `<wi-evidence 根>/current/cc/<会话 ID>.json`（`runtime/session-wi-current.mjs`；
+  根目录取系统账户主目录、不取 HOME，Relay 与 Agent HOME 下运行的 hook 算出同一路径；会话 ID 须为 UUID 才拼路径；
+  子代理的声明不动指针）。有指针（含 `none`）不附提醒；没有时在消息末尾附一行提醒（`/` 开头的
+  命令除外）。指针在盘上，Relay 重启后照旧沿用；`--resume` 不换会话 ID。正文写明「先声明本请求属于 WI wi_X」的 Relay 投递（合同、合同答复、截止提醒、PR 结果、
+  定时唤醒、换会话接续卡）由投递入口在消息元数据 `relay_named_request_wi` 里写明该 WI，带此标记的消息
+  不附提醒；不解析正文，人类原样转贴整张卡片仍附提醒；其余消息附提醒。CC print 模式下 Relay 知道本会话最近归属的 WI 时（取最近一次声明的 WI，声明 none 不改它；
+  Relay 重启后取该会话压缩记录里的 WI，可能是会话绑定的 WI）写
+  「[Relay] 本请求尚未声明归属（本会话最近归属 wi_X；同一工作就再声明它）。」，否则写
+  「[Relay] 本请求尚未调用 declare_session_wi 声明归属。」（Codex、Pi 不带本会话最近归属，用后一句）。
+  CC 崩溃后重放同一回合时，按接收会话重新读指针与最近归属，仍至多附一行提醒。
+  另以 `--settings` 注册 PreToolUse hook `runtime/cc-session-wi-guard.mjs`（匹配 Bash、`pulse_work_item` 与 Agent），
+  在会话主线最近一次成功声明为 `none` 或从未声明时拒绝 `git commit`、`git push`、`gh pr merge`（含 `pulse-gh.py`）、
+  `launchctl bootstrap/bootout` 与 `pulse_work_item` 的 `execute`（`create_draft`、`create_lightweight`、
+  `continue_here` 除外：前两者创建声明所需的 WI，后者自带 WI 与人类引用、由内核核验），其余调用放行。
+  判定读 hook 输入 `transcript_path` 指的会话记录（子代理的映射到主会话的），不读指针：取主链（非 sidechain）最近一次
+  成功配对的 `declare_session_wi` 确认，跨请求沿用。只信 `<CLAUDE_CONFIG_DIR 或 $HOME/.claude>/projects/<项目目录>/<session_id>.jsonl`
+  这样的普通文件（真实路径比对，`session_id` 须为 UUID）；路径不可信或读不到时拒绝，并提示稍后重试或重新声明。
+  例外：派首行 `[WI: 子WI]` 的子代理（Agent 工具）问的是本请求有没有自己的声明，沿用的不算，因为内核只在这时把
+  子代理的工作记给子 WI（`agent-harness/harness_rewrite/child_dispatch.py`）。判定读主 transcript：最近一条主链人类输入
+  及其 promptId 下、成功配对的 `declare_session_wi` 确认（与 collector 的请求边界一致）；本请求未声明或声明 `none` 时拒绝，
+  transcript 不可读或尚无请求时放行。
+  Pi 扩展按请求判定（声明不跨请求沿用）：每条新 prompt 附提醒，本请求未声明或声明 `none` 时拒绝上述写操作，直到同一请求再声明一个 WI。
+  提醒行只提示尚未声明，不复述规则。规则正本是共享 SSOT 的 work-item-lifecycle Skill 第 2 节；声明工具自身只带摘要：
+  CC 为 `pulse-request-purpose` 的 MCP 服务说明（CC 每个会话都展示），Pi 与 Codex 为工具说明。Relay 的
+  `--append-system-prompt` 不附这段规则。
+  CC 子进程另经 `cc-session-settings.ts` 裁去 Relay Agent 用不上的内容、封顶自动压缩窗口，各项按启动入口生效：
+  - 自动记忆全局关闭：Relay 启动的每个 CC 子进程都带 `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`（`CC_CHILD_ENV`），包括对话
+    （legacy `cc` 的 print 与 interactive；linuxUser 经 sudo 时也保留）、`cc-sdk`、定时与审核作业（print 与 interactive
+    batch）和网页终端。它最后合并，调用方与 Relay 自身环境都改不回。CC 2.1.328 先读这个变量，再看 `autoMemoryEnabled`
+    设置，所以既不注入记忆索引，也不注入记忆写法说明；Agent 的记忆正本是工作区的 `MEMORY.md` 及其链接。
+  - 自动压缩窗口封顶 40 万：同一批 CC 子进程都带 `CLAUDE_CODE_AUTO_COMPACT_WINDOW=400000`（`CC_AUTO_COMPACT_WINDOW`，
+    在 `CC_CHILD_ENV` 里，最后合并，linuxUser 经 sudo 时也保留）。这个变量优先于一切 `autoCompactWindow` 设置（顶层、
+    `modelSettings.<模型>`、`/autocompact`），不认模型名，正式名、带日期的名字和短别名都按它；CC 取它与模型自身窗口的
+    较小值，所以 20 万窗口的模型仍是 20 万。账户或 Agent 设置里选的窗口（含小于 40 万的）在 Relay 启动的 CC 里都不生效，
+    自有 HOME 的 Agent 同样只认这个上限。CC 在窗口减 min(最大输出, 20000) 再减 13000 处压缩，40 万窗口约在 36.7 万。
+    Agent 自己的用户、项目或本地设置里的 `env` 能盖过进程环境，所以同一变量也并进唯一的 `--settings` 的 `env`
+    （`CC_CHILD_SETTINGS`；`cc-sdk` 经 SDK 的 `settings`，网页终端并进它的 `--settings`），flag 层压过前三者。
+    CC 自己的自动压缩照常，Relay 不替 Agent 压缩。CC 2.1.328 用 `/autocompact` 实测：opus 1M 模型的正式名、日期名与
+    `opus` 都报 400k（来自该变量），claude-haiku-4-5 报 400k 并按模型压到 200k；SDK 自带的 2.1.261 同样先读该变量再取较小值。
+  - 工具：对话、`cc-sdk`（SDK 的 `disallowedTools`）与两种 batch 用 `--disallowed-tools` 去掉 `CC_DISALLOWED_TOOLS`：
+    Workflow、ScheduleWakeup、CronCreate、CronDelete、CronList、RemoteTrigger、DesignSync、NotebookEdit、
+    `Agent(statusline-setup)`（拒绝规则把该代理从 Agent 工具的列表中去掉，并拒绝启动它），以及 EnterWorktree、
+    ExitWorktree、PushNotification。Cron 与 ScheduleWakeup
+    排的任务只活在一个 CC 进程里，Relay 让空闲会话的进程退出，排的任务随之消失；持久的定时用 `pulse_jobs`。
+    共享仓库不得建 worktree，工作区由内核 `allocate_workspaces` 分配；Relay Agent 没有本机通知面。
+    网页终端只 `--resume` 给人看的会话，不加这项裁剪。
+  - worktree 隔离：CC 的 Agent 工具总带 `isolation: "worktree"` 参数，权限规则 `Agent(...)` 只按代理类型匹配，删不掉也
+    挡不住，所以由 PreToolUse 钩子 `runtime/cc-agent-worktree-guard.mjs`（`ccAgentWorktreeGuardSettings`）在调用时拒绝
+    该取值，提示去掉 isolation 重派或用 `allocate_workspaces` 申请工作区；其余 Agent 调用照常放行。对话（legacy `cc` 的
+    print 与 interactive）与 print batch 经唯一的 `--settings` 带上这个命令钩子：它以 exec 形式运行并带
+    `onFailure: "block"`，起不来、崩溃或超时都拒绝这次 Agent 调用，`disableAllHooks` 在 flag 层固定为 false。`cc-sdk`
+    不带命令钩子，改用 SDK 的进程内回调（`ccSdkAgentWorktreeGuardHooks`，同一判定 `preToolUseDecision`）：SDK 0.3.261
+    默认跑的 Claude Code 2.1.261 早于命令钩子的 `onFailure`，回调抛错时 SDK 放行，所以回调自己接住错误并拒绝；回调在
+    `bypassPermissions` 下执行，`disableAllHooks` 也关不掉它。interactive batch 以 `--bare` 启动，CC 跳过一切钩子，
+    不在覆盖之内；网页终端不加。
+  - skill 与插件：`skillOverrides` 关掉 `CC_HIDDEN_SKILLS`（终端或 CC 自身设置才用的内置 skill，加上 schedule、
+    security-review、run），并关掉账户级 Telegram 插件；只并进对话（legacy `cc`）唯一的 `--settings`，`cc-sdk`、
+    定时作业与网页终端不带。
+  - `--exclude-dynamic-system-prompt-sections`：只用于对话的 append 模式，把环境与 git 状态段移到首条消息，去掉快速
+    模式一行与 CC 的会话指引。
+  `@anchor test Relay/tests/scheduled-cc-host-mcp.test.ts :: "turns CC auto memory off in both CC batches, whatever the caller environment says"`
+  `@anchor symbol CC_AUTO_COMPACT_WINDOW`
+  `@anchor symbol CC_CHILD_SETTINGS`
+  `@anchor test Relay/tests/cc-auto-compact-window.test.ts :: "caps every CC child at 400k through its env and its --settings env"`
+  `@anchor test Relay/tests/cc-auto-compact-window.test.ts :: "resumes a web terminal session with the cap in its env and its --settings"`
+  `@anchor test Relay/tests/cc-session-wi-mcp.test.ts :: "caps the auto-compact window at 400k for every model name in print and interactive CC"`
+  `@anchor test Relay/tests/scheduled-cc-host-mcp.test.ts :: "caps the auto-compact window at 400k in both CC batches, whatever the caller environment says"`
+  `@anchor test Relay/tests/cc-sdk-conversation-runtime.test.ts :: "caps the auto-compact window of an SDK engine at 400k in its env and its settings env"`
+  `@anchor test Relay/tests/scheduled-cc-host-mcp.test.ts :: "removes the tools a Relay Agent cannot use from both CC batches"`
+  `@anchor test Relay/tests/cc-agent-worktree-guard.test.ts :: "registers the script as a PreToolUse hook on the Agent tool"`
+  `@anchor test Relay/tests/cc-agent-worktree-guard.test.ts :: "gives cc-sdk an in-process callback that denies when its own check throws"`
+  `ensureClaudeProjectRegistered` 在工作区所在 git 仓库的项目项上批准 CLAUDE.md
   的外部 `@` 引用（CC 按仓库根读这项批准，首次见到仓库时写成 false），工作区之外的 `@USER.md` 与身份文件才会载入。
   Agent 配置 `ccPrompt`（只用于 legacy `cc` 运行时的 print 与 interactive；`cc-sdk` 不读）再开两项有代价的裁剪，缺省都维持 CC 原样：`systemPrompt: "replace"` 用
-  `--system-prompt` 以 Relay 的 `CC_BASE_PROMPT` 取代 CC 默认提示（去掉游戏规则、型号清单、WebSearch 模式、代词规则、
-  记忆写法说明与 git 快照，基础提示自行复述运行环境、审慎、隐私、上下文与记忆写法）；`gitStatus: false` 设
+  `--system-prompt` 以 Relay 的 `CC_BASE_PROMPT` 取代 CC 默认提示（去掉游戏规则、型号清单、代词规则
+  与 git 快照；WebSearch 可用且账户有搜索模式时，CC 仍把 WebSearch `mode` 提示附在取代后的提示末尾，没有设置能去掉它而保留
+  `standard` 模式；基础提示自行复述运行环境、审慎、隐私与上下文；自动记忆已关，不复述记忆写法）；`gitStatus: false` 设
   `includeGitInstructions: false`，去掉 git 状态快照与 Bash 工具的 Git 段（含署名提醒），Relay 补回 `CC_GIT_RULES`。
   replace 只在 print 模式去掉 git 快照，interactive 模式仍带，需同开 `gitStatus: false`。改 `ccPrompt` 只对该 Agent
   下一场新会话生效（`/new`、rollover 或尚无记录的会话）：CC 恢复会话时沿用开场时记下的系统提示与首条消息里的
@@ -73,19 +134,54 @@
   缺省总带 CC 原有的 Git 段：未配置或全为缺省的会话不写记录，参数与没有本开关时逐字相同；记录写不成（无数据目录、
   目录被占、无写权限）就不应用裁剪并告警；恢复时没有记录视为以缺省开始的旧会话，静默按缺省；记录读不了、
   解析失败或字段非法则告警并按缺省。
+  定时作业的 CC 运行（print 与 interactive batch，含 codex 失败退到 cc）按作业 owner 主体读 `ccPrompt`，同一主体
+  各别名的值一致才用，不一致按缺省；只应用 `gitStatus: false`：`includeGitInstructions: false` 并进唯一的
+  `--settings`，`--append-system-prompt` 只带 `CC_GIT_RULES`。每次运行都是新会话，不写会话记录。
+  `@anchor test Relay/tests/scheduled-cc-host-mcp.test.ts :: "applies the owner's gitStatus: false to both CC batches in the single --settings value"`
   `@anchor symbol ccPromptForSession`
   `@anchor symbol CC_SESSION_SETTINGS`
   `@anchor symbol ccSystemPromptArgs`
   `@anchor symbol gitRootOf`
-  Codex：按 session 声明，线程 rollout 中尚无成功完成的 `declare_session_wi` 时每轮附提醒；
+  Codex：工具说明要求每条新请求各自声明（计量按请求，不沿用）；Relay 只在线程 rollout 中尚无成功完成的 `declare_session_wi` 时每轮附提醒（点名 WI 的 Relay 投递除外）；
   无等价拦截点，只提醒
   `@anchor symbol withSessionWiReminder`
-  `@anchor symbol addSessionWiGuardSettings`
+  `@anchor symbol namesRequestWi`
+  `@anchor symbol namingRequestWi`
+  `@anchor symbol collabNamedWi`
+  `@anchor test Relay/tests/cc-session-wi-guard.test.ts :: "adds no reminder to a delivery Relay marked as naming its WI; a human pasting the whole card still gets one"`
+  `@anchor test Relay/tests/collab-delivery.test.ts :: "hands the channel the WI each prompt names for declaration, and none where it names none"`
+  `@anchor test Relay/tests/telegram.test.ts :: "marks the delivered message with the WI its prompt names for declaration"`
+  `@anchor test Relay/tests/context-rollover-cc-print.test.ts :: "a replay into the same session keeps the one hint it was written with, and one reminder naming its latest WI"`
+  `@anchor test Relay/tests/context-rollover-cc-print.test.ts :: "names the session's latest WI in the next human request's reminder, and none on a delivery that names its WI"`
+  `@anchor symbol addCcHostHookSettings`
   `@anchor symbol codexSessionDeclared`
-  `@anchor test Relay/tests/session-wi-guard.test.ts :: "reminds every new request and registers the write guard"`
+  `@anchor test Relay/tests/session-wi-guard.test.ts :: "reminds every new request of a session that never declared, and registers the write guard"`
+  `@anchor test Relay/tests/session-wi-guard.test.ts :: "stops reminding once the session has a current WI or none, also after a Relay restart"`
+  `@anchor symbol sessionCurrentWi`
+  `@anchor test Relay/tests/cc-session-wi-guard.test.ts :: "reads the pointer the ComputeCost evidence hook writes, which a sub-agent declaration never moves"`
+  `@anchor test Relay/tests/cc-session-wi-guard.test.ts :: "resolves the same root as ComputeCost, from the account and not from HOME"`
+  `@anchor test Relay/tests/cc-session-wi-guard.test.ts :: "needs a declaration in the request itself; a carried one does not count"`
   `@anchor test Relay/tests/cc-session-wi-guard.test.ts :: "guards only the work-item execute action and never the declaration itself"`
   `@anchor test Relay/tests/cc-session-wi-guard.test.ts :: "runs as a CC hook command"`
+  `@anchor symbol sessionDeclaration`
+  `@anchor test Relay/tests/cc-session-wi-guard.test.ts :: "judges a write by the latest successful main-chain declaration in the session transcript"`
+  `@anchor test Relay/tests/cc-session-wi-guard.test.ts :: "denies with a retry hint when the session transcript is not a trusted, readable record"`
+  `@anchor test Relay/tests/cc-session-wi-guard.test.ts :: "judges writes by the latest declaration when the pointer is stale: read-only directory, failed lock, months out of order"`
   `@anchor test Relay/tests/session-wi-guard.test.ts :: "reminds until the thread rollout holds a completed declaration"`
+- [x] WI 切换点记录：Relay 启动的每个 CC 会话都以 `--settings`（`cc-sdk` 为 SDK 的 `settings`）注册 ComputeCost 的
+  PostToolUse 与 PostToolUseFailure hook `runtime/cc-wi-evidence-hook.py`，匹配 `declare_session_wi` 与 `pulse_work_item`，不随 `sessionWiGuard`：
+  legacy `cc` 的 print 与 interactive 对话、`cc-sdk` 对话、经调度适配器启动的 print 定时作业。命令行由 `resolveCcSessionWiMcp`
+  在同一发布的 ComputeCost 下解析（`evidenceHook`），解析不到声明服务时不注册。interactive 定时作业以 `--bare` 启动、跳过全部 hook，
+  没有这类记录。`cc-sdk` 引擎同时接入同一声明服务 `pulse-request-purpose`（不带 `--request-compact`，SDK 兑现不了压缩请求）
+  并预许 `declare_session_wi`，与 legacy `cc` 一样可以声明。CC 的 `pulse_work_item` 桥（`runtime/cc-work-item-core.mjs`）在每个结果末尾附一块
+  `pulse_call: {json}`（`runtime/work-item-call-mark.mjs`），写本次调用自身成败（`callOutcome`），hook 只凭它判定 `ok`；
+  execute 另写发给内核的 `request_id`，各调用另写内核解析出的 `work_item_id`，hook 抄进记录，供成本归属把内核写入接到发出它的调用。
+  `@anchor test Relay/tests/cc-work-item-core.test.ts :: "the real CC bridge names the outcome of each call, and the ComputeCost evidence hook reads only that"`
+  记录格式见 `specs/pulse-compute-cost-design.md`「MCP 会话 WI 登记」。
+  `@anchor symbol ccHostHooks`
+  `@anchor test Relay/tests/cc-session-wi-guard.test.ts :: "registers the WI evidence hook with or without the guard, and nothing when neither applies"`
+  `@anchor test Relay/tests/runtime.test.ts :: "registers the WI evidence hook in a scheduled CC run"`
+  `@anchor test Relay/tests/cc-sdk-conversation-runtime.test.ts :: "starts every SDK engine with the session WI declaration server, its tool and the WI evidence hook"`
 - [x] 会话文件边界：CC 系统提示的「文件访问沙箱」列出工作区、本对话投递目录、平台中转目录、
   共享仓库（只读）、规则正本（共享 SSOT，修改走自己分支的 PR）与内核 `grant_access` 的会话授权（所在 WI 结束即失效）。
   共享 SSOT 是 Coevolution 根下的 `ssot/`，由 Agent 工作区决定：从工作区上溯到第一个同时含
@@ -193,7 +289,7 @@
   （含常驻授权）不进 `--add-dir`（工作目录会成为沙箱写根）。
   剩余缺口：沙箱自带的临时目录可写；CC 沙箱的网络走代理，CC 2.1.311 以 `--dangerously-skip-permissions` 运行时，
   未列入 `sandbox.network.allowedDomains` 的主机也能到达（2026-11-09 实测 example.com），出网不受限；
-  MCP 工具（含内核 `pulse_work_item`）不在沙箱内；CC 自身的会话记录不经工具，不受限，模型用 Write 写自动记忆目录会被拒；
+  MCP 工具（含内核 `pulse_work_item`）不在沙箱内；CC 自身的会话记录不经工具，不受限（自动记忆已全局关闭，见上）；
   Agent 也不能再用文件工具维护工作区里自己的 `.claude/` 内容；沙箱 `denyWrite` 只列写根顶层的入口及其目标，子目录里的
   `.claude/` 等（CC 不从子目录加载设置）对 Bash 仍可写；钩子判断与实际写入之间有时间差；沙箱 `denyWrite` 与
   钩子拒绝已在登录的 CC 2.1.311 上实测（见下一项的冒烟），`onFailure` 的效果依据其设置说明，尚未实测。
@@ -307,13 +403,19 @@
   与会话授权一起比较，变化时以同一会话续开：工作区路径及提交所需的 Git 路径（`write`：内核在主机上核验归属的工作树管理目录、`objects`，
   以及本工作区分支自己的 ref、ref 锁与 reflog 三个精确路径，不开放 ref 目录）并入写根。尚不存在的锁文件靠 macOS
   Seatbelt 按路径放行；Linux 上的 CC 沙箱未验证。内核列出的 `deny` 与
-  `ccPolicyPaths` 一起进沙箱 `filesystem.denyWrite`，并作为钩子的第二个参数拒绝文件工具写入；工作区加 `--add-dir`；
+  `ccPolicyPaths` 一起进沙箱 `filesystem.denyWrite`，并作为钩子的第二个参数拒绝文件工具写入；`ccPolicyPaths` 只给工作树本身
+  列执行策略入口，不给其后的 Git 数据（`ccWriteGitData`：管理目录、`objects`、ref、ref 锁、reflog）列：CC 的 Seatbelt
+  配置同时禁止创建或删除每个被拒路径的各级上层，`<ref>.lock/.claude` 这类条目会让 Git 建不出 ref 锁、提交失败。
+  内核这一行不开放 `packed-refs`，Git 2.56 提交时取不到它的锁只报错不失败；配了 `commitRepos` 时整个 `refs/` 本就开放。
+  工作区加 `--add-dir`；
   「文件访问沙箱」提示每个工作区列一行「内核分配的工作区（可读写）」。分配在当前回合内不生效，从下一个人类回合起生效；
   WI 结束、请求退役或被替换后，下一个人类回合续开时移除。新会话读回失败时不开放任何分配的工作区；运行中的会话读回
   失败时保持当前边界，不新增。内核读回格式不对时整次读回按失败处理。定时任务不读回会话授权，不开放；Codex 与 Pi
   没有按会话的读回，不开放（Codex 写域仍为工作区与 `resolveCoevolutionRoot()`）。
   `@anchor symbol allocatedWorkspaces`
   `@anchor symbol ccWriteDenials`
+  `@anchor symbol ccWriteGitData`
+  `@anchor test Relay/tests/cc-commit-repos.test.ts :: "commits in the workspace the kernel allocated, with or without commit repositories, and opens no other branch without them"`
   `@anchor test Relay/tests/pool-session-access.test.ts :: "opens the workspaces the kernel allocated to the held WIs and closes them when the readback drops them"`
   `@anchor test Relay/tests/pool-session-access.test.ts :: "opens no allocated workspace when a new session cannot read its access back"`
   `@anchor test Relay/tests/cc-write-boundary.test.ts :: "denies writes under the paths the kernel keeps closed in an allocated workspace, as a command too"`
@@ -434,6 +536,18 @@ Console key 另存同目录的 `anthropic-api.key`（权限 0600），Claude 通
   `@anchor const RATE_LIMIT_MAX_RETRY = 8`
   `@anchor test Relay/tests/pool-rate-limit-loop-fix.test.ts :: "C: rate-limit backoff stops after RATE_LIMIT_MAX_RETRY and emits session-end"`
   `@anchor test Relay/tests/pool-rate-limit-orphan-spawn.test.ts :: "B: a superseded backoff does not spawn when its timer eventually fires"`
+
+- [x] Agent 请求压缩（`request_compact`）只在 print 进程注册与兑现：每次 spawn 给进程一个实例标识
+  `instance`，print 进程在声明服务探测出带开关的形式时才带 `--request-compact`、才算 `compactEntry`。
+  回合自己的成功 result 确认请求后，`/compact <note>` 回合只写回同一会话、同一实例、此后未再压缩的 print 进程；
+  八条重放路径与 `drainQueue` 都经 `doSend` 这一道检查，不符即以 control 结果收尾、清 `lastInFlight`。
+  关停时若在途的只有它，不记用户中断（`wasBusy` 为 false），排队的用户消息照常保存。认定与丢弃规则见 `features/conversation-runtime/design.md` §3.5.1。
+  `@anchor test Relay/tests/cc-session-wi-mcp.test.ts :: "a print CC conversation offers request_compact through the switched server"`
+  `@anchor test Relay/tests/cc-session-wi-mcp.test.ts :: "keeps the declaration server without the compact entry when only the compact probe fails"`
+  `@anchor test Relay/tests/cc-request-compact.test.ts :: "a compact turn in flight when CC crashes is not replayed into the same session resumed in a new process"`
+  `@anchor test Relay/tests/cc-request-compact.test.ts :: "with only a compact turn in flight, Relay shutdown records no user interruption and keeps a queued human message"`
+  `@anchor test Relay/tests/cc-request-compact.test.ts :: "a SIGTERM exit with only a compact turn in flight records no user interruption"`
+  `@anchor test Relay/tests/cc-request-compact.test.ts :: "a requesting turn interrupted by a crash honours nothing in the restarted process"`
 
 ## 4. SIGTERM 收口（busy 不丢尾的六步契约）
 

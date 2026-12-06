@@ -1,3 +1,4 @@
+import type { CustodyBatch } from './turn-custody.js';
 import {forgetNativeProofOnExit,observeNativeSession} from './native-core-runtime.js';
 import { publicCommentaryEvent, publicPiAssistantParts } from './public-assistant-progress.js';
 import { shouldReclaimIdleRuntime } from './runtime-background-work.js';
@@ -150,6 +151,18 @@ export function createPiConversationRuntime(options: PiConversationRuntimeOption
   const turnTimeoutMs = options.turnTimeoutMs ?? options.requestTimeoutMs ?? 30 * 60_000;
   const killGraceMs = options.killGraceMs ?? 5_000;
   let disposed = false;
+  let custodyFrozen = false;
+  let frozenIdleSessions = new WeakSet<PiSession>();
+
+  // Pi has no FIFO. Only these actual RPC/turn fields can prove an empty owner.
+  function custodyEmpty(session: PiSession): boolean {
+    return (session.state === 'idle' || session.state === 'ready')
+      && !session.activeTurn && !session.settling && !session.intentionalExit
+      && session.pending.size === 0 && !session.usageBaselineActivation;
+  }
+  function checkCustody(session: PiSession): void {
+    if (custodyFrozen || frozenIdleSessions.has(session)) throw new Error('runtime_custody_frozen');
+  }
 
   function getSession(tenantId: string): PiSession {
     const session = sessions.get(tenantId);
@@ -172,6 +185,7 @@ export function createPiConversationRuntime(options: PiConversationRuntimeOption
     timeoutMs = requestTimeoutMs,
     onSuccess?: () => void,
   ): Promise<Record<string, unknown>> {
+    checkCustody(session);
     const id = typeof command.id === 'string' ? command.id : `rpc:${randomUUID()}`;
     if (session.pending.has(id)) return Promise.reject(new Error('Duplicate Pi RPC request id'));
     return new Promise((resolveRequest, rejectRequest) => {
@@ -443,11 +457,14 @@ export function createPiConversationRuntime(options: PiConversationRuntimeOption
   const adapter: PiConversationRuntimeAdapter = {
     id: 'pi',
     async spawn(config): Promise<ConversationProcess> {
+      const check=()=>{if(custodyFrozen)throw new Error('runtime_custody_frozen');if((config.adoptionFence&&!config.adoptionFence.isCurrent())||(config.recoveryTicket&&(!config.recoveryTicket.isCurrent()||!config.recoveryTicket.canSubmit())))throw new Error('recovery_cancelled');};
+      check();
       if (sessions.has(config.tenantId)) throw new Error(`Pi process already exists for tenant ${config.tenantId}`);
       const manifest = validateManifest(options.manifest);
       // The Agent's standing grants open to every session it starts, as SSOT does.
       config = { ...config, sessionAccess: withStandingAccess(config.sessionAccess,
         await standingAccessFor(config.harnessAgentId)) };
+      check();
       let spec: ReturnType<typeof buildPiCommand>;
       try { spec = buildPiCommand(config, manifest); }
       catch (originalError) {
@@ -565,6 +582,7 @@ export function createPiConversationRuntime(options: PiConversationRuntimeOption
     },
     async send(tenantId, message, turn): Promise<void> {
       const session = getSession(tenantId);
+      checkCustody(session);
       // Measurement capture runs independently; it cannot delay dispatch or
       // revoke the Host-admitted tool set when pending, unavailable or sealed.
       if (session.activeTurn || session.state === 'busy') throw new Error(`Pi turn already active for tenant ${tenantId}`);
@@ -599,6 +617,7 @@ export function createPiConversationRuntime(options: PiConversationRuntimeOption
     },
     async steer(tenantId, message): Promise<void> {
       const session = getSession(tenantId);
+      checkCustody(session);
       if (!session.activeTurn || session.state !== 'busy') {
         throw new Error(`No active Pi turn to steer for tenant ${tenantId}`);
       }
@@ -838,6 +857,17 @@ export function createPiConversationRuntime(options: PiConversationRuntimeOption
       const data = response.data as { cancelled?: unknown } | undefined;
       if (data?.cancelled === true) throw new Error('Pi session switch was cancelled');
     },
+    prepareCustody(tenantId): CustodyBatch[] {
+      if (tenantId === undefined) custodyFrozen = true;
+      const selected = [...sessions.values()].filter(session => tenantId === undefined || session.tenantId === tenantId);
+      if (selected.some(session => !custodyEmpty(session))) throw new Error('runtime_custody_unsupported');
+      return selected.map(session => {
+        frozenIdleSessions.add(session);
+        return { tenantId: session.tenantId, runtime: 'pi', turns: [], commit() {} };
+      });
+    },
+    custodyKeys() { return [...sessions.values()].filter(session => !custodyEmpty(session)).map(session => session.tenantId); },
+    releaseCustody() { custodyFrozen = false; frozenIdleSessions = new WeakSet(); },
     async kill(tenantId): Promise<void> {
       await gracefulKill(getSession(tenantId));
     },

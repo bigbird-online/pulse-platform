@@ -92,6 +92,13 @@ class CcParentLaunchTests(unittest.TestCase):
         command = 'cd /work/cover && codex exec --skip-git-repo-check - < prompt.md'
         self.assertEqual(len(self.launches(command=command, content=[{'type': 'text', 'text': header}])), 1)
 
+    def test_persisted_output_preview_names_child_only_in_exact_wrapper(self):
+        wrapped = ('<persisted-output>\nOutput too large (393.4KB). Full output saved to: /tmp/tool-results/b1.txt'
+                   '\n\nPreview (first 2KB):\nReading prompt from stdin...\n' + STARTED + '\n{"type":"turn'
+                   '\n...\n</persisted-output>')
+        self.assertEqual(len(self.launches(content=wrapped)), 1)
+        self.assertEqual(self.launches(content=wrapped.replace('Preview (first 2KB)', 'Preview')), [])
+
     def test_parent_without_declared_wi_lends_no_purpose(self):
         launches = self.launches()
         facts = [self.parent, self.child, self.actor]
@@ -170,7 +177,7 @@ class CcParentLaunchTests(unittest.TestCase):
         # Amanda's 10-26 form: print the reviewed commit, then run the CLI.
         command = 'cd /work/cover && git log -1 --format=%h && ' + COMMAND.split(' && ', 1)[1]
         self.assertEqual(_command_runtime(command), 'codex')
-        self.assertEqual(len(self.launches(command=command)), 1)
+        self.assertEqual(len(self.launches(command=command, content='abcdef0\n' + STARTED)), 1)
         for other in ('cd /work/cover && git push && ' + COMMAND.split(' && ', 1)[1],
                       'cd work && ' + COMMAND.split(' && ', 1)[1],
                       'cat old.jsonl && ' + COMMAND.split(' && ', 1)[1],

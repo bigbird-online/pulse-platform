@@ -128,7 +128,7 @@ ty += 16
 txt(d, (44, ty), "Amanda 日巡失败、探针塌掉两场事故都判进「要你出手」——当天真实发生的是 Stats 一无所知。", f(10), DIM)
 
 import os
-out = "/Users/owner/Coevolution/Bigbird/PULSE/vultr-pulse-space/.relay/outbox"
+out = "/Users/owner/Coevolution/Bigbird/PULSE/local-pulse-space/.relay/outbox"
 os.makedirs(out, exist_ok=True)
 p = f"{out}/stats-4-result.png"
 im.save(p)

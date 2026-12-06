@@ -106,7 +106,6 @@ class MeterConsumerTests(unittest.TestCase):
     def test_undeclared_rows_pass_the_reader_with_their_own_source(self):
         (self.dir / 'undeclared').mkdir()
         f = _views.Fixture(self.dir / 'undeclared')
-        f.origin('h1', 'human', '2026-11-20T01:00:00.000Z', sid='hs')
         f.usage('u1', sid='hs', turn_id='h1', at='2026-11-20T01:10:00.000Z', cwd='/w/x')
         document = publish.build(f.path, now=NOW, source_revision=REV, catalog_path=None, expected_nodes=[])
         target = self.dir / 'private' / 'undeclared.json'
@@ -125,6 +124,67 @@ class MeterConsumerTests(unittest.TestCase):
         bad['sha256'] = digest({k: v for k, v in bad.items() if k != 'sha256'})
         with self.assertRaises(ValueError):
             _validate(bad)
+
+    # pulse_stats_cost_dashboard/v1 的来源取值，照 #1967 合入时 main 的读取端（96e31d3d，cost_dashboard.ATTRIBUTION_SOURCES）
+    # 原样抄下：上一版读取端遇到表外取值整份拒收（invalid_cost_snapshot），detail 里除引用外的键不校验。
+    PREVIOUS_READER_SOURCES = {'declared', 'holder_supplement', 'exploration', 'scheduled_job', 'classified',
+                               'undeclared', 'unattributed'}
+
+    def test_launch_and_workspace_rows_stay_readable_by_the_previous_reader(self):
+        """回归（P1，第 2 轮，混版本）：新发布器写的启动记录与受管工作区行，attribution.sources 只用 v1 取值
+        （都折成 classified），上一版读取端照收；逐来源的原值在 detail.attribution_sources，新读取端校验它能折回
+        已发布的取值，App 据它分开显示。"""
+        from pulse_stats import cost_dashboard
+        self.assertEqual(set(cost_dashboard.ATTRIBUTION_SOURCES), self.PREVIOUS_READER_SOURCES)
+        (self.dir / 'mixed').mkdir()
+        f = _views.Fixture(self.dir / 'mixed')
+        wi = 'wi_20261023_675'
+        f.inventory(wi)
+        f.launch('x', 'execution', sid='l1', wi=wi, agent='aki')
+        f.usage('l1', sid='l1')
+        f.claim('c', 'none', sid='rv', runtime='codex', turn_id='t')
+        f.usage('w1', sid='rv', runtime='codex', turn_id='t', cwd='/u/.local/state/agent-harness/workspaces/org/'
+                'CollaborateWithAI/' + wi + '/workspace.op_9.0')
+        document = publish.build(f.path, now=NOW, source_revision=REV, catalog_path=None, expected_nodes=[])
+        target = self.dir / 'private' / 'mixed.json'
+        publish.publish(document, target)
+        loaded = load_cost_dashboard(target, now=NOW + timedelta(minutes=1))
+        self.assertEqual(loaded['status'], 'available')
+        exact = {}
+        for view in loaded['views']:
+            for group in view['groups']:
+                self.assertLessEqual(set(group['attribution']['sources']), self.PREVIOUS_READER_SOURCES)
+                if view['period'] == 'today' and group['key']['wi'] == wi:
+                    self.assertEqual(list(group['attribution']['sources']), ['classified'])
+                    exact.update(group['detail']['attribution_sources'])
+        self.assertEqual(sorted(exact), ['launch', 'workspace'])
+        # 原值折不回已发布的取值：新读取端整份不收
+        from pulse_compute_cost.receipts import digest
+        bad = json.loads(target.read_text())
+        group = next(g for g in bad['views'][0]['groups'] if 'attribution_sources' in g['detail'])
+        group['detail']['attribution_sources'] = {'declared': group['attribution']['sources']['classified']}
+        bad['sha256'] = digest({k: v for k, v in bad.items() if k != 'sha256'})
+        with self.assertRaises(ValueError):
+            cost_dashboard._validate(bad)
+        # 条数对得上、金额对不上：同样不收
+        bad = json.loads(target.read_text())
+        group = next(g for g in bad['views'][0]['groups'] if 'attribution_sources' in g['detail'])
+        [(name, row)] = group['detail']['attribution_sources'].items()
+        published = group['attribution']['sources']['classified']
+        self.assertEqual(row, published)
+        group['detail']['attribution_sources'] = {name: {
+            'event_count': published['event_count'],
+            'priced_machine_cash_usd': str(Decimal(published['priced_machine_cash_usd']) + Decimal('0.01'))}}
+        bad['sha256'] = digest({k: v for k, v in bad.items() if k != 'sha256'})
+        with self.assertRaisesRegex(ValueError, 'fold'):
+            cost_dashboard._validate(bad)
+        # 金额写法不同、数值相等（1.50 与 1.5）仍收
+        good = json.loads(target.read_text())
+        group = next(g for g in good['views'][0]['groups'] if 'attribution_sources' in g['detail'])
+        [row] = group['detail']['attribution_sources'].values()
+        row['priced_machine_cash_usd'] += '0' if '.' in row['priced_machine_cash_usd'] else '.0'
+        good['sha256'] = digest({k: v for k, v in good.items() if k != 'sha256'})
+        cost_dashboard._validate(good)
 
     def test_every_query_answers(self):
         for name in query.QUERIES:
@@ -169,7 +229,8 @@ class MeterSwitchTests(unittest.TestCase):
                         patch.object(store, 'node_db_path', lambda: self.node),
                         patch.object(store, 'central_db_path', lambda: self.central.path),
                         patch.object(_refresh, 'release_config', lambda path: json.loads(path.read_text())),
-                        patch.object(_refresh, 'cost_row_contexts_ready', lambda *a, **k: False)]
+                        patch.object(_refresh, 'cost_row_contexts_ready', lambda *a, **k: False),
+                        patch.object(_refresh.wi_evidence, 'default_root', lambda: self.state / 'wi-evidence')]
         for p in self.patches:
             p.start()
             self.addCleanup(p.stop)
@@ -185,6 +246,7 @@ class MeterSwitchTests(unittest.TestCase):
         self.assertFalse(_refresh.meter_enabled(self.config))
 
     def test_publisher_round_publishes_when_watermark_moves(self):
+        self.central.session_write('s1', WI, self.now_text)      # 该会话对内核的一次写入（没有 hook 记录）
         first = _refresh.meter_publisher_round(self.config)
         self.assertEqual((first['state'], first['published']), ('completed', 'available'))
         out = self.state / 'cost-dashboard-v1.json'
@@ -194,7 +256,12 @@ class MeterSwitchTests(unittest.TestCase):
         # 只启用本机：本轮刚并入、待确认量 0，算收齐
         self.assertEqual(loaded['views'][0]['summary']['usage']['source_coverage'], 'complete')
         self.assertTrue((self.state / 'cost-last-week-v1.json').is_file())
-        self.assertTrue((self.state / _refresh.METER_DIAGNOSTICS).is_file())
+        # 正式诊断文件带同一快照的内核写入切换点分布（holder_writes）。
+        diagnostics = json.loads((self.state / _refresh.METER_DIAGNOSTICS).read_text())
+        self.assertEqual(diagnostics['schema'], 'pulse_meter_attribution_diagnostics/v1')
+        self.assertEqual(diagnostics['holder_writes']['points_by_basis'],
+                         {'request_id': 0, 'hook_record': 0, 'relay_host': 0, 'kernel': 1, 'unverified': 0})
+        self.assertEqual(diagnostics['holder_writes']['unverified_writes'], 0)
         status = json.loads((self.state / _refresh.REFRESH_STATUS).read_text())
         self.assertEqual(status['state'], 'completed')
         again = _refresh.meter_publisher_round(self.config)
@@ -233,6 +300,8 @@ class MeterSwitchTests(unittest.TestCase):
         self.assertEqual(record['state'], 'completed')
         self.assertEqual(calls, [('oracle-node-1', 'ownermac')])
         self.assertEqual(json.loads((self.state / _refresh.METER_STATUS).read_text())['role'], 'node')
+        # The declaration evidence is reconciled with the claims and only recorded.
+        self.assertEqual(record['tail']['wi_evidence_mismatched'], 0)
 
 
 if __name__ == '__main__':

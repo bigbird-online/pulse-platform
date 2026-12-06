@@ -306,3 +306,28 @@ def test_native_sibling_session_reaches_the_kernel_through_execute(
     assert send("checkpoint", {"summary": "Holder", "resources": ["repo/src"]}, wi)["status"] == (
         "local_committed"
     )
+
+
+def test_a_sibling_refusal_names_both_ways_to_continue_here_and_the_agent_way_works(rig):
+    kernel, host, wi = rig
+    from harness_rewrite.domain import denial
+
+    with kernel._connection(write=False, work_item_id=wi) as conn:
+        state, _, _, _ = kernel._replay(conn, "team", wi)
+    reason = denial(state, SIBLING, "allocate_workspaces", ["repo/src"], wi=wi)
+    assert f"the human sends /wi continue {wi}, or" in reason
+    assert f"continue_here on {wi} with the human's message as human_input_ref" in reason
+    # Relay's brief shows at most 180 characters of a reason; measure it with a production-shaped WI id.
+    assert len(reason.replace(wi, "wi_20261129_036")) <= 180, reason
+    data = {"reason": "The human asked to continue here"}
+    # Without the human's message the Agent cannot move the work itself.
+    assert code(kernel.execute(Command("bare", "continue_here", data, wi), "sibling")) == "source_invalid"
+    host.contexts["sibling-asked"] = replace(SIBLING, source=SourceInput(
+        "human", "native_human", b"Continue it here", "continue_here",
+        digest({"intent": "continue_here", "work_item_id": wi, "input": data})))
+    moved = kernel.execute(Command("asked", "continue_here", data, wi), "sibling-asked")
+    assert moved["status"] == "local_committed", moved
+    # The sibling holds it now, in the next generation.
+    host.contexts["sibling-holder"] = replace(SIBLING, generation=2)
+    work = next(c for c in kernel.resume(wi, "sibling-holder")["capabilities"] if c["name"] == "local_work")
+    assert work["reason"] == "current_grant"

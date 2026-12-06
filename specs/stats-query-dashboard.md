@@ -5,58 +5,58 @@
 
 ## 用户结果与范围
 
-用户在菜单栏和固定弹窗先看当前运行、额度、新增与关闭的 WI 和标准成本，需要对比时再打开完整明细窗。现行设计包含已采用的Oikos/自动任务、统一卡片、四栏预览与八列明细、双行百分比和事项摘要；最新安装与历史修正分别记录在文末，不把旧版本当作当前。
+用户在菜单栏和固定弹窗先看当前运行、额度、新增与关闭的 WI 和标准成本，需要对比时再打开完整明细窗。现行设计包含已采用的Oikos/自动任务、统一卡片、按 Agent 汇总的卡片与八列明细、双行百分比和事项摘要；最新安装与历史修正分别记录在文末，不把旧版本当作当前。
 Oikos 资源移入仪表盘的折叠概览，旧事故卡片由[自动任务](stats-automation-card.md)替代；“要你出手”保留原职责，“在飞项库存”已由[在办](stats-presentation.md#在办)替代。仅提供下述同源完整明细窗，不新建独立账本、自动决策或ROI页面；历史月度用量清理仍不在本轮范围。
 
 ## 仪表盘与关键状态
 
 全卡片风格和详情层次见[呈现规范](stats-presentation.md)；读数来源、期间和金额语义仍以本文件为准。
 
-五张卡片使用统一的“小状态点＋半粗标题＋右侧摘要”，不再保留旧事故卡片。仪表盘四格为平台运行、新增 WI、PR 数、总成本。一组**今日／本周／本月**控制后三格和下方明细，默认今日；平台运行固定回答当前观测；日期采用 Asia/Shanghai 半开区间，周一为周起点。“要你出手”只在菜单栏与其卡片显示，不进四格。
+五张卡片使用统一的“小状态点＋半粗标题＋右侧摘要”，不再保留旧事故卡片。仪表盘四格为平台运行、WI 数、PR 数、总成本。一组**今日／本周／本月**控制后三格和下方明细，默认今日；平台运行固定回答当前观测；日期采用 Asia/Shanghai 半开区间，周一为周起点。“要你出手”只在菜单栏与其卡片显示，不进四格。
 
 | 指标 | 现行含义 |
 | --- | --- |
-| 平台运行 | 新鲜当前运行与资源观测正常时显示正常，副标题“已监测项均正常”；仅当前事故、关键源缺失/过期才显示异常或待更新。与统计期间、WI 账本核验分开，不外推历史。 |
-| 新增 WI | 原生 WI 事实中 `created_at` 落在所选期间的 WI 数（`harness.wi.day_created`／`iso_week_created`／`month_created`）。 |
-| PR 数 | 所选期间由内核合并并读回的 PR 个数（`pull_request_outputs`），按 GitHub 合并时间归入 Asia/Shanghai 期间；内核记录读全时为确数，部分 WI 读不到时显示“≥已知数”，未提供时显示“—”，不当作 0。同一期间在 GitHub 已合并、但没有任何 WI 内核合并记录的 PR 有 N>0 个时，副标题下加灰字“另 N 个未登记”（`pull_request_anomalies.unregistered_pull_requests`）；它只作提示，不改 PR 数、产出或每 PR 成本，未核验时不显示。 |
-| 总成本 | 完整时为原查询 `machine_cash_usd`，否则为同一查询的 `priced_machine_cash_usd`（全部已计价行，含未关联 WI 与 `join_conflict` 扣住分组金额的行）；没有已计价数据显示横线。副标题只写“标准价”，完整性限制在“产出与成本”的统计详情。不是订阅/API 实际扣款，不因表格筛选而改变。 |
+| 平台运行 | 新鲜当前运行与资源观测正常时显示正常。正常须逐项核实依据：每个运行能力（`aggregation_role` 为 runtime）都带观测时间（缺任一项写“无法确认 · 运行证据读不到”），且都不晚于快照生成时间（否则“无法确认 · 运行报告时间异常”），最旧一项未满 45 分钟（否则“待更新 · 运行读数已过期”），并有当前节点资源读数；快照生成时间只管快照时效与 WI 计数，不顶替任何读数时间。判定顺序：先查运行与资源两类证据是否齐全、时间是否有效，任一缺失、不完整或时间异常即“无法确认”；都齐全且时间有效后才判过期（“待更新”）。副标题写这些读数中最旧的时间（北京时间），如“14:30 检查”，前一天的写“昨日 23:50 检查”，更早的写“11-26 14:30 检查”。红灯写“有异常”、黄灯写“需关注”，副标题写来源（运行监测或节点资源）；证据缺失、不完整或报告时间在未来写“无法确认”（副标题“运行证据读不到”“运行报告时间异常”“资源读数缺失”“资源读数不完整”“资源报告时间异常”），只有完整证据已过期才写“待更新”（“运行读数已过期”“资源读数已过期”）；Oikos 平台概览行同理写“无法确认”或“数据待更新”。资源证据由同一判定给出（App `OikosPlatformViewModel.Evidence`、查询 `health` 的 `oikos_evidence`，两端测试共读 `Stats/exporter/tests/fixtures/resource-evidence-cases.json`）：发布器不放行的报告不带节点行，以来源 `oikos-platform-health` 的判定区分：`stale` 为已过期，`time_anomaly` 为时间异常，`incomplete` 为不完整，`unavailable` 为缺失；发布后才过期的以节点 `expires_at` 判定。与统计期间分开，不外推历史。原生 WI 账本读取失败、过期或不完整时四格下方整行写“WI 账本读数不可信：在办、要你出手、WI 数暂不准”，正常时不显示。 |
+| WI 数 | 数值写“新增数 / 关闭数”：新增为原生 WI 事实中 `created_at` 落在所选期间的 WI 数（`harness.wi.day_created`／`iso_week_created`／`month_created`），关闭为同期关闭数（`harness.wi.day_closed`／`iso_week_closed`／`month_closed`）；副标题只写期间“今日新增/关闭”，本周、本月相应写“本周新增/关闭”“本月新增/关闭”；读不到的一侧写横线。 |
+| PR 数 | 所选期间由内核合并并读回的 PR 个数（`pull_request_outputs`），按 GitHub 合并时间归入 Asia/Shanghai 期间；内核记录读全时为确数，部分 WI 读不到时显示“≥已知数”，未提供时显示“—”，不当作 0。同一期间在 GitHub 已合并、但没有任何 WI 内核合并记录的 PR 有 N>0 个时，副标题下加灰字“另 N 个未登记”（`pull_request_anomalies.unregistered_pull_requests`），点开在格下列出仓库、号与标题；它只作提示，不改 PR 数、产出或每 PR 成本，未核验时不显示。 |
+| 总成本 | 完整时为原查询 `machine_cash_usd`，否则为同一查询的 `priced_machine_cash_usd`（全部已计价行，含未关联 WI 与 `join_conflict` 扣住分组金额的行）；没有已计价数据显示横线。副标题始终写价格口径“按 API 报价折算”；金额不完整时后接“已计价部分”（只有完整性未证明时为“完整性未证明”，与完整明细同一判定），有成本调整时再接调整说明（如“按 API 报价折算 · 含调整 −$1.25”），显示保留数据时再接“截至 HH:MM”，格窄时各部分在“·”处分行。点击打开完整明细窗口。不是订阅/API 实际扣款，不因表格筛选而改变。 |
 
-两项 WI 计数与快照同源；快照超过45分钟或已跨北京时间日界时显示横线。活跃 Agent 移入统计详情：人数采用发布器 `active_agents`，同一 Agent 在多个租户下都有活动时按一人计，并在详情点名。阶段产出在“产出与成本”卡展开。
+两项 WI 计数与快照同源；快照超过45分钟或已跨北京时间日界时显示横线。活跃 Agent 在完整明细的统计详情：人数采用发布器 `active_agents`，同一 Agent 在多个租户下都有活动时按一人计，并在详情点名。阶段产出只在发布物带有效阶段投影时出现在统计详情里，未接入时不显示。
 
-WI 账本核验与两条 7 天额度常驻。前者显示“WI 账本已核验／待核验”，只证明 Stats 完整读到与快照同版的原生 WI 账本，不代表所有机器在线或成本全量覆盖，详情展开可查。
-**额度收起只显示状态点、名称、已用比例**；CC 行另附近 5 小时窗口已用比例。重置时间、额度读取时间放在展开内容中；额度遵循提供方滚动 7 天窗口，不是自然周，切到“本月”不变成月额度。两条额度都显示当前 7 天窗口内的最近读数：读取时间不晚于当前时刻 60 秒、重置时间未到、读取时间晚于重置时间前 7 天；不满足时菜单与面板显示横线或待更新，展开说明原因。
-额度展开同时保留原今日 Token 四分项：新输入、缓存创建、输出、缓存复读，以及用量截至时间。明确标为**“今日已记录用量 · 全部 Runtime”**，取同份 ComputeCost 今日查询，不以额度百分比换算，也不冒称 Codex 专属用量；切换表格期间不改变这里的今日口径；过期仍显示同日最近读数及用量截至时间，跨日显示未更新。
-菜单在同一原生模板图像中并排显示双行 badge：CODEX小标签/7 天额度已用百分比，以及WI小标签/“要你出手”当前计数。CODEX使用与面板相同的有效账号读数；WI直接使用当前 snapshot 的 producer alert_tiers.act，App不自行数。没有 snapshot 时 WI 显示横线；若行动来源只有部分可核验，保留与面板相同的可读汇总数并附 ?，不把部分覆盖说成完整来源覆盖。运行异常、待更新与夜间标记独立保留，不取代两个有效数字。额度不是CPU/内存利用率。
-存在读取缺口时，“产出与成本”卡在成本表下方显示“N 项成本用量来源未完整读取”，仪表盘不显示：只数当前来源中读取失败或状态未知的项；节点已退役（现为 Vultr）的历史来源，以及已读取、仅执行清单未证明完整（`execution_inventory_not_observed`）的原生来源不计入，后者在数据源明细中标“已读取 · 执行清单未证明完整”；展开点名来源、原因及最新成本可能不完整，历史事实保留；正常在途单列。来源明细缺失不说0来源，不把传输失败说成主机宕机。
+配额行常驻，**收起只显示状态点、订阅名与两个窗口**：标签为 Codex、CC、GROK，Antigravity 每组一行（“Antigravity · Gemini”“Antigravity · Claude/GPT”）；值统一写“周 / 5 小时配额：x% / y%”（已用百分比，向下取整，还有余量时最多 99%），如 Codex“周 / 5 小时配额：20% / 54%”、GROK“周 / 5 小时配额：58% / —”。单个窗口的状态：“未知”为有该窗口但没有当前读数，“待更新”为读数已过有效期（Antigravity 读数超过 1 小时），“—”为订阅没有该窗口或提供方暂停该窗口；都不补成 0%。Codex 5 小时取 `relay.codex.5h_used_percent`；GROK 无 5 小时窗口；Antigravity 报剩余比例，显示为已用 = 100 − 剩余，某组周配额用尽时其 5 小时桶为 disabled，显示“—”；Gemini 4 Argon 没有 5 小时窗口，也显示“—”。重置时间、配额读取时间放在展开内容中；Codex 与 CC 的周配额遵循提供方滚动 7 天窗口，不是自然周，切到“本月”不变成月配额。Codex 与 CC 的 5 小时配额与其重置时间一同发布（`relay.codex.5h_resets_at`、`relay.cc.5h_resets_at`）。每个窗口读数由同一条规则判定（查询 `pulse_stats/quota_window.py`、App `QuotaWindowRule`，两端测试共读 `Stats/exporter/tests/fixtures/quota-window-cases.json`），按序：订阅没有该窗口为“—”（`window_not_applicable`），提供方暂停（`disabled` 恰为 true）为“—”（`window_disabled`），`disabled` 为其他值为未知（`invalid_quota_window`）；来源未取得或无值为未知并沿用来源原因，唯独发布器已判过期的读数（原因 `quota_reading_stale`）为“待更新”；数值不是有限数或越出 0–100%（剩余比例 0–1）为未知（`invalid_quota_value`）；缺读取时间（`quota_time_missing`）、读取时间不是带时区的 RFC 3339（`invalid_quota_time`，App 只让该配额窗口未知，不因此拒绝整份快照；其他指标的时间格式错误仍拒绝）、读取时间晚于现在 60 秒以上（`quota_from_future`）均为未知；有重置时间时，重置时间不是正数或在 8 天之后为未知（`invalid_quota_window`），已到为未知（`quota_window_elapsed`），读取时间早于窗口起点（提供方给 `period_start` 时以它为准、容差 60 秒，否则为重置时间减窗口长度）为未知（`quota_outside_current_window`）；没有重置时间时，读数不短于窗口长度（周 7 天、5 小时）为未知（`quota_window_elapsed`）；有效期内（Antigravity 1 小时）之外的有效读数为“待更新”（`quota_reading_stale`）；其余为当前读数。不是当前读数时菜单显示横线、面板写“未知”“待更新”或“—”，展开列周配额重置、5 小时配额重置与读取时间，并说明缺失的窗口和原因。`pulse-stats-query quotas` 在查询时刻按同一规则判定，各窗口带 `state` 与原因码，非当前读数不带数值；`overview` 只汇总 Codex、CC、GROK 三项周配额已用百分比（`quota_used_percent`，非当前读数为 null），窗口状态与原因只在 `quotas` 返回。
+菜单在同一原生模板图像中并排显示双行 badge：CODEX小标签/周配额已用百分比，以及WI小标签/“要你出手”当前计数。CODEX使用与面板相同的有效账号读数；WI直接使用当前 snapshot 的 producer alert_tiers.act，App不自行数。没有 snapshot 时 WI 显示横线；若行动来源只有部分可核验，保留与面板相同的可读汇总数并附 ?，不把部分覆盖说成完整来源覆盖。运行异常、待更新与夜间标记独立保留，不取代两个有效数字。配额不是CPU/内存利用率。
+存在读取缺口时，完整明细的统计详情显示“N 项成本用量来源未完整读取”，菜单卡片与仪表盘不显示：只数当前来源中读取失败或状态未知的项；节点已退役（现为 Vultr）的历史来源，以及已读取、仅执行清单未证明完整（`execution_inventory_not_observed`）的原生来源不计入，后者在数据源明细中标“已读取 · 执行清单未证明完整”；展开点名来源、原因及最新成本可能不完整，历史事实保留；正常在途单列。来源明细缺失不说0来源，不把传输失败说成主机宕机。
 
 ## 固定面板与八栏交互
 
-面板固定 **420×580 点**，主弹窗为Agent/WI/产出/金额四栏轻量清单，最多5行并明确
-显示数/筛选总数；仅随主面板滚动，没有嵌套表格滚动或浮动表头。查看全部打开唯一
+面板固定 **420×580 点**，主弹窗为租户/Agent/产出/金额四栏轻量清单，每个 Agent 一行并显示全部、点表头排序（默认按金额从高到低），
+下方“查看全部 N 行 ↗”；仅随主面板滚动，没有嵌套表格滚动或浮动表头。查看全部打开唯一
 可调大小明细窗，完整八列仍可调宽、筛选、排序；表头是表体滚动之外的同级裁剪区，
 仅同步水平位移。两处共享同一已发布查询及选择，打开窗口不取数或重算。
 
 | 顺序 | 栏名 | 显示语义 |
 | --- | --- | --- |
 | 1 | Agent | 用量行的实际执行者；仅成果行使用已知产出责任者。 |
-| 2 | WI | 真实 WI 只显示编号 `wi_…`，名称与简介在行详情；确证非 WI 的 `cron`/`无`、未配置 WI 的调度任务“自动任务：<任务名>”、证据不足的 `未关联`、多 WI 冲突的 `待核验`。行内有持有补充用量时，WI 前加紫色圆点，详情中同色圆点一行说明条数；悬停显示 WI 名称与简介。 |
-| 3 | 产出 | 本 WI 的 Outcome 引用数量；同成果跨入口/模型引用不可逐行相加，不当作 Runtime 贡献分配。 |
+| 2 | WI | 真实 WI 只显示编号 `wi_…`，名称与简介在行详情；未配置 WI 的调度任务“定时任务”（任务名在行详情）、会话没声明的“未声明 WI”、证据不可用的“未关联 WI”、不能确定唯一 WI 的“WI 待核验”，行展开标题用同一词并加一句含义。行内有持有补充用量时，WI 前加紫色圆点，详情中同色圆点一行说明条数；悬停显示 WI 名称与简介。 |
+| 3 | 产出 | “n 个 PR · m 项成果”：本 WI 内核合并的 PR 与已验收（accepted）成果，每个 WI 只出现一次（计在金额最大的 Agent 行）；未取到的部分写“未提供”，不当作 0；不当作 Runtime 贡献分配。 |
 | 4 | 金额 | 原标准 Token 金额；未计价不补 0，零额真实活动仍显示。 |
-| 5 | 入口 | Codex App、飞书、Telegram 等；确证无交互入口显示“无”。 |
+| 5 | 入口 | Codex App、飞书、Telegram 等；调度运行显示“自动任务”。合并行多种入口时写金额最大的一种“等 N 种”，下同。 |
 | 6 | 节点 | 实际执行节点，不是集中采集节点。 |
 | 7 | Runtime | 实际运行时，与模型和入口分开。 |
 | 8 | 模型 | 本笔/本组原生模型，不继承当前配置。 |
 
-表头排序和列筛选取交集；金额按 Decimal、产出按数值排序，未知在正反排序中均置后。普通刷新保留筛选、排序、列宽及按稳定行标识展开的详情；切换期间清空筛选和行展开。
-纯执行期望不制造活动行。原 `groups` 只含实际用量组合；只有本期成果、没有本期用量的 WI 通过 `outcome_only_groups` 显示，不假造0成本或Token。Outcome 未提供、确证0项、非WI不适用分别处理，缺产出不抹掉已知成本。
+一行是一个“租户 × Agent × WI”，由发布物按入口、节点、Runtime、模型拆开的原行在 App 合并；金额、Token 相加，总计不变，拆分在行展开里逐项列出。表头排序和列筛选取交集，入口、节点、Runtime、模型的筛选先选原行再合并；金额按 Decimal 排序；产出按“PR 数 + 已知成果数”排序，两者都未知或计在别的行时在正反排序中均置后。产出筛选：含“成果”的数字条件（“1 项成果”“成果 >=1”）比成果数，含“PR”的（“2 个 PR”“PR >=2”）比 PR 数，裸数字或比较式比两者之和，未知部分不与数字匹配，下限（“≥m 项成果”或含未知部分的和）只满足它已达到的“>=”“>”条件；确数与下限共用同一数字条件解析，先去空格、“$”与千位分隔符（“成果 >=1,000”与“成果 >=1000”相同）；其他文字（“未提供”“—”）按单元格文字匹配。普通刷新保留筛选、排序、列宽及按稳定行标识展开的详情；切换期间清空筛选和行展开。
+纯执行期望不制造活动行。原 `groups` 只含实际用量组合；只有本期成果、没有本期用量的 WI 通过 `outcome_only_groups` 显示，不假造0成本或Token；该行的成果状态与数取原查询 `outcome_only_projections` 里这个 WI 自己的同期间、同水位投影（与只查该 WI 的查询一致），不套用全表 `outcomes.status`，旧查询没有该字段时退回全表状态；发布器对已有该行的 WI 不再给 `pull_request_only_groups`，App 在其成果都未验收时仍按已核验的合并 PR 保留该行。Outcome 未提供、确证0项、非WI不适用分别处理，缺产出不抹掉已知成本。
 
 ## 统计详情与行详情
 
-表格下只保留一个默认折叠的**“统计详情”**；点击总成本也打开同一入口，平台运行打开Oikos，两格 WI 计数不跳转。旧“产出、用量与数据源”和“口径与凭据”不再并列。
-展开先显示所选期间、精确标准金额（有需处理原因时为“完整成本未知”并另列已计价部分；只有完整性未证明时显示已计价金额并注明）、需处理与仅完整性未证明的分组数、用量记录数、活跃Agent人数与名单以及真实非零异常。期间用量分项、成果清单、套餐与采购、数据源、技术凭据分别按需展开；移除重复通用解释和逐项零异常陈列，不删除原查询事实。
-行展开先给人读：WI 名称、简介（创建时填写的一行简介，未填写则不显示）、编号与状态；金额、用量区间、Agent、入口、模型一行；需处理原因（橙色）；持有补充（紫色圆点，与表格同色）；本期成果。其余——归属方式条数、完整性未证明原因、租户来源、节点/Runtime、Token 分项、精确金额、价表、调用来源、期间与水位、报告与凭据引用——收进默认折叠的“核对凭据”。结果正文未提供时不编造；引用有界时明示已展示数/全部数，其余保留于同水位原查询。
+**“统计详情”**在完整明细窗口底部，默认折叠；菜单卡片不放。期间与金额完整性写在窗口顶部一行（有需处理原因时为“已计价部分 $X · 完整成本未知”，只有完整性未证明时为“按 API 报价折算 $X · 完整性未证明”，完整时为“按 API 报价折算 $X”，与总成本格副标题同一个词）。展开显示用量记录数与截止时间、活跃Agent人数与名单、真实非零异常、来源读取缺口；用量分项、验收成果、需处理的 PR 产出异常、有效的阶段产出、套餐与采购、数据源（发布物没有来源明细、也没有暂停节点时不显示该组）、技术凭据（凭据入账与价格目录两个时间，不含哈希；发布时间只在窗口底部“发布于”写一次，价格目录时间不在行明细重复）分别按需展开；账本水位从 `pulse_stats` 查询取，面板不显示。平台运行打开Oikos，总成本打开完整明细，两格 WI 计数不跳转。
+`@anchor test Stats/PulseStatsTests/CostDashboardTests.swift :: CostDashboardTests.testAdjustedTotalShowsSumAndTheAdjustmentNote`
+`@anchor test Stats/PulseStatsTests/CostDashboardTests.swift :: CostDashboardTests.testAbsentSourceDetailsDoNotClaimThereAreZeroSources`
+`@anchor test Stats/PulseStatsTests/CostDashboardTests.swift :: CostDashboardTests.testTechnicalEvidenceNamesEachTimeOnce`
+行展开先给人读：WI 名称、简介（创建时填写的一行简介，未填写则不显示）、编号与状态，非 WI 行写一句含义；金额、用量区间、Agent 一行（本期没有用量时写“本期没有用量记录”）；需处理原因（橙色，仅有用量时）；持有补充（紫色圆点，与表格同色）；按入口、节点、Runtime、模型的拆分与各自金额；本期产出与成果。其余——归属方式条数、完整性未证明原因、租户来源、Token 分项、调用来源、期间——收进默认折叠的“核对凭据”；水位与未取整的精确金额不在 App 上屏，从 `pulse_stats` 查询取；报告、价表、租户登记、用量与归属引用等哈希不在界面显示，留在同水位原查询。
 发布物可带 `work_items`：按编号排序的 `{id,title,summary,status}` 列表，仅含表中出现的 WI，来自已登记的内核 WI 导出（`summary` 为创建 WI 时必填的一行简介，≤120 字；未填写的旧 WI 为空）。它只用于显示，不参与归属、金额与校验。
-“已计价部分”及完整覆盖限制保留在统计详情和技术凭据中，不放回主金额徽章；正常在途独立说明，不混成读取故障。折叠是显示行为，不是丢弃证据。
+总成本格只用“已计价部分”一词标明金额不完整，具体原因与覆盖限制在统计详情；正常在途独立说明，不混成读取故障。折叠是显示行为，不是丢弃证据。
 
 ## 唯一数据链与快照
 
@@ -64,7 +64,7 @@ ComputeCost 登记采集/版本化账本 → `computecost_collaboration_query/v1
 Agent 经只读 `pulse_stats` 工具读同一发布物与 App 缓存，不另算口径，接口见[Agent 查询接口](../Stats/README.md#agent-查询接口)。
 一次发布冻结同一账本水位，物化今日／本周／本月三个六维联合 `activity` 成本视图。本周是本周一至今日；周复判读的上周一 00:00 至本周一 00:00（Asia/Shanghai）由同一周期另行发布为 `cost-last-week-v1.json`，只含 `last_week` 一个联合视图，同 schema、同有效期规则，独立于主发布物的 512KiB 上限。上周在结周时算一次并存档，此后 `cost-last-week-v1.json` 每轮取存档视图、只换有效期；结周之前按窗口现算。规则见下文“结周与调整分录”。它的失败不撤回主发布物。六个独立身份分组由原查询按需生成，不再例行预计算；旧21视图发布物继续可读。八列表格消费联合分组和Outcome扩展，不从独立分组拼接；产出、金额、记录数的自然粒度不同，不能做多对多连接再相加。
 联合视图同时携带 `outcomes`、行内成果引用、有界 `detail`、`outcome_only_groups` 和 `active_agents`。全局Outcome按稳定对象去重，行内只引用，技术信息不会因为默认收起而在发布层被删掉。
-原查询保留 `facts_sha256`；发布视图携带 `query/watermark/recorded_at/catalog_observed_at/catalog_sha256/report_sha256` 和摘要，不重复传全事实集。复算固定窗口、水位、价表和计算规则。
+原查询保留 `facts_sha256`；发布视图携带 `query/watermark/recorded_at/catalog_observed_at/catalog_sha256/report_sha256` 和摘要，不重复传全事实集。复算固定窗口、水位、价表和计算规则。以上说的是账本发布；meter 发布的汇总库不保留过去的水位，部署验收对它只核对发布凭据、不复算（见[验证与发布门](#验证与发布门)）。
 
 | 情况 | 消费规则 |
 | --- | --- |
@@ -135,8 +135,8 @@ Agent、WI、入口独立取证，规则见[归属设计](stats-attribution-iden
 
 ## 归属、零额与正常在途
 
-详细证据链由[归属设计](stats-attribution-identity.md)规定。`cron`/`none` 不伪造 WI；内部入口 `automation` 只在显示时变成 `无`，未知入口与其严格区分。
-四类 Token 均明确为 0，标准 Token 金额就是 0，不需查模型价格；任一数量未知不能补 0，非零且无价继续未计价。已计价正金额小于一美分显示 `<$0.01`，精确值在详情，不因显示舍入冒称免费。零额行仍计活动，不能借计价填全身份或推断实际扣款。
+详细证据链由[归属设计](stats-attribution-identity.md)规定。`cron`/`none` 不伪造 WI；内部入口 `automation` 只在显示时变成“自动任务”，未知入口与其严格区分。
+四类 Token 均明确为 0，标准 Token 金额就是 0，不需查模型价格；任一数量未知不能补 0，非零且无价继续未计价。已计价正金额小于一美分显示 `<$0.01`，精确值从 `pulse_stats` 查询取，不因显示舍入冒称免费。零额行仍计活动，不能借计价填全身份或推断实际扣款。
 Host 的期望/实收、partial 与完整成本限制保留。缺用量执行均为 accepted/running、起点已知且没有相关捕获缺口时，标 `host_usage_pending`，显示“执行尚未结束，完整用量待回报”，单独统计 `pending_host_sources`，不当作读取故障。
 终态缺用量、unknown、无时间、相关捕获缺口、坏文件或断线仍异常。早于待回报调用的已定期历史 gap 不能归罪于未来调用，但其原凭据及对完整成本的影响不删除、不核销。不得要求所有 Agent 停工才允许表格验收。
 
@@ -144,7 +144,7 @@ Host 的期望/实收、partial 与完整成本限制保留。缺用量执行均
 
 默认 WI、query、发布器与 refresh 共用 `catalog_source.py`：显式快照 > registry 快照 > 正式安装对应的已保存托管价表。任意 registry/裸 ledger 不借用本机其他数据集价格，显式缺失/损坏不得回退。refresh 只更新托管快照，并向派生登记传递实际选择，不覆盖调用者的明确价表。
 协作成本是实际模型 flat OpenRouter 标准 Token 估值；订阅费用、充值和 OR 实付独立，不加到标准金额，不通过月费分摊制造 WI 成本。
-采购事实以 `ComputeCost/config/procurement-facts.json` 和已有记录为准。用户于 2026-09-13 确认 ChatGPT Pro Max 为 USD 200/月、每月 14 日账单日；当时 Claude Code 已停订。2026-10-04 用户明确确认 Claude Code 已恢复订阅，当前状态为 `active_user_confirmed`，月费与账单日仍未知，不补零、不沿用猜测值。`confirmed_on` 记录确认日期，不推定恢复生效日；这些是带日期的用户确认，不是实时订阅检查或扣款回执。OR 仅汇总实际返回的 UTC 日记录，不补缺日、不猜实时性，无同账期完整实付证据不展示采购合计。
+采购事实以 `ComputeCost/config/procurement-facts.json` 和已有记录为准。用户于 2026-09-13 确认 ChatGPT Pro Max 为 USD 200/月、每月 14 日账单日；当时 Claude Code 已停订。2026-10-04 用户确认 Claude Code 已恢复订阅，当时月费与账单日未知，不补零、不沿用猜测值；2026-12-05 用户确认当天升级订阅 Claude Code Ultra，USD 200/月，每月 5 日账单日，当前状态为 `active_user_confirmed`。2026-11-29 用户确认订阅 Antigravity Pro，USD 20/月，账单日未知。订阅费只在套餐与采购里单列，不按 Token 分摊；Antigravity 用量与其他 Runtime 一样按 OpenRouter 标准价估算。`confirmed_on` 记录确认日期，不推定恢复生效日；这些是带日期的用户确认，不是实时订阅检查或扣款回执。OR 仅汇总实际返回的 UTC 日记录，不补缺日、不猜实时性，无同账期完整实付证据不展示采购合计。
 授权的 OR 管理凭据留在 ownermac，不出现在参数、日志或产物中。Codex 额度通过已认证 App Server 的 `account/read`、`account/rateLimits/read` 读取，前后账户一致，只发布匿名摘要及原窗口；不创建模型回合查额度，不给过期记录换时间。成本失败不伪造额度；CC 额度只消费 Relay 从真实回合保存的读数，不为查额度主动发起模型回合。
 
 ## 刷新性能与发布体积收敛（2026-09-19）
@@ -195,7 +195,7 @@ exporter 在内存中展开并按上述规则核对完整摘要；展开形态�
 原生部署（`Scripts/pulse_native_ownermac.py`）写入的 launchd 使用 Standard、RunAtLoad、StartInterval=120，并设 `PULSE_STATS_REFRESH_SCHEDULE=before_expiry`，不再设周一唤醒：每次唤醒只读发布物的 `expires_at` 与周期状态，当剩余有效期不超过“上一完整周期的开始到完成耗时（限 15–70 分钟，未知取 70）＋4 分钟”时才开始新周期；上一周期失败后 10 分钟内不重试；运行中的唤醒被 launchd 丢弃。手动 `refresh` 不设该变量，立即执行。旧 `publisher-exclusive/v1` 发布器（`Stats/deploy.py` 非原生路径）仍按 1800 秒，其接受证据绑定该间隔。不沿用 Background 的低优先级，不提升为 Interactive。成本发布物按真实采集时间和发布器配置的有效期判断：默认 45 分钟，Oracle 发布器经 `publication_validity_minutes` 设 75 分钟（2026-11-13 人类决定）；读取端（exporter 与 App）只接受 0–75 分钟，不另行延长；Codex 额度读数保留原读取时间，按其 7 天窗口判断。
 Oracle 发布器的旧观测链路部分（2026-11-13 人类决定把计算迁出 ownermac）：定时器按同一到期前规则起轮。以下发布器安装、切换与回退步骤只适用旧观测链路。其 refresh.json 由 ownermac 执行 `Stats/deploy.py install-oracle-publisher` 生成（从读本机 `refresh.json` 到 Oracle 读回全程持 ownermac 的 deployment.lock，锁被占即拒绝，因此不会把切换前读到的登记装到切换之后）：peers 为 TCloud（以 pulse 账户直连）与推送型 ownermac（只观察时带 `observe_sources`，见下文 `observe-mode`），`paused_peers` 取自 ownermac 配置（缺省 TCloud 暂停，Oracle 不采集它），有效期 75 分钟，周期内持 `collect-shared.lock`，`registry_overlay` 补入 ownermac 发布所用的回执特性、租户登记副本（0600）、Oracle 的工作区登记与本机内核导出；不含额度、OpenRouter 密钥与 GitHub 读取（PR 审计缓存由 ownermac 推送）。Stats 部署切换或回退 Oracle 读取包时，先在 deployment.lock 下等待持有 `cost-refresh.lock` 的发布周期结束（上限 40 分钟，不终止周期），再在同一把周期锁内改写该配置的 `source_revision` 与 peer 脚本、切换 `stats/current`。写入前先把选择器所指版本、配置原文与 sha256 及目标配置写入本次尝试的 `runtime-switch-<版本>--<尝试>.json`（`switching`），先改配置后改选择器；中途失败留下的读取包与配置只会是前像或目标两端的组合，版本不一致时周期读配置即以版本不符退出，不发布。同一尝试重试 `select` 续办到目标（`selected`，记下选择器身份），`restore-runtime` 先记 `restoring`，再把选择器和配置按回执前像恢复（`restored`）；外层部署回退走同一路径。回执未完成时，其他尝试的切换、发布器安装与公开 `select` 都拒绝；配置若已被他人改成两端以外的内容，重试与恢复都拒绝，不覆盖。不带 `--source-plan-attempt` 的公开 `select` 只动选择器，Oracle 已装发布器（存在 `refresh.json`）时在任何写入前拒绝，改用带尝试的 `select`。安装同样在两把锁内核对所选读取包后写入，其中等发布周期一直等到当前这一轮结束（上限 105 分钟，即发布单元 `TimeoutStartSec=100min` 加余量；meter 现行下 Oracle 完整刷新一轮约 20–70 秒（`evidence/wi754/closeout-readback-20261123.md`，近 30 小时 545 轮），计量由 WI413 的 pulse-meter 增量完成；定时器在一轮结束 120 秒后才起下一轮，等待方在这段间隙拿到锁；ownermac 发起安装的 SSH 调用再多留 5 分钟），只写文件并 `daemon-reload`，定时器由运维显式 `systemctl --user enable --now pulse-stats-refresh.timer` 启用。ownermac 以 `Stats/deploy.py switch-publisher --publisher oracle-node-1` 在两轮之间把同一 launchd 任务改为 `collect-local`（refresh.json 加 `publisher`、`peer_id`；`--revision` 是 ownermac 原生版本），切换前先只读查询 Oracle：须已选定带安装器与采集入口（`Scripts/pulse-stats-cost-refresh.py`）的读取包、且其发布器配置的 `source_revision` 就是该读取包，否则在任何写入（含回执）前拒绝；写入的配置把 Oracle peer 的 `script` 改为该读取包的采集入口，此后的拉取与观察推送都跑 Oracle 当前选定版本，原先所指的版本在 Oracle 上被清理也不受影响；原生部署按该配置保留入口；回退为 `--publisher ownermac` 并停用 Oracle 定时器；ownermac 只观察时拒绝回退，须先 `observe-mode --mode full`。发布物由另一个 launchd 任务 `io.coevolution.pulse.stats.publication-pull`（`pull-publication`，每 5 分钟，自己的锁，见 [ComputeCost 设计](pulse-compute-cost-design.md#传输安装与恢复)第 8 条）拉回，采集运行时照常推进；它随原生部署的同一批账户文件安装、停止、启动与回退（停止前等当前一次拉取结束，上限 5 分钟；回退到不带该任务的旧版时删除任务文件，只启动旧版原有入口），`refresh.json` 没有 `publisher` 时不做事，所以 `switch-publisher` 的前像不含它；`install-oracle-publisher` 只安装 Oracle 选定的读取包（`--revision` 不符即在任何写入前拒绝），读回后同样把本机 Oracle 条目改到该包；Stats 部署在发布器为 Oracle 时把 Oracle 条目指到本次版本（Oracle 暂停采集时也一样，部署照样切换它的读取包），回退随配置前像一并恢复。拉取与推送用这个条目前先只读确认它在 Oracle 当前选定的版本上（见 [ComputeCost 设计](pulse-compute-cost-design.md#传输安装与恢复)第 8 条）。`switch-publisher` 在周期锁之后再持 `publication-pull.lock`（等在途拉取结束，上限 5 分钟，超时即拒绝、不改任何文件）改写配置与恢复前像，拉取只在这把锁内读配置。切换全程持 deployment.lock，只在任务已加载且空闲时 bootout；写配置、写任务文件或 bootstrap 失败，即恢复本次前像（配置、任务文件、原已加载的任务），回执写入 `publisher-switch.json`（`restored`）；恢复也失败则记 `failed` 与 `rollback_pending`，下次运行（目标任一发布器）沿该事务续办：任务未加载就不 bootout，再失败时恢复的仍是最初前像。事实都在共享观测流，不搬数据。按上述 `switch-publisher --publisher ownermac` 回退后（旧观测链路），ownermac 的 launchd 入口恢复为 `refresh`，承担完整刷新。
 增量开关（仅旧观测链路；`incremental-mode` 同样重装 Oracle 发布器配置，meter 模式下不得执行）：ownermac 的 refresh.json `incremental`（`ingest`、`views`、`collection` 三键，缺省全 `off`）随 `install-oracle-publisher` 带到 Oracle 的 refresh.json；只由 `Stats/deploy.py incremental-mode --views off|shadow|on`（另有 `--ingest`、`--incremental-collection`）在 deployment.lock 与周期锁下修改，回执 `incremental-mode.json`，Oracle 读回不同即恢复原像。`views` 映射为发布的 `--engine full|shadow|incremental`，`collection` 映射为 `--collection-engine`：`shadow` 照常全量采集入账，入账前用同一批输入做一次不入账的增量判定，两边去重后的新事实引用写进计时行 `incremental_collect_shadow`（两边条数、对称差、前 5 个实体；前缀已被别的节点推进或两边读的包不同时只记 `prefix_moved`、`bundles_differ`）；`on` 增量采集。ownermac 的 `collect_local_mode` 取 `full`、`observe` 或 `incremental`（见下文 `observe-mode`）。
-**meter 模式回退（已知缺口）**：`install-oracle-publisher` 重建 Oracle 的 `refresh.json` 时不带 `meter_mode`，重装会丢掉它；`switch-publisher --publisher ownermac` 只改配置与本机 launchd 入口，`meter_mode` 保留时 ownermac 的 `refresh` 读本机 `central.sqlite`，汇总库与覆盖不随回退移动。meter 模式下回退尚无经验证流程；回退前须先补流程（含汇总库与覆盖一起回退的验证）并实测，此处不规定步骤。
+**meter 模式回退（已知缺口）**：`install-oracle-publisher` 重建 Oracle 的 `refresh.json` 时不带 `meter_mode`，重装会丢掉它；`switch-publisher --publisher ownermac` 只改配置与本机 launchd 入口，`meter_mode` 保留时 ownermac 的 `refresh` 读本机 `central.sqlite`，汇总库与覆盖不随回退移动。meter 模式下回退尚无经验证流程；回退前须先补流程（含汇总库与覆盖一起回退的验证）并实测，此处不规定步骤。Oracle 退回旧账本链路发布期间，ownermac 的部署验收对它的发布如实失败（见[验证与发布门](#验证与发布门)）。
 `@anchor test Stats/exporter/tests/test_stats_deploy_oracle_publisher.py :: PublisherSwitchTests.test_switch_to_oracle_and_back_restores_the_full_refresh`
 `@anchor test Stats/exporter/tests/test_stats_deploy_oracle_publisher.py :: PublisherSwitchTests.test_the_switch_waits_for_a_held_pull_lock_and_refuses_when_it_outlasts_the_bound`
 `@anchor test Stats/exporter/tests/test_stats_deploy_oracle_publisher.py :: PublisherSwitchTests.test_after_the_switch_pulls_reach_the_selected_reader_even_once_the_old_release_is_gone`
@@ -225,7 +225,7 @@ Oracle 发布器的旧观测链路部分（2026-11-13 人类决定把计算迁�
 `@anchor test Stats/exporter/tests/test_stats_deploy_oracle_publisher.py :: ObserveModeTests.test_waiting_for_a_publisher_cycle_lasts_until_the_oracle_unit_would_end_it`
 发布器每个周期写私有 `cost-refresh-status-v1.json`（`pulse_stats_cost_refresh_status/v1`）：开始写 `running`，结束写 `completed`（含各 peer 的读取结果与原因、本轮耗时）或 `failed`（固定原因码，如 `production_ledger_unavailable`）；同一失败在 `cost-refresh-error.log` 的 `stats_cost_publication_failure/v1` 记录里另带 `error_chain`：异常因果链逐环的类名、机器码（如 `ledger_unavailable`、`ledger_busy`）和已登记的固定文本，用来分清 Git 超时、生产 ref 忙或已变，任何其他异常文本都不写出；三种状态都列出按决定暂停的 peer（`paused`，原因 `paused_by_decision`）。exporter 校验后以 `cost_refresh` 附在 snapshot 顶层；超过 90 分钟仍为 `running` 视为 `cycle_interrupted`。
 `@anchor test ComputeCost/tests/test_stats_dashboard.py :: StatsDashboardTests.test_a_failed_publication_names_its_cause_chain_without_free_text`
-观察包积压未清时照常发布，但标明未收齐：采集把推送型 peer 的部分包留到下一轮时（以 `native_push` 摘要的 `deferred_bundles` 大于 0 为准，同轮有坏包时摘要原因仍是 `observation_bundle_invalid`），当前与上周两份发布物都带顶层 `collection_backlog`（`status` 为 `partial`、`reason` 为 `observation_backlog`、`peers` 列出各 peer 的 `id` 与 `deferred_bundles`；发布器增量采集时自己本地 spool 的积压记在 `id` 为 `local` 的一项），并计入 `sha256`，发布器 stdout 的结果行同样带它；周期状态与 `last-refresh.json` 给该 peer 带上 `deferred_bundles`：本轮推送回执新鲜时记为 `partial`、原因 `observation_backlog`；回执已过期或无效时保留原状态与原因（如 `peer_push_stale`），只补上待读包数。exporter 校验后原样保留，查询入口在 `sources.cost_publication.collection_backlog` 给出，App 在总成本格用醒目色写“未收齐：<peer> 待读 N 包”，在“产出与成本”表上方（菜单栏卡片与完整窗口）整表标出“数据未收齐，金额与归属不完整”并说明表中数字不是完整结果，完整窗口的合计改写为“未收齐 · 已收部分”，来源说明写“观察包积压，分轮读取中，待读 N 包”。积压读完的那一轮起不再带标记。
+观察包积压未清时照常发布，但标明未收齐：采集把推送型 peer 的部分包留到下一轮时（以 `native_push` 摘要的 `deferred_bundles` 大于 0 为准，同轮有坏包时摘要原因仍是 `observation_bundle_invalid`），当前与上周两份发布物都带顶层 `collection_backlog`（`status` 为 `partial`、`reason` 为 `observation_backlog`、`peers` 列出各 peer 的 `id` 与 `deferred_bundles`；发布器增量采集时自己本地 spool 的积压记在 `id` 为 `local` 的一项），并计入 `sha256`，发布器 stdout 的结果行同样带它；周期状态与 `last-refresh.json` 给该 peer 带上 `deferred_bundles`：本轮推送回执新鲜时记为 `partial`、原因 `observation_backlog`；回执已过期或无效时保留原状态与原因（如 `peer_push_stale`），只补上待读包数。exporter 校验后原样保留，查询入口在 `sources.cost_publication.collection_backlog` 给出，App 在总成本格用醒目色写“未收齐：<peer> 待读 N 包”，在“产出与成本”表上方（菜单栏卡片与完整窗口）整表标出“数据未收齐，金额与归属不完整”并说明表中数字不是完整结果，完整窗口的合计改写为“未收齐 · 已收部分”，行展开在金额下写“数据未收齐：金额为已收部分”，含子 WI 合计与 WI 本期成本、每 PR 成本标“（已收部分，数据未收齐）”，来源说明写“观察包积压，分轮读取中，待读 N 包”；`pulse_stats` 查询同样判整份发布物不完整：总计、行、汇总、筛选后的合计与 `wi` 合计的 `amount_complete`，含子 WI 合计与 PR 成本的 `cost_complete` 都为 false，已收金额与原始原因照常给出。积压读完的那一轮起不再带标记。
 `@anchor test ComputeCost/tests/test_stats_dashboard.py :: StatsDashboardTests.test_a_collection_backlog_marks_both_publications_and_still_publishes`
 `@anchor test Stats/exporter/tests/test_cost_refresh_push.py :: PushedPeerTests.test_a_push_whose_bundles_wait_is_a_partly_read_peer`
 `@anchor test Stats/exporter/tests/test_cost_refresh_push.py :: PushedPeerTests.test_waiting_bundles_stay_reported_beside_a_stale_push`
@@ -238,7 +238,44 @@ Peer 读取失败不放弃整轮：本机照常发布，该 peer 的传输来源
 
 候选测试覆盖未知/零、冲突、跨期、迁移、重放、半行、晚到绑定、缓存失效/强制、传输截断/恢复，及 Python → Swift → 420 点全框架内的滚动/筛选/列宽。真实周期还须使用实际服务登记和 launchd 调度，不以 runner 前台耗时替代。
 当周技术验收逐项检查已纳入用量的六维归属、数量、计价、归期、冲突和来源读取错误；表格 event_count 与查询守恒。明确在途单列；历史捕获 gap 与全量覆盖 unknown 不消失。已发生未解释消费仍不能交付。
-同 SHA 完成安装身份、触发发布并重启 App 后三个 activity 视图原查询/发布物/App 一致，以及部署后至少一个自然调度周期经自然验收作业复算一致；安装成功或一张测试截图不足以通过。保留失败与未执行证据，不手工补采制造两次自然发布，不代替人类体验或原 WI 的 Outcome/closeout。
+同 SHA 完成安装身份、部署后的一次发布（本机发布时触发，远端发布时等待其下一轮）并重启 App 后三个 activity 视图发布物与 App 一致，以及此后另起一轮的发布经自然验收作业按同样的发布物核对通过；发布物与发布者一侧核对什么，随发布引擎而定（见下「部署验收核对什么」）。安装成功或一张测试截图不足以通过。保留失败与未执行证据，不手工补采制造两次自然发布，不代替人类体验或原 WI 的 Outcome/closeout。
+回读核对的发布者版本由 `verify_installed_dashboard.py` 从本机 `refresh.json` 读出（`Stats/deploy.py` 的 `publisher_revision`）：配置带 `publisher` 时取该 peer 采集入口 `releases/<SHA>/` 中的版本，否则取本机 `source_revision`；工作流不再传入，`--publisher-revision` 只作显式覆盖。
+发布完成的凭据绑定看板身份，由发布者独占写入。完成一份看板发布的那一轮签发 `pulse_stats_publication_receipt/v1`，写入私有 `publication-receipt-v1.json`：发布引擎（meter 发布轮记 `pulse_meter`，账本周期记 `collaboration_query`）、发布者版本、看板的 `generated_at` 与 `sha256`、各视图的水位与 `report_sha256`、本轮开始时刻（`round_started_at`）与发布完成时刻（`completed_at`）。只有完成发布的轮整份替换这个文件，不读旧值；没有发布的轮、30 分钟一次的非成本任务、失败都不碰它，周期状态 `cost-refresh-status-v1.json` 里不存凭据，所以各持不同锁的状态写入丢不掉它。不是本轮生成的看板、无金额的看板、目的地未送达（`destination` 不是 `published` 或 `not_configured`）都不签发。`fetch-publication` 打包时把凭据放进周期状态的 `publication` 字段，拉取包仍是原来四个键，读取端（含旧版）把状态原样保存。回读取凭据的位置随发布者而定：本机自己发布读 `publication-receipt-v1.json`，发布者在远端读拉回的周期状态的 `publication`。只在凭据的 `generated_at`、`sha256`、版本与本机看板相同，且看板生成时刻落在该轮之内时认定发布完成，不看最新一轮的状态。本机发布器是尚不签发凭据的旧版本时，退回读 `last-refresh.json`：版本与看板相同、`destination` 为 `published` 或 `not_configured`、生成时间不早于看板。远端发布者只认凭据。一轮先写看板、结束时才签发凭据（meter 相隔约 20–70 秒），其间的拉取只带回新看板，凭据随下一次拉取到达；自然验收只为这份凭据最多等 5 分钟（`NATURAL_RECEIPT_WAIT`），不等新的发布。
+
+`@anchor test Stats/exporter/tests/test_stats_deploy.py :: InstalledPublisherReadbackTests.test_oracle_publication_passes_on_the_receipt_of_that_dashboard`
+`@anchor test Stats/exporter/tests/test_stats_deploy.py :: InstalledMeterPublicationTests.test_a_round_that_publishes_nothing_keeps_the_shown_dashboard_confirmed`
+`@anchor test Stats/exporter/tests/test_stats_deploy.py :: InstalledMeterPublicationTests.test_a_status_written_from_an_older_reading_cannot_replace_a_new_receipt`
+`@anchor test Stats/exporter/tests/test_stats_deploy.py :: InstalledRemoteLedgerPublicationTests.test_a_cycle_that_generated_no_dashboard_of_its_own_issues_nothing`
+`@anchor test Stats/exporter/tests/test_stats_deploy.py :: InstalledPublisherReadbackTests.test_self_publishing_node_keeps_its_receipt_judgement`
+`@anchor test Stats/exporter/tests/test_stats_deploy.py :: InstalledMeterPublicationTests.test_natural_acceptance_waits_only_for_the_receipt_of_a_round_still_ending`
+
+部署作业的读回（`--trigger`）属于一次已完成的部署：开始时 `deployment.json` 须是状态 `activated_pending_business_readback`、`revision` 等于被读回版本、`completed_at` 不晚于此刻的记录，否则在启动或等待任何发布之前失败。它只接受读回开始之后的发布，做法随发布者而定，输出的 `mode` 如实记录。本机自己发布时，用 launchd 启动一次本机发布器（`triggered`），等待上限 40 分钟（`TRIGGERED_READBACK_TIMEOUT`，同 `PUBLISHER_WAIT_SECONDS`）。发布者在远端时，本机同名任务只跑 `collect-local`，从本机启动不了远端发布，所以不启动任何任务，改为等待（`awaited`）：只接受凭据的 `round_started_at` 不早于读回开始时刻的发布，即部署完成后该版本发布者自己起的一轮；读回开始时已在运行的一轮不算（两个时刻分别取发布者与本机的时钟，两机都靠 NTP 对时）。等待上限 25 分钟（`AWAITED_READBACK_TIMEOUT`），按远端 meter 发布者的节奏定：水位不动时最迟 15 分钟重发，定时器 120 秒，一轮约 20–70 秒，读取端拉取 120 秒，再加 App 重启；远端账本发布不在等待之列（见下「部署验收核对什么」）。工作流不传等待时长。App 缓存与看板不一致时，每份看板重启一次 App：两分钟一轮的发布者可能在重启与 App 读取之间换了看板。
+
+`@anchor test Stats/exporter/tests/test_stats_deploy.py :: InstalledMeterPublicationTests.test_the_remote_publishers_next_round_is_awaited_not_triggered`
+`@anchor test Stats/exporter/tests/test_stats_deploy.py :: InstalledPublisherReadbackTests.test_remote_publisher_is_awaited_not_started_from_this_node`
+`@anchor test Stats/exporter/tests/test_stats_deploy.py :: InstalledPublisherReadbackTests.test_self_publishing_node_starts_its_own_publisher`
+`@anchor test Stats/exporter/tests/test_stats_deploy.py :: InstalledPublisherReadbackTests.test_deployment_readback_belongs_to_the_completed_deployment_of_its_revision`
+`@anchor test Scripts/tests/test_stats_macos_evidence.py :: ReadbackCadenceTests.test_deployment_reads_back_a_publication_made_after_it_within_its_publishers_cadence`
+
+自然验收判的是另一轮发布，不是部署读回已接受的那一份。只有部署读回（`mode` 为 `triggered` 或 `awaited`）通过时，才把它接受的发布写入私有 `deployment-readback-v1.json`（`pulse_stats_deployment_readback/v1`）：所属部署（`deployment.json` 的 `revision` 与 `completed_at`）、读回版本、`mode`、接受时刻、该发布的 `generated_at`、`sha256`、发布者版本、引擎与该轮起止时刻。落盘前再读一次 `deployment.json`：仍须是同一次已完成部署（`revision` 与 `completed_at` 与开始时相同），读回期间换了部署、换了版本或记成失败，读回失败且不写记录。不带 `--trigger` 的普通读回和自然验收都不写、不改这份记录。自然验收先按同一判据读 `deployment.json`，再读这份记录：没有由部署读回为当前部署、当前版本写下的记录即失败（部署读回没有接受任何发布，自然验收不能代替它）；有，则只接受 `generated_at` 晚于所记发布、且该轮开始不早于所记发布完成的看板；还没有这样的看板记为待定（`publication_after_deployment_readback`），距部署读回接受已超过 70 分钟（`NATURAL_DEADLINE`）仍没有则失败。安装完成后经过多久不再是判据。
+
+`@anchor test Stats/exporter/tests/test_stats_deploy.py :: InstalledMeterPublicationTests.test_natural_acceptance_needs_a_publication_after_the_one_the_readback_accepted`
+`@anchor test Stats/exporter/tests/test_stats_deploy.py :: InstalledMeterPublicationTests.test_only_the_deployment_readback_records_the_publication_it_accepted`
+`@anchor test Stats/exporter/tests/test_stats_deploy.py :: InstalledMeterPublicationTests.test_a_deployment_that_changes_during_its_readback_gets_no_record`
+`@anchor test Scripts/tests/test_stats_macos_evidence.py :: ReadbackCadenceTests.test_natural_publications_are_judged_by_a_separate_bounded_job`
+
+**部署验收核对什么**（输出的 `publication_evidence` 与 `calculation_recomputed` 写明）。有凭据时先核对凭据与看板逐项一致：看板全文摘要等于其 `sha256`，各视图的水位与 `report_sha256` 等于凭据在发布完成时所记。之后随引擎与发布者所在而定：
+
+- 本机账本发布（凭据引擎 `collaboration_query`，或旧版本机发布器的 `last-refresh.json`；`original_query_recomputed`）：本机用账本引擎、本机的价表，在看板水位重算每个视图并比对。
+- 远端账本发布（发布者在远端、凭据引擎 `collaboration_query`）：不支持，部署读回、自然验收和普通读回一见到这份凭据就失败，原因写明 `remote ledger publication is not verifiable by deployment acceptance; switch the publisher to pulse_meter or verify on the publisher`，不等待下一轮，不复算，不写读回记录。原因有二：远端账本周期用发布者自己的托管价表计价，拉取包不带这份价表，本机价表的内容与获取时间都可能与之不同，按它复算会把正确的发布判错；远端账本一轮很长（Oracle 2026-11-18 至 11-21 最后 40 轮实测 29–75 分钟，中位 63 分钟），读回开始时在途的一轮不算、到期前才起下一轮，一次读回等不到。这条链路是 meter 的回退链路，现行两端都是 `pulse_meter`，它不在用；回退启用后发布、拉取、凭据照常，但部署验收如实失败，须在发布者上核验，或切回 `pulse_meter` 后再验收。
+- meter 发布（凭据引擎 `pulse_meter`；`publisher_receipt_consistency`，`calculation_recomputed` 为 false）：部署验收只核对发布凭据与传输一致，不复算。除上面的凭据核对外，各视图内容按 meter 引擎计摘要时的口径（`pulse_meter.publish.report_digest`，去掉算摘要之后才并入的 PR 记录与 WI 家族）重算的摘要须等于 `report_sha256`。通过即证明：本机安装并显示的看板，是该版本 meter 引擎在该水位算出、由凭据所记那一轮发布完成的那一份，传输、拉取、安装都没有改动它。它不证明从事件到金额的计算正确：输入在同一水位被换掉、引擎算错而摘要自洽，这里都查不出。
+
+meter 的计算正确性不属于部署验收，归发布端引擎的合同测试：`ComputeCost/tests/test_meter_views.py`（逐事件的归属与计价）、`ComputeCost/tests/test_meter_publish.py`（汇总、精确金额、同一读快照），随 ComputeCost CI（`pytest ComputeCost/tests`）在合入前跑；每份发布物另经读取端 `load_cost_dashboard` 的结构与汇总明细关系校验。不在发布轮里复算的原因：meter 每轮都从汇总库在同一个读快照里全量计算，没有缓存或增量路径，同一快照上再算一遍只能发现不确定性，却要把每轮耗时翻倍（2026-11-24 Oracle 实测：最近 300 个发布轮中位 31 秒、P90 44 秒、最长 78 秒，120 秒一拍，2 核）；汇总库的行按变更序号原地更新、不保留过去的水位，事后在任何节点都无法按看板水位重查。摘要是 SHA-256，不是密码学签名，不防能写本机 Stats 状态目录者连凭据一起伪造。`--required-wi` 与 `--require-actors` 要查账本，遇到 meter 发布直接失败，不跳过。
+
+`@anchor test Stats/exporter/tests/test_stats_deploy.py :: InstalledMeterPublicationTests.test_meter_publication_is_checked_for_receipt_consistency_and_not_recomputed`
+`@anchor test Stats/exporter/tests/test_stats_deploy.py :: InstalledRemoteLedgerPublicationTests.test_a_remote_ledger_publication_fails_deployment_acceptance_at_once`
+`@anchor test Stats/exporter/tests/test_stats_deploy.py :: InstalledRemoteLedgerPublicationTests.test_a_ledger_publication_this_node_made_itself_is_still_recomputed`
+`@anchor test ComputeCost/tests/test_meter_publish.py :: PublishTests.test_a_published_view_reproduces_its_report_digest`
 
 ## 已证基线与边界
 
@@ -294,7 +331,7 @@ UI本轮未更换，以下#626的人类反馈只适用于其展示，不外推�
 | 23:08:49第三轮发布，23:11App重启回读 | 251 | 原定时器自动恢复TCloud，67,888,280字节/40,559条凭据，前次40,553条全部保留；三个期间的传输失败退出当前缺口。 |
 
 详细原始证据、270项Swift/606项ComputeCost及418项适用Linux回归见[部署验收记录](evidence/stats-readable-summary-20260918.md)。九项业务仍为迭代期暂停，三端配置不变，Oikos五节点与六项退役历史保留；没有启用付费cron来制造成功样本。
-此前采用沿革：[自动任务/退役](stats-automation-card.md#11-2026-09-18-安装版证据)、[五卡片审查](evidence/stats-presentation-audit-20260918.md)、[当前运行与双入口明细 #615](https://github.com/bigbird-online/PULSE/pull/615)、[核验来源及提交边界](evidence/stats-source-reliability-20260918.md)。历史记录不因新版本被删改，旧菜单/旧表格/旧来源说明也不能覆盖本文件现行设计。
+此前采用沿革：[五卡片审查](evidence/stats-presentation-audit-20260918.md)、[当前运行与双入口明细 #615](https://github.com/bigbird-online/PULSE/pull/615)、[核验来源及提交边界](evidence/stats-source-reliability-20260918.md)。历史记录不因新版本被删改，旧菜单/旧表格/旧来源说明也不能覆盖本文件现行设计。
 2026-09-19 07:37安装版快照复核：仍为上述App，协作核验validated；07:34成本发布及07:35接收回执显示两个peer均read、21视图、无当前读取错误、九项暂停。只是带时点复核，不替代未来运行状态或连续七天完整性证据。
 本轮无另行待合并/待部署的Stats显示或TCloud上限修复；历史捕获缺口、全平台coverage unknown、完整Outcome库存、完整WI成本/质量/ROI和原R1–R4退出条件仍保留。逐项恢复cron后的真实服务交付、整机启动恢复和长期可靠性须各自验收；本次只更新文档、不改WI终态或开启任务。
 
@@ -328,7 +365,7 @@ UI本轮未更换，以下#626的人类反馈只适用于其展示，不外推�
 
 ### Bounded unpriced diagnostics (WI300 production recovery)
 
-The 512 KiB carrier limit and original ComputeCost queries are unchanged. Costs with more than eight unpriced observations publish at most two diagnostic samples per reason, plus `unpriced_count`, `unpriced_reason_counts`, and `unpriced_sha256` over the complete ordered diagnostic list. Every reason and its exact count remains visible; the App displays the full count, never sample length. The full query remains reproducible at the existing watermark and `report_sha256`. This projection never truncates activity groups, events, Token totals, amount fields, coverage or reason codes. Both readers reject incomplete or inconsistent count metadata. Installed verification recomputes the full original query and its diagnostic projection before comparing the publisher and App; unknown quantity/price remains unknown.
+The 512 KiB carrier limit and original ComputeCost queries are unchanged. Costs with more than eight unpriced observations publish at most two diagnostic samples per reason, plus `unpriced_count`, `unpriced_reason_counts`, and `unpriced_sha256` over the complete ordered diagnostic list. Every reason and its exact count remains visible; the App displays the full count, never sample length. The full query remains reproducible at the existing watermark and `report_sha256`. This projection never truncates activity groups, events, Token totals, amount fields, coverage or reason codes. Both readers reject incomplete or inconsistent count metadata. For a ledger publication, installed verification recomputes the full original query and its diagnostic projection before comparing the publisher and App; a pulse_meter publication is checked against its publisher's receipt and not recomputed (see 验证与发布门). Unknown quantity/price remains unknown.
 
 ### 后台刷新与计算复用（2026-10-04）
 

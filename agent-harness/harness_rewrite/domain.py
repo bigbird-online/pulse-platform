@@ -22,6 +22,7 @@ from .model import (
 from . import workflow, review, delivery, collaboration, control, rounds, workspaces
 from . import publication, migration, measurements, notifications, legacy, access, quota
 from . import pull_requests, narrative, children, guide, self_rollover, self_switch, merge_authority
+from . import exploratory, goal_map, launch, stone_decision
 from .workflow import nonempty as _text, resource_paths as _resources, overlaps, within
 
 INTENTS = (
@@ -67,6 +68,9 @@ INTENTS = (
             "rename_work",
             "set_main_only",
             "record_project_narrative",
+            goal_map.INTENT,
+            stone_decision.INTENT,
+            launch.INTENT,
         }
     )
 )
@@ -238,12 +242,13 @@ def denial(
     if _is_holder(state, context):
         return f"This session holds {wi}, but the requested resources are not in its scope"
     if holder is not None and holder["actor"] == context.actor:
-        allowed = " (checkpoint and record_work stay open to this session)" if (
-            not same_agent_records
-        ) else ""
+        # A child follows its parent's holder: execution moves on the parent. The text stays
+        # short so Relay's 512-character brief keeps both ways in.
+        moved = state.get("parent") or wi
         return (
-            f"Another session of {context.actor} holds {wi}{allowed}; to move execution here, "
-            f"the human sends /wi continue {wi} in this session"
+            f"{context.actor} holds {wi} in another session; here, the human sends "
+            f"/wi continue {moved}, or continue_here on {moved} with the human's message "
+            "as human_input_ref"
         )
     if holder is not None:
         return (
@@ -291,6 +296,23 @@ def _decide(
         raise Rejected("authority_denied", "Host policy does not permit this intent")
     if intent in legacy.INTENTS:
         return legacy.decide(state, intent, data, context)
+    if intent == launch.INTENT:
+        # A standard draft launched from a stone: not a child; its origin is read in this
+        # transaction (`HostContext.related_parent`).
+        if state is not None:
+            raise Rejected("domain_conflict", "Work item already exists")
+        related = context.related_parent or {}
+        explored = related.get("state") if related.get("id") == launch.origin_id(data) else None
+        launched, definition = launch.create(data, context, wi, at, explored)
+        assert context.source is not None
+        created = event(
+            "WorkItemCreated", definition=definition, profile="standard",
+            source=context.source.sha256, created_at=at, main_only=True,
+        )
+        payload = launched[0]["payload"]
+        origin = {k: payload[k] for k in ("work_item_id", "stone", "version")}
+        return Decision([created] + launched, {"created": True, "origin": origin,
+                                               "confirmation_code": payload["confirmation_code"]})
     if intent in {"create_draft", "create_lightweight", "create_child"}:
         if not isinstance(data, dict) or "summary" not in data:
             raise Rejected("invalid_input", SUMMARY_GUIDE)
@@ -302,10 +324,18 @@ def _decide(
             parent = children.admit_parent(
                 related.get("state") if related.get("id") == parent_wi else None, context
             )
+            exploratory.closed(parent, intent)
             # The child's owner is its parent's; the input names no owner.
             data = {key: value for key, value in data.items() if key != "parent"}
             data["owner"] = parent["definition"]["owner"]
-        fields(data, *guide.shape("create_draft" if intent == "create_draft" else "create_lightweight"))
+        if exploratory.requested(intent, data):
+            if state is not None:
+                raise Rejected("domain_conflict", "Work item already exists")
+            required, _ = guide.shape("create_draft")
+            return exploratory.create(data, context, wi, at, required)
+        required, optional = guide.shape("create_draft" if intent == "create_draft" else "create_lightweight")
+        # Only exploratory work takes the exploratory fields the create_draft guide lists.
+        fields(data, required, optional - exploratory.INPUT_FIELDS)
         if state is not None:
             raise Rejected("domain_conflict", "Work item already exists")
         for key in ("why", "what", "owner"):
@@ -345,11 +375,16 @@ def _decide(
         )
     if state is None:
         raise Rejected("domain_conflict", "Work item does not exist")
+    exploratory.closed(state, intent)
+    exploratory.guard(state, intent, data, context)
+    if intent == "reopen_work" and state.get("origin") is not None:
+        launch.check_reopen(state)
     migration.blocked(state, context, intent)
     legacy.blocked(state, intent)
     children.block_ending(state, intent)
     children.block_control(state, intent)
-    children.block_paused(state, intent, PAUSED_CHILD_INTENTS)
+    if not collaboration.closing_answer(state, intent, data):
+        children.block_paused(state, intent, PAUSED_CHILD_INTENTS)
     quota.blocked(state, intent, data)
     if intent == "revoke_merge_authority":
         # Revoking only narrows authority: the Agent the grant serves may do so
@@ -506,23 +541,34 @@ def _decide(
             {"definition_revision": state["definition_revision"] + 1},
         )
     if intent == "complete_lightweight":
-        fields(data, *guide.shape(intent))
+        required, optional = guide.shape(intent)
+        # Only exploratory completion maps its criteria to their evidence.
+        fields(data, required, optional - ({"evidence"} if state["profile"] != exploratory.PROFILE else set()))
         if (
-            state["profile"] != "lightweight"
+            state["profile"] not in {"lightweight", exploratory.PROFILE}
             or not _is_holder(state, context)
             or state["status"] != "active"
         ):
             raise Rejected(
                 "domain_conflict",
-                "Only active lightweight work can use lightweight completion",
+                "Only active exploratory work its holder controls can complete"
+                if state["profile"] == exploratory.PROFILE
+                else "Only active lightweight work can use lightweight completion",
             )
+        if state["profile"] == exploratory.PROFILE:
+            exploratory.completion(state)
         if state.get("parent"):
             raise Rejected(
                 "domain_conflict",
                 "A child work item completes by its parent holder's review_child "
                 "{decision: approved, reason}",
             )
-        human_source = human_decision(context, intent, data, wi)
+        try:
+            human_source = human_decision(context, intent, data, wi)
+        except Rejected as exc:
+            if state["profile"] != exploratory.PROFILE:
+                raise
+            raise exploratory.acceptance_needed(wi, data) from exc
         if collaboration.pending(state):
             raise Rejected("domain_conflict", "Required collaboration has not been settled")
         if delivery.pending(state, None):
@@ -552,6 +598,13 @@ def _decide(
                 + ", ".join(sorted(expected, key=lambda r: int(r[3:])))
                 + ("; records without artifacts: " + ", ".join(bare) if bare else ""),
             )
+        mapped = (
+            {"evidence": exploratory.evidence(
+                data, sorted(expected, key=lambda r: int(r[3:])), set(records)),
+             "confirmation_code": exploratory.confirmation_code(wi, data["evidence"])}
+            if state["profile"] == exploratory.PROFILE
+            else {}
+        )
         return Decision(
             [
                 event(
@@ -559,7 +612,8 @@ def _decide(
                     record_ids=ids,
                     acceptance_refs=refs,
                     source_digest=human_source,
-                    profile="lightweight",
+                    profile=state["profile"],
+                    **mapped,
                 )
             ]
         )
@@ -601,6 +655,8 @@ def _decide(
         fields(data, *guide.shape(intent))
         if state["status"] != "draft" or context.actor != state["definition"]["owner"]:
             raise Rejected("authority_denied", "Only the designated owner may start a draft")
+        if state["profile"] == exploratory.PROFILE:
+            return exploratory.start(state, data, context, wi)
         if state["profile"] != "lightweight" and (
             state["graph"] is None
             or type(data.get("graph_revision")) is not int
@@ -800,6 +856,18 @@ def _decide(
                 )
             ],
             {"record_id": operation},
+        )
+    if intent == goal_map.INTENT:
+        # Only the holder session at the current generation writes the map: no scope
+        # delegation and no other session of the Agent carries this right.
+        return goal_map.decide(
+            state, data, context, operation, at, _is_holder(state, context), exploratory.started(state),
+        )
+    if intent == stone_decision.INTENT:
+        # The human's /wi decide, executed in the owner's conversation; no execution grant.
+        return stone_decision.decide(
+            state, data, context, operation, at, wi,
+            exploratory.current_owner(state), exploratory.started(state),
         )
     if intent in WORK_INTENTS:
         fields(data, *guide.shape(intent))
@@ -1106,6 +1174,9 @@ def advance(result: Json | None, events: list[Json]) -> Json | None:
             result["affiliation"] = payload["record"]
         elif kind == "WorkStarted":
             result.update(status="active", holder=payload["principal"])
+            if "source" in payload and exploratory.PROFILE in result:
+                # The human's confirmation an exploratory start requires.
+                result[exploratory.PROFILE]["start_source"] = payload["source"]
         elif kind == "WorkflowPromoted":
             result["profile"] = "standard"
             result["main_only"] = True
@@ -1115,6 +1186,10 @@ def advance(result: Json | None, events: list[Json]) -> Json | None:
             result["records"].append({"kind": kind, **payload})
         elif kind == "NarrativeRecorded":
             result["narrative"] = payload  # Only the latest judgement is shown.
+        elif kind == goal_map.EVENT:
+            goal_map.apply_event(result, payload)  # Every version is kept.
+        elif kind == stone_decision.EVENT:
+            stone_decision.apply_event(result, payload)
         elif kind in {"AccessGranted", "AccessRevoked"}:
             access.apply(result, kind, payload)
         elif kind in {"MergeAuthorityGranted", "MergeAuthorityRevoked"}:
@@ -1183,6 +1258,8 @@ def advance(result: Json | None, events: list[Json]) -> Json | None:
             and not review.apply_event(result, kind, payload)
             and not pull_requests.apply_event(result, kind, payload)
             and not children.apply_event(result, kind, payload)
+            and not exploratory.apply_event(result, kind, payload)
+            and not launch.apply_event(result, kind, payload)
         ):
             raise Rejected("journal_reader_upgrade_required", "Installed reader does not support this event contract")
         if before is not None and result["holder"] != before and before not in result.get(
@@ -1262,7 +1339,11 @@ def public_state(state: Json) -> Json:
         # them in this transaction: [{id, status, business_progress}].
         "parent": state.get("parent"),
         "children": state.get("children", []),
+        # Only a launched project has this key: its exploratory WI, stone and map version.
+        **({"origin": state["origin"]} if state.get("origin") is not None else {}),
         "child_reviews": state.get("child_reviews", []),
+        # Only exploratory work has this key: its operating area and start confirmation.
+        **({exploratory.PROFILE: state[exploratory.PROFILE]} if exploratory.PROFILE in state else {}),
     }
 
 
@@ -1411,14 +1492,19 @@ def observation(state: Json | None, context: HostContext, revision: int) -> Json
     if state is not None and (next_action or {}).get("intent") in {"record_work", "wait"}:
         # Registered pull requests wait on this Agent's review, revision or merge.
         next_action = pull_requests.next_action(state, context) or next_action
-    if state is not None and not _is_holder(state, context):
-        # A recipient Agent's sessions see what this WI waits on from them (AH-088).
+    if state is not None:
+        # A recipient Agent's sessions see what this WI waits on from them (AH-088);
+        # the holder sees only the escalations its Agent's scheduler runs offered it.
         owed = collaboration.awaiting(state, context.actor, context.principal())
+        if _is_holder(state, context):
+            owed = [o for o in owed if o.get("escalation")]
         if owed:
             next_action = {
                 "intent": "respond_collaboration",
                 "reason": "collaboration_" + owed[0]["status"],
                 "contract_id": owed[0]["contract_id"],
+                # On an offering WI no longer open: only these closing answers remain.
+                **{key: owed[0][key] for key in ("origin_status", "actions") if key in owed[0]},
                 **(
                     {"main_only": True, "agent_action": collaboration.MAIN_ONLY_ACTION}
                     if owed[0]["main_only"]
@@ -1508,7 +1594,10 @@ def observation(state: Json | None, context: HostContext, revision: int) -> Json
                   if effect["effect_kind"] in workspaces.EFFECT_KINDS else {}),
                # Whether the kernel would admit a new merge attempt now.
                **({'startable': pull_requests.startable(state, effect)}
-                  if effect["effect_kind"] == pull_requests.MERGE_KIND else {})}
+                  if effect["effect_kind"] == pull_requests.MERGE_KIND else {}),
+               # Whether a reopened delivery can still begin (`stale_reopened`).
+               **({'startable': not delivery.stale_reopened(state, effect)}
+                  if effect["status"] == "retry_requested" else {})}
             for effect in state["effects"].values()
         ]
         if state

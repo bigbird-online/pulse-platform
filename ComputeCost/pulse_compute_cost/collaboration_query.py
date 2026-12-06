@@ -992,10 +992,6 @@ def _value_cost(row: Receipt, catalog: Mapping[str, Any] | None, model_cache: di
     # before the price lookup so a measurement gap is not a price gap.
     if any(counts[k] is None for k in TOKEN_FIELDS):
         return None, "unknown_token_quantity"
-    if p.get("runtime") == agy_usage.RUNTIME:
-        # The agy subscription publishes no per-token price; a reference
-        # catalog rate for the same model name is not what this usage cost.
-        return None, agy_usage.UNPRICED_REASON
     if not catalog or not p["model"] or p["model"] == "unknown":
         return None, "missing_price_or_model"
     try:
@@ -2020,7 +2016,7 @@ def _query_snapshot(snap: Mapping[str, Any], q: CollaborationQuery, prepared: tu
         if price_cache is None:
             return _value_cost(row, catalog, model_cache)
         p = read_payload(row)
-        key = digest([catalog_key, p["model"], p["tokens"]] + ([p["runtime"]] if p.get("runtime") == agy_usage.RUNTIME else []))
+        key = digest([catalog_key, p["model"], p["tokens"]])
         cached = price_cache.get(key)
         if cached is None:
             amount, reason = _value_cost(row, catalog, model_cache)
@@ -2563,6 +2559,15 @@ def _query_snapshot(snap: Mapping[str, Any], q: CollaborationQuery, prepared: tu
                         item['tenant'].update(sources=sorted({t['source'] for t in tenants}),
                             registry_conflicts=sorted({t['registry_conflict'] for t in tenants if t['registry_conflict']}))
             groups.append({"key": named, **item})
+    # A WI with counted Outcomes but no usage row in this grouping gets its own
+    # Outcome projection, same window and watermark: its coverage is its own,
+    # not the whole view's (one uncovered WI must not make another's count a
+    # lower bound, nor a covered one make it exact).
+    outcome_only_projections = {}
+    if "wi" in q.group_by:
+        used = {g["key"].get("wi") for g in groups if g["usage"]["event_count"] > 0}
+        for wi in sorted({i["wi"] for i in summary["outcomes"]["items"] if i["counted"]} - used):
+            outcome_only_projections[wi] = report([], {wi}, q=replace(q, work_items=(wi,)), grouped=True)["outcomes"]
     parameters = asdict(q)
     if q.context_ref is None:
         parameters.pop('context_ref')
@@ -2574,7 +2579,9 @@ def _query_snapshot(snap: Mapping[str, Any], q: CollaborationQuery, prepared: tu
               "cohort_anchor": "first_accepted_delivery_at_as_of",
               "catalog_sha256": digest(catalog) if catalog else None,
               "catalog_observed_at": catalog_observed_at,
-              "summary": summary, "groups": groups, "reconciliation": reconciliation,
+              "summary": summary, "groups": groups,
+              **({"outcome_only_projections": outcome_only_projections} if "wi" in q.group_by else {}),
+              "reconciliation": reconciliation,
               "revision_conflicts": sorted(conflicts), "attribution_conflicts": sorted(attr_conflicts),
               "actor_attribution_conflicts": actor_conflicts, "actor_evidence": actor_evidence,
               "time_unallocated": {"fact_refs": sorted(r.fact_ref for r in unallocated), "tokens": _counts(unallocated)}}

@@ -82,11 +82,36 @@ is a runtime release change, not permission to relocate facts or change actors.
 
 The operator may pass `--adopt-relay-release <exact release directory>` to
 `policy-diff` and `install`. The normal install without that argument continues
-to reject a changed `relay_entry`. The explicit path accepts only a one-field
-policy change: `relay_entry` moves between exact `PULSE-<40 hex>` releases below
-the same physical `pulse/releases` directory. Namespace, actors/profiles,
-session roots, database, toolchain, all endpoints, notification policy and
-budgets remain byte-value equivalent. No new namespace or fact store is created.
+to reject a changed `relay_entry`. The explicit path accepts changes only to the
+keys `relay_entry`, `producer_node`, `historical_kernel_root`, `profiles`,
+`external_entries`, `repositories`, `pull_request_gate`, `pi_codex_oauth` and
+`verification_compute` (the set checked by `relay_admission.inspect()`), each
+under its own condition: `relay_entry` moves between exact `PULSE-<40 hex>`
+releases below the same physical `pulse/releases` directory; `producer_node`
+converges to the already admitted `node`; `historical_kernel_root` is first set
+to the existing account kernel; `profiles` must match the exact CD or native
+consumer preparation; `repositories` only move `managed_root` except for the
+bounded Oracle Oikos addition below;
+`pull_request_gate` uses this release's `pulse-gh` and the admitted
+repositories; `pi_codex_oauth` and `verification_compute` follow the rules below.
+One bounded exception adds Oikos on Oracle when a configured Agent uses its
+registered checkout. For `surface_v1_cloud_linux_c` in `pulse-production`, a
+managed release may append exactly one `repositories`, `publication_targets`,
+and `source_consumers` row, with no earlier Oikos row and every existing row
+unchanged and in order. The repository is `oikos`, source and common directory
+are `<account>/Coevolution/Bigbird/Oikos` and its `.git`, its managed root is
+`<account>/.local/share/pulse/tools/scl-core/workspaces/bigbird-online/Oikos`,
+and its remote is `https://github.com/bigbird-online/Oikos.git`. The target is
+`oikos-main` on `refs/heads/main`; the consumer is
+`oikos-oracle-node-1-source` at that source and common directory on `main`.
+All three use the same repository ID and remote. The exact managed release and
+the private consumer-preparation record must bind both policy digests, the
+manifest and unchanged Relay configuration. No other topology addition is
+admitted by this exception.
+
+Every other key, including namespace, session roots, database, toolchain,
+endpoints, notification policy and budgets, remains byte-value equivalent. No new
+namespace or fact store is created.
 
 The admission module owns read-only proof: a registered dedicated Muse
 experiment node, its actual launcher selection, a successful formal CD
@@ -117,6 +142,14 @@ may first add the shared Codex OAuth binding to the existing account
 resources and the existing native consumer preparation seals the prior policy,
 candidate policy, Relay configuration and release manifest. Later releases retain
 the binding. The Relay release transaction does not remove or replace it.
+
+A reviewed release may also change `verification_compute` (the independent
+verifier's provider, model, thinking level and tools). The proposed value must
+pass the policy's verifier validation, keep the previous provider, and use only
+tools the previous value already admitted (absent means the policy default).
+Retuning the model or thinking level is therefore accepted, which is how a
+deployment that resolves a newer Relay review flagship installs it; a new
+provider, wider tools or an invalid value rejects the adoption.
 
 ## Distinct Pi and Relay Node providers
 

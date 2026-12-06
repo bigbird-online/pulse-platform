@@ -111,6 +111,17 @@ class WiFactsTests(unittest.TestCase):
         writable['read_only'] = False
         self.assertEqual(wi_facts.load(self.write(writable), NOW), (None, 'invalid_wi_facts'))
         self.assertEqual(wi_facts.load(None, NOW), (None, 'source_not_configured'))
+        for parent in (7, 'not a wi', 'wi_monday_self'):
+            bad = {**ITEMS[1], 'parent': parent, 'id': 'wi_monday_self' if parent == 'wi_monday_self' else 'wi_monday'}
+            self.assertEqual(wi_facts.load(self.write(facts([bad])), NOW), (None, 'invalid_wi_facts'))
+
+    def test_in_flight_rows_carry_the_kernel_parent(self):
+        child = {**item('wi_child', 'active', at(days=1), at(hours=1)), 'parent': 'wi_monday'}
+        document, error = wi_facts.load(self.write(facts(ITEMS + [child])), NOW)
+        self.assertIsNone(error)
+        rows = {row['work_item_id']: row for row in wi_facts.in_flight(document, NOW)}
+        self.assertEqual(rows['wi_child']['parent'], 'wi_monday')
+        self.assertIsNone(rows['wi_monday']['parent'])  # Older cores omit the key: not a child.
 
 
 if __name__ == '__main__':

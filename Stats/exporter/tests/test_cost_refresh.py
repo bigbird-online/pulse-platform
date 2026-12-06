@@ -5,6 +5,7 @@ import gzip
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 from types import SimpleNamespace
 from pathlib import Path
@@ -102,12 +103,20 @@ class AgentSnapshotTests(unittest.TestCase):
 
     def test_checks_continue_through_a_long_local_cycle(self):
         calls = []
-        with patch.object(refresh, 'maintain_agent_snapshot', side_effect=lambda: calls.append(1)):
+        with patch.object(sys, 'platform', 'darwin'), \
+                patch.object(refresh, 'maintain_agent_snapshot', side_effect=lambda: calls.append(1)):
             with refresh.agent_snapshot_kept(tick=0.01):
                 time.sleep(0.2)  # Stands in for a cycle longer than the snapshot margin.
         self.assertGreater(len(calls), 3)
         settled = len(calls);time.sleep(0.05)
         self.assertEqual(len(calls), settled)  # Stops with the cycle.
+
+    def test_linux_cycle_skips_live_agent_snapshot(self):
+        with patch.object(sys, 'platform', 'linux'), \
+                patch.object(refresh, 'maintain_agent_snapshot') as maintain:
+            with refresh.agent_snapshot_kept():
+                pass
+        maintain.assert_not_called()
 
     def test_both_local_modes_keep_it_through_the_cycle(self):
         for mode, target in (('refresh', 'refresh'), ('collect-local', 'collect_local')):
@@ -422,6 +431,8 @@ class CostRefreshTests(unittest.TestCase):
         self.assertNotIn('ingest_lookup', timings)
         self.assertEqual(timings['inserted'], len(self.ledger.receipt_snapshot()['facts']))
         indexed = UsageLedger(self.root / 'indexed-ledger')
+        # The ledger keeps its fact index open; close it so its sqlite handle is not left to GC.
+        self.addCleanup(lambda: indexed._index and indexed._index.close())
         timings = {}
         with refresh.ingest_index({'incremental': {'ingest': 'on'}}):
             collect_registered_sources({**self.registry([source]), 'ledger_root': str(indexed.root)}, indexed,
@@ -1315,6 +1326,170 @@ class WorkItemFactsPeerTests(unittest.TestCase):
 class PullRequestAuditRefreshTests(unittest.TestCase):
     """GitHub is read at most once per interval; an unreadable GitHub keeps the old cache."""
 
+    def run_release_audit(self, *, legacy=False, existing_mirror=False, fetch_fails=False):
+        from pulse_compute_cost import pull_request_audit as audit
+
+        workspace = tempfile.TemporaryDirectory()
+        self.addCleanup(workspace.cleanup)
+        root = Path(workspace.name)
+        source, release, state, bin_dir = (root / name for name in ('source.git', 'release', 'state', 'bin'))
+        bin_dir.mkdir()
+        # The Stats state directory is private in production; its mode must not
+        # depend on the test process umask (022 on macOS).
+        state.mkdir(mode=0o700)
+        script = release / 'Scripts/pulse-gh.py'
+        script.parent.mkdir(parents=True)
+        shutil.copyfile(ROOT / 'Scripts/pulse-gh.py', script)
+
+        real_git = shutil.which('git')
+        subprocess.run([real_git, 'init', '--quiet', '--bare', str(source)], check=True)
+        subprocess.run([real_git, '-C', str(source), 'config', 'uploadpack.allowFilter', 'true'], check=True)
+        now = datetime.now(timezone.utc)
+        old_time = int((now - timedelta(days=30)).timestamp())
+        new_time = int((now - timedelta(days=1)).timestamp())
+
+        count = audit.PAGE * audit.COMMIT_PAGES + 2
+        stream = []
+        for n in range(1, count + 1):
+            message = 'Direct push' if n == 2 else f'SCL: ledger {n}'
+            stamp = new_time if n in (2, count) else old_time
+            stream.append(f'commit refs/heads/main\nmark :{n}\n'
+                          f'committer Test <test@example.com> {stamp} +0000\n'
+                          f'data {len(message)}\n{message}\n\n')
+        subprocess.run([real_git, '-C', str(source), 'fast-import', '--quiet'],
+                       input=''.join(stream), text=True, check=True)
+        shas = subprocess.check_output([real_git, '-C', str(source), 'rev-list', 'main'], text=True).splitlines()
+        self.assertEqual(len(shas), count)
+        head, pushed = shas[0], shas[-2]
+        repository = audit.LEDGER_REPOSITORY
+
+        def commit(index, message, stamp):
+            return {'sha': shas[index], 'parents': [{'sha': shas[index + 1]}],
+                    'commit': {'message': message, 'committer': {'date': datetime.fromtimestamp(
+                        stamp, timezone.utc).isoformat()}}, 'author': {'login': 'test'}}
+
+        api = {f'repos/{repository}/commits/main': commit(0, 'SCL: head', new_time),
+               f'repos/{repository}/commits/{pushed}': commit(count - 2, 'Direct push', new_time)}
+        # A full undated listing consumes the API page budget before reaching the push.
+        pages = [{'sha': sha, 'parents': [{'sha': parent}], 'commit': {'message': 'SCL: ledger'}}
+                 for sha, parent in zip(shas, shas[1:])]
+        (root / 'api.json').write_text(json.dumps([api, pages]))
+        gh = bin_dir / 'gh'
+        gh.write_text(f'#!{sys.executable}\n' + r"""
+import json
+import os
+from pathlib import Path
+import sys
+from urllib.parse import parse_qs, urlsplit
+
+args = sys.argv[1:]
+assert os.environ['GH_TOKEN'] == 'fixture-token'
+path = args[1]
+with Path(os.environ['AUDIT_FIXTURE_LOG']).open('a') as stream:
+    print(path, file=stream)
+if path == 'user':
+    print('example-owner')
+elif len(args) > 2 and args[-1] == '.full_name':
+    print(path.removeprefix('repos/'))
+else:
+    api, commits = json.loads(Path(os.environ['AUDIT_FIXTURE_API']).read_text())
+    if '/commits?' in path:
+        query = parse_qs(urlsplit(path).query)
+        assert 'since' not in query
+        size, page = int(query['per_page'][0]), int(query['page'][0])
+        print(json.dumps(commits[(page - 1) * size:page * size]))
+    else:
+        print(json.dumps(api.get(path, [])))
+""")
+        git = bin_dir / 'git'
+        git.write_text(f'#!{sys.executable}\n' + r"""
+import os
+import sys
+
+args = sys.argv[1:]
+real_git = os.environ['AUDIT_FIXTURE_GIT']
+if 'clone' in args or 'fetch' in args:
+    assert os.environ['GH_TOKEN'] == 'fixture-token'
+    assert '--filter=tree:0' in args
+    if os.environ['AUDIT_FIXTURE_FETCH_FAILS'] == '1':
+        sys.exit(1)
+    os.environ['GIT_ALLOW_PROTOCOL'] = 'file'
+    args = [os.environ['AUDIT_FIXTURE_ORIGIN'] if arg.startswith('https://github.com/') else arg for arg in args]
+os.execv(real_git, [real_git, *args])
+""")
+        for executable in (git, gh):
+            executable.chmod(0o700)
+
+        target = state / refresh.PR_AUDIT
+        mirror = state / 'pr-audit-git' / 'bigbird-online__PULSE.git'
+        if existing_mirror:
+            mirror.parent.mkdir(mode=0o700)
+            subprocess.run([real_git, '-C', str(source), 'update-ref', 'refs/heads/main', shas[1]], check=True)
+            subprocess.run([real_git, 'clone', '--quiet', '--bare', '--single-branch', '--branch', 'main',
+                            '--no-tags', '--filter=tree:0', source.as_uri(), str(mirror)], check=True)
+            subprocess.run([real_git, '-C', str(source), 'update-ref', 'refs/heads/main', head], check=True)
+        if legacy:
+            target.write_text(json.dumps({
+                'schema': audit.SCHEMA, 'observed_at': datetime.fromtimestamp(old_time, timezone.utc).isoformat(),
+                'repositories': [{'repository': repository, 'main_head': head, 'main_head_verified': True,
+                                  'commits': 'read', 'pr_commits': [], 'direct_commits': []}],
+            }))
+            target.chmod(0o600)
+
+        actual_collect = audit.collect
+        real_session = audit.Session
+
+        def isolated_session(command, env):
+            return real_session(command, {**env, 'PATH': str(bin_dir) + os.pathsep + os.defpath})
+
+        def collect_pulse(start, now, *, previous):
+            if legacy:
+                self.assertEqual(previous['repositories'][0]['main_head'], head)
+            else:
+                self.assertIsNone(previous)
+            return actual_collect(start, now, repositories=(repository,), previous=previous)
+
+        with patch.dict(os.environ, {
+            'GH_TOKEN': 'fixture-token',
+            'GH_CONFIG_DIR': str(root / 'gh-config'), 'PULSE_GH_CREDENTIAL_ROOT': str(release),
+            'AUDIT_FIXTURE_GIT': real_git, 'AUDIT_FIXTURE_ORIGIN': source.as_uri(),
+            'AUDIT_FIXTURE_API': str(root / 'api.json'), 'AUDIT_FIXTURE_LOG': str(root / 'requests.log'),
+            'AUDIT_FIXTURE_FETCH_FAILS': '1' if fetch_fails else '0',
+        }), patch.object(refresh, 'ROOT', release), patch.object(refresh, 'STATE', state), \
+                patch.object(audit, 'Session', side_effect=isolated_session), \
+                patch.object(audit, 'collect', side_effect=collect_pulse):
+            status = REAL_PR_AUDIT()
+
+        row, = json.loads(target.read_text())['repositories']
+        paths = (root / 'requests.log').read_text().splitlines()
+        self.assertFalse((release / '.git').exists())
+        if fetch_fails:
+            self.assertEqual((status, row['commits'], row['reason'], row['main_head']),
+                             ('partial', 'unverified', 'commit_pages_exceeded', None))
+            self.assertNotIn('commit_chain_since', row)
+            self.assertNotIn('main_head_verified', row)
+            self.assertTrue(any('/commits?' in path for path in paths))
+            self.assertFalse(mirror.exists())
+        else:
+            self.assertEqual((status, row['commits'], row['main_head'], row['main_head_verified']),
+                             ('read', 'read', head, True))
+            self.assertIn('commit_chain_since', row)
+            self.assertEqual([item['sha'] for item in row['direct_commits']], [pushed])
+            self.assertFalse(any('/commits?' in path for path in paths))
+            self.assertTrue((mirror / 'objects').is_dir())
+
+    def test_release_bundle_bootstraps_empty_audit_cache_beyond_commit_page_budget(self):
+        self.run_release_audit()
+
+    def test_release_bundle_rebuilds_legacy_audit_cache_beyond_commit_page_budget(self):
+        self.run_release_audit(legacy=True)
+
+    def test_release_bundle_fetches_pinned_head_into_existing_audit_mirror(self):
+        self.run_release_audit(existing_mirror=True)
+
+    def test_release_bundle_mirror_failure_falls_back_and_saves_no_base(self):
+        self.run_release_audit(fetch_fails=True)
+
     def test_cache_is_written_privately_then_reused(self):
         from pulse_compute_cost import pull_request_audit
         tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
@@ -1323,14 +1498,18 @@ class PullRequestAuditRefreshTests(unittest.TestCase):
                'merged_pull_requests': [], 'pr_commits': [], 'direct_commits': []}
         calls = []
 
-        def collect(start, now):
-            calls.append(now)
+        def collect(start, now, previous=None):
+            calls.append((now, previous))
             return {'schema': pull_request_audit.SCHEMA, 'observed_at': now.isoformat(), 'since': now.isoformat(),
                     'window_days': 7, 'repositories': [row]}
         with patch.object(refresh, 'STATE', state), patch.object(pull_request_audit, 'collect', side_effect=collect):
             self.assertEqual(REAL_PR_AUDIT(), 'read')
             self.assertEqual(REAL_PR_AUDIT(), 'cached')
             self.assertEqual(len(calls), 1)
+            self.assertIsNone(calls[0][1])                       # 没有旧缓存：整读
+            with patch.object(pull_request_audit, 'due', return_value=True):
+                self.assertEqual(REAL_PR_AUDIT(), 'read')
+            self.assertEqual(calls[1][1]['repositories'], [row])  # 到期重读带上旧缓存，只读到旧的 main 头
             target = state / refresh.PR_AUDIT
             self.assertEqual(target.stat().st_mode & 0o077, 0)
             before = target.read_bytes()

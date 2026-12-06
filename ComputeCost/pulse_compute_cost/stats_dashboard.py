@@ -101,9 +101,11 @@ def _subscriptions(document: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 
 def project_openrouter(snapshot: Mapping[str, Any] | None, *, now: datetime) -> dict[str, Any]:
-    """Only returned UTC daily rows. Missing dates and empty months are not zero."""
+    """Project a UTC month's completed days when the snapshot covers them all."""
+    today = now.astimezone(timezone.utc).date()
+    month_start = today.replace(day=1)
     result = {'status':'unavailable','reason':'provider_not_connected','observed_at':None,
-              'month_utc':now.astimezone(timezone.utc).strftime('%Y-%m'),
+              'month_utc':today.strftime('%Y-%m'),
               'coverage':'returned_rows_only','usage_usd':None,'requests':None,
               'first_returned_day':None,'last_returned_day':None}
     if snapshot is None:
@@ -119,14 +121,18 @@ def project_openrouter(snapshot: Mapping[str, Any] | None, *, now: datetime) -> 
         activity = snapshot['activity']
         if activity.get('source') != 'openrouter.activity' or activity.get('coverage') != 'last_30_completed_utc_days':
             raise ValueError('unsupported provider scope')
+        observed_day = observed.astimezone(timezone.utc).date()
+        coverage_start = observed_day - timedelta(days=30)
+        if month_start < today and (month_start < coverage_start or observed_day < today):
+            return {**result,'reason':'provider_month_coverage_incomplete'}
         rows = activity['by_day']
         if not isinstance(rows,list):
             raise ValueError('invalid daily rows')
         seen, selected = set(), []
         for row in rows:
             day = date.fromisoformat(row['date'])
-            if day in seen or day >= now.astimezone(timezone.utc).date():
-                raise ValueError('duplicate or unfinished UTC day')
+            if day in seen or not coverage_start <= day < observed_day:
+                raise ValueError('duplicate or uncovered UTC day')
             seen.add(day)
             _amount(row['usage_usd'])
             if type(row['requests']) is not int or row['requests'] < 0:
@@ -134,7 +140,8 @@ def project_openrouter(snapshot: Mapping[str, Any] | None, *, now: datetime) -> 
             if day.strftime('%Y-%m') == result['month_utc']:
                 selected.append(row)
         if not selected:
-            return {**result,'reason':'no_returned_rows_in_month'}
+            return {**result,'status':'available','reason':'not_a_complete_month_bill',
+                    'usage_usd':'0','requests':0}
         days = sorted(row['date'] for row in selected)
         return {**result,'status':'available','reason':'not_a_complete_month_bill',
                 'usage_usd':format(sum((Decimal(r['usage_usd']) for r in selected),Decimal(0)),'f'),
@@ -262,6 +269,9 @@ def _view(report: dict[str, Any], period: str, dimension: str) -> dict[str, Any]
             if item['counted'] and item['wi'] not in present:
                 by_wi.setdefault(item['wi'], []).append(item)
         view['outcome_only_groups'] = []
+        # Each such WI's own projection; a query without it (older engine) keeps
+        # the view-wide status, which never claims more coverage than the view has.
+        projections = report.get('outcome_only_projections', {})
         for wi, items in sorted(by_wi.items()):
             owners = {i['responsible'] for i in items if i['responsible']}
             key = dict.fromkeys(report['query']['group_by'], 'not_applicable')
@@ -271,9 +281,10 @@ def _view(report: dict[str, Any], period: str, dimension: str) -> dict[str, Any]
                     'cash_basis': 'openrouter_standard_token_cash', 'reasons': ['no_usage_observations'], 'unpriced': []}),
                 'usage': {'tokens': {k: {'known': None, 'unknown_event_count': 0} for k in ('uncached_input','cache_read','cache_write','output')},
                           'event_count': 0, 'known_total_tokens': None},
-                'outcomes': {'status': outcomes['status'], 'count': None if outcomes['status'] == 'conflict' else len(items),
-                    'known_count': len(items), 'refs': [i['outcome_ref'] for i in items],
-                    'metric_scope': 'wi_reference_not_runtime_allocation'}})
+                'outcomes': outcome_references(projections[wi]) if wi in projections else
+                    {'status': outcomes['status'], 'count': None if outcomes['status'] == 'conflict' else len(items),
+                     'known_count': len(items), 'refs': [i['outcome_ref'] for i in items],
+                     'metric_scope': 'wi_reference_not_runtime_allocation'}})
         agents = {g['key']['agent'] for g in view['groups'] + view['outcome_only_groups']
                   if g['key']['agent'] not in {'unassigned','ambiguous','not_applicable'}}
         agents.update(i['responsible'] for i in outcomes['items'] if i['counted'] and i['responsible']

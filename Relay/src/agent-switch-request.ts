@@ -53,9 +53,10 @@ type Start=(request:AgentSwitchRequest)=>Promise<{retained?:true}|unknown>;
  * `pendingWiSwitch` for this notice); a thrown run keeps it.
  */
 export async function adoptAgentSwitchRequests(input:{dir:string;stateManager:StateManager;
-  runtime:Pick<CommandRuntime,'get'>;start:Start}):Promise<string[]>{
+  runtime:Pick<CommandRuntime,'get'>;start:Start;tenant?:string}):Promise<string[]>{
   const started:string[]=[];
   for(const request of readAgentSwitchRequests(input.dir)){
+    if(input.tenant&&request.tenant!==input.tenant)continue;
     const {tenant}=request;
     const session=input.stateManager.getSession(tenant);
     if(!session||switchInProgress(tenant)||session.pendingWiSwitch)continue;
@@ -74,6 +75,7 @@ export async function adoptAgentSwitchRequests(input:{dir:string;stateManager:St
     }catch(error){
       console.error({ts:new Date().toISOString(),level:'error',msg:'Agent switch request retained',poolKey:tenant,
         code:error instanceof Error?error.message:'agent_switch_unknown'});
+      if(input.tenant)throw error;
     }
   }
   return started;

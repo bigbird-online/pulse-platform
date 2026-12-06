@@ -45,10 +45,10 @@ async function start(extra: Partial<RelayHttpServerDeps>): Promise<string> {
   return `http://127.0.0.1:${handle.port}/internal/jobs/run`;
 }
 
-function residentScheduler(admit = () => true): Scheduler {
+function residentScheduler(admit = () => true, jobs: object[] = [JOB], reconcileMissedRuns = false): Scheduler {
   const dir = tempDir();
   const cronPath = join(dir, 'cron-jobs.json');
-  writeFileSync(cronPath, JSON.stringify({ version: 2, jobs: [JOB] }));
+  writeFileSync(cronPath, JSON.stringify({ version: 2, jobs }));
   process.env['CRON_JOBS_STATE_PATH'] = join(dir, 'cron-jobs-state.json');
   // The batch runtime reads a Codex model catalog before it spawns.
   process.env['PULSE_CODEX_MODELS_CACHE_PATH'] = join(dir, 'models_cache.json');
@@ -59,7 +59,7 @@ function residentScheduler(admit = () => true): Scheduler {
     })),
   }));
   scheduler = createScheduler(BOT, cronPath, {
-    registerCronTasks: false, reconcileMissedRuns: false, admitScheduledRun: admit,
+    registerCronTasks: false, reconcileMissedRuns, admitScheduledRun: admit,
   });
   scheduler.start();
   return scheduler;
@@ -127,6 +127,17 @@ describe('Relay HTTP — /internal/jobs/run', () => {
     const url = await start({ scheduler: residentScheduler(() => false) });
     const held = await post(url, { jobId: 'daily' });
     expect([held.status, (await held.json()).error]).toEqual([503, 'maintenance_hold']);
+    expect(scheduler!.getRunningJobIds()).toEqual([]);
+    expect(vi.mocked(spawn)).not.toHaveBeenCalled();
+  });
+
+  it('on the real scheduler, a one-time job is refused with 409 one_time_job and nothing starts', async () => {
+    const { spawn } = await import('node:child_process');
+    vi.mocked(spawn).mockReset();
+    const once = { ...JOB, id: 'remind', schedule: { at: '2099-01-01T00:00:00.000Z', tz: 'Asia/Shanghai' } };
+    const url = await start({ scheduler: residentScheduler(() => true, [once], true) });
+    const refused = await post(url, { jobId: 'remind' });
+    expect([refused.status, (await refused.json()).error]).toEqual([409, 'one_time_job']);
     expect(scheduler!.getRunningJobIds()).toEqual([]);
     expect(vi.mocked(spawn)).not.toHaveBeenCalled();
   });

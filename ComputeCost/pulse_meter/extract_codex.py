@@ -10,13 +10,13 @@ from pulse_compute_cost.receipts import reference
 
 from . import turns
 from .extract_cc import count
-from .store import utc_text
+from .extract_subcalls import Subcalls
+from .store import claim_wi, utc_text
 
 KEYS = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens")
 ZERO = [0, 0, 0, 0]
 MCP_DECLARE = re.compile(
     r'\s*text\(\s*await\s+tools\.mcp__pulse_request_purpose__declare_session_wi\(\s*\{\s*"?wi"?\s*:\s*"([^"]+)"\s*\}\s*\)\s*\)\s*;')
-TARGET = re.compile(r"--target\s+(\S+)")
 SESSION_SUFFIX = re.compile(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$")
 
 
@@ -35,40 +35,135 @@ def session_suffix(path: Path) -> str | None:
     return match[1] if match else None
 
 
-def _declaration(payload: dict[str, Any]) -> str | None:
-    """首条语句即声明的 exec，或直接的 MCP 调用；返回声明的 WI。"""
+def _declaration(payload: dict[str, Any]) -> tuple[str, str] | None:
+    """首条语句即声明的 exec，或直接的 MCP 调用；返回 (声明的原样 WI, 方式 'mcp' 或 'command')。"""
     kind, name = payload.get("type"), payload.get("name")
     if kind == "custom_tool_call" and name == "exec" and isinstance(payload.get("input"), str):
-        script = payload["input"]
-        match = MCP_DECLARE.match(script)
+        match = MCP_DECLARE.match(payload["input"])
         if match:
-            return match[1]
-        from pulse_compute_cost.native_request_purpose import _leading_declaration_command
+            return match[1], "mcp"
+        from pulse_compute_cost.native_request_purpose import _declaration_command, _leading_declaration_command
         command = _leading_declaration_command(payload)
-        target = TARGET.search(command) if command else None
-        return target[1] if target else None
+        fields = _declaration_command(command) if command else None
+        return (fields["purpose"], "command") if fields else None
     if kind == "function_call" and isinstance(name, str) and name.endswith("declare_session_wi"):
         try:
             arguments = json.loads(payload.get("arguments") or "{}")
         except ValueError:
             return None
         wi = arguments.get("wi") if isinstance(arguments, dict) else None
-        return wi if isinstance(wi, str) else None
+        return (wi, "mcp") if isinstance(wi, str) else None
     return None
 
 
-def _output_text(output: object) -> str:
+def _texts(output: object) -> list[str]:
     if isinstance(output, str):
-        return output
+        return [output]
     if isinstance(output, list):
-        return "\n".join(b.get("text", "") for b in output if isinstance(b, dict) and isinstance(b.get("text"), str))
-    return json.dumps(output) if output is not None else ""
+        return [b["text"] for b in output if isinstance(b, dict) and isinstance(b.get("text"), str)]
+    return []
 
 
-def _accepted(text: str) -> bool:
-    if "codex_session_wi/v1" in text:
-        return True
-    return re.search(r'"exit_code"\s*:\s*0\b', text) is not None and "Error" not in text[:200]
+TRANSPORT = "codex_session_wi/v1"
+# 输出过长时 Codex 在打印值前加的提示行，打印值从其后的空行之后开始
+TRUNCATION = re.compile(r"Warning: truncated output \(original token count: \d+\)\nTotal output lines: \d+\n\n")
+
+
+def _without_truncation_notice(text: str) -> str:
+    match = TRUNCATION.match(text)
+    return text[match.end():] if match else text
+
+
+def _mcp_result(value: object) -> dict[str, Any] | None:
+    """打印出的 MCP 结果对象：直接的，或包在 {"status": "fulfilled", "value": …} 里的；
+    直接调用工具时输出只有确认本身（schema 为 codex_session_wi/v1）。"""
+    if isinstance(value, dict) and value.get("schema") == TRANSPORT:
+        return {"structuredContent": value}
+    if isinstance(value, dict) and "structuredContent" not in value and isinstance(value.get("value"), dict):
+        value = value["value"]
+    return value if isinstance(value, dict) and ("structuredContent" in value or "isError" in value) else None
+
+
+RECEIPT_KEYS = {"chunk_id", "exit_code", "output", "wall_time_seconds"}
+
+
+def _text_block(block: object) -> str | None:
+    """原生输出块：恰好 type、text 两个键，type 为 input_text 或 text。"""
+    if (isinstance(block, dict) and set(block) == {"type", "text"} and block["type"] in ("input_text", "text")
+            and isinstance(block["text"], str)):
+        return block["text"]
+    return None
+
+
+def _command_result(wi: str, output: object) -> bool | None:
+    """命令声明的结果在固定首槽：输出列表第 1 块是原生框架文字，第 2 块是首条命令的完成回执。
+
+    布局与 native_request_purpose._leading_exec_texts 相同：两块都须是原生文字块；框架块不能是
+    JSON 值（打印出的 JSON 不是框架）；回执去掉 Codex 截断提示后须是完整的完成回执封装
+    （chunk_id 非空、exit_code 整数、output 文字、wall_time_seconds 数值，另只许 original_token_count）。
+    回执可读时：退出码 0 且打印的声明确认里 purpose 与声明相同为接受，否则为拒绝；
+    布局或封装不符（未知布局）时返回 None，声明保持未确认。
+    """
+    from pulse_compute_cost.native_request_purpose import DECLARATION_SCHEMA, MAX_BYTES
+    if not isinstance(output, list) or len(output) < 2:
+        return None
+    frame, first = _text_block(output[0]), _text_block(output[1])
+    if frame is None or first is None:
+        return None
+    try:
+        json.loads(frame)
+    except ValueError:
+        pass
+    else:
+        return None
+    first = _without_truncation_notice(first)
+    if len(first) > MAX_BYTES:
+        return None
+    try:
+        result = json.loads(first)
+    except ValueError:
+        return None
+    if (not isinstance(result, dict) or not RECEIPT_KEYS <= set(result) <= RECEIPT_KEYS | {"original_token_count"}
+            or not isinstance(result["chunk_id"], str) or not result["chunk_id"]
+            or type(result["exit_code"]) is not int or not isinstance(result["output"], str)
+            or type(result["wall_time_seconds"]) not in (int, float)):
+        return None
+    if result["exit_code"] != 0:
+        return False
+    for line in _without_truncation_notice(result["output"]).splitlines():
+        try:
+            value = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(value, dict) and value.get("schema") == DECLARATION_SCHEMA and value.get("purpose") == wi:
+            return True
+    return False
+
+
+def _accepted(how: str, wi: str, output: object) -> bool | None:
+    """声明是否被登记服务接受：只看声明调用自己的结果，不看同一脚本里其后命令的退出码。
+
+    MCP：声明是脚本首条语句，第一个 MCP 结果即它的结果；须非错误、schema 为 codex_session_wi/v1、
+    wi 与声明逐字相同（服务拒绝时返回 isError 与 explicit_wi_required 等原因）。
+    命令：见 _command_result；首槽读不懂时返回 None（未确认）。
+    """
+    if how == "command":
+        return _command_result(wi, output)
+    for text in _texts(output):
+        text = _without_truncation_notice(text)
+        for piece in (text, *text.splitlines()):
+            try:
+                result = _mcp_result(json.loads(piece))
+            except ValueError:
+                continue
+            if result is not None:
+                break
+        else:
+            continue
+        content = result.get("structuredContent")
+        return (result.get("isError") is not True and isinstance(content, dict)
+                and content.get("schema") == TRANSPORT and content.get("wi") == wi)
+    return False
 
 
 # 回合首条用户消息之前 Codex 注入的上下文，不是请求本身
@@ -124,10 +219,14 @@ def root_session(ctx, parent: str) -> str:
 
 
 class Extractor:
-    PARSER_VERSION = 3
+    # 4：声明是否被接受只看声明自己的结果（此前同一脚本里其后命令退出码 0 也算接受）；WI 规范写法
+    # 5：重读转写，补齐工具结果里的子会话证据
+    # 8：重读转写，补认 codex 启动前的 stdin 提示行
+    PARSER_VERSION = 8
 
     def __init__(self, ctx, state: dict[str, Any]):
         self.ctx = ctx
+        self.subcalls = Subcalls(ctx, state.get("subcalls", {}))
         self.session: str | None = state.get("session")
         self.parent: str | None = state.get("parent")
         self.cwd = state.get("cwd")
@@ -142,12 +241,13 @@ class Extractor:
     def state(self) -> dict[str, Any]:
         return {"session": self.session, "parent": self.parent, "cwd": self.cwd, "model": self.model,
                 "turn": self.turn, "base": self.base, "copy": self.copy, "pending": self.pending,
-                "root": self.root, "origin": self.origin}
+                "root": self.root, "origin": self.origin, "subcalls": self.subcalls.pending}
 
     def wants(self, line: bytes) -> bool:
         return ((self.origin is not None and b'"user"' in line) or b'"session_meta"' in line or b'"turn_context"' in line
                 or b'"token_count"' in line or b'"task_started"' in line or b"declare" in line
-                or (bool(self.pending) and b"_output" in line))
+                or ((b"codex" in line or b"write_stdin" in line) and (b'"function_call"' in line or b'"custom_tool_call"' in line))
+                or ((self.pending or self.subcalls.codex_tools.calls) and b"_output" in line))
 
     # 分叉拷贝段：子会话自己的 session_meta 之后紧跟父会话的 session_meta 与（压缩过的）历史。
     # 实测（11 月 3 个分叉文件）拷贝段的时间戳与序号被改写、内容被压缩，逐行哈希比对
@@ -220,7 +320,7 @@ class Extractor:
         if kind == "event_msg" and payload.get("type") == "token_count":
             return self._usage(row, payload, bool(self.copy))
         if kind == "response_item" and not self.copy:
-            return self._claims(row, payload)
+            return self._claims(row, payload) + self.subcalls.codex(row, payload, self._own())
         return []
 
     def _own(self) -> str:
@@ -281,17 +381,20 @@ class Extractor:
         call = payload.get("call_id")
         if payload.get("type") in ("custom_tool_call_output", "function_call_output") and call in self.pending:
             claim = self.pending.pop(call)
-            claim["status"] = "accepted" if _accepted(_output_text(payload.get("output"))) else "rejected"
+            how, declared = claim.pop("how", "mcp"), claim.pop("declared", claim["wi"])
+            verdict = _accepted(how, declared, payload.get("output"))
+            claim["status"] = "pending" if verdict is None else "accepted" if verdict else "rejected"
             return [("wi_claims", claim)]
-        wi = _declaration(payload)
-        if wi is None or not isinstance(call, str):
+        declaration = _declaration(payload)
+        if declaration is None or not isinstance(call, str):
             return []
+        declared, how = declaration
         session = self._session()
         # 子代理线程自己的声明只管它自己（scope=subagent），不改写发起回合的归属
         claim = {"node": self.ctx.node, "runtime": "codex", "claim_id": call,
                  "scope": "subagent" if self.root else "turn",
                  "session_ref": reference("native_session", ["codex", session]), "turn_id": self.turn,
-                 "agent_id": self._agent(), "wi": wi, "status": "pending",
+                 "agent_id": self._agent(), "wi": claim_wi(declared), "status": "pending",
                  "occurred_at": utc_text(row.get("timestamp")) or "1970-01-01T00:00:00.000Z"}
-        self.pending[call] = dict(claim)
+        self.pending[call] = dict(claim, how=how, declared=declared)
         return [("wi_claims", claim)]

@@ -53,6 +53,8 @@ MERGE_KIND = "merge_pull_request"
 DISPATCH_KIND = "pr_review_dispatch"
 PASS_SCORE = 85
 MAX_ROUNDS = 3
+# From the second reviewed round, a score below this closes the PR instead of fixing it.
+CLOSE_SCORE = 60
 REVIEW_PROFILE = "review"
 REVIEW_EFFORTS = frozenset({"high", "xhigh", "max"})
 # The reviewer runs on the runtime of the other model family.
@@ -184,6 +186,17 @@ def head_authors(
             for owner in dict.fromkeys(owner for owner, _ in evidence)]
 
 
+def closing_review(pr: Json) -> Json | None:
+    """The first review of round two or later scored below CLOSE_SCORE: the PR is closed."""
+    return next((r["review"] for r in pr["rounds"] if r["review"] is not None
+                 and r["review"]["round"] >= 2 and r["review"]["score"] < CLOSE_SCORE), None)
+
+
+def closed(review: Json) -> str:
+    return (f"Round {review['round']} scored {review['score']}, below {CLOSE_SCORE}: "
+            "close the pull request and withdraw its registration")
+
+
 def reviewed_rounds(pr: Json) -> int:
     # A review carried over to a resubmitted identical head is not a new round.
     return sum(1 for r in pr["rounds"] if r["review"] is not None and not r["review"].get("reused_from"))
@@ -308,6 +321,19 @@ def merge_block(state: Json, item: Json) -> Json | None:
     return None
 
 
+def merged_outside(state: Json, item: Json) -> bool:
+    """Merged by hand after registration: terminal only with proof that the reviewed head
+    landed in main (target main, merge commit on main). Older observations without
+    that evidence stay merge_failed."""
+    observed = last_observation(state, item) or {}
+    return (merge_status(state, item) == "observed_failure"
+            and observed.get("reason") == "merged_outside_kernel"
+            and observed.get("observed_head") == item["head_sha"]
+            and observed.get("base") == "main" == observed.get("target_base")
+            and isinstance(observed.get("merge_commit"), str)
+            and observed.get("merge_commit_on_base") is True)
+
+
 def status(state: Json, pr: Json) -> str:
     if pr.get("withdrawn"):
         return "withdrawn"
@@ -315,12 +341,18 @@ def status(state: Json, pr: Json) -> str:
     merge = merge_status(state, item)
     if merge == "observed_success":
         return "merged"
+    if merge in {"attempt_started", "unknown"}:
+        return "merge_pending"  # An open attempt is still read back.
+    if closing_review(pr) is not None and not merged_outside(state, item):
+        # Closed for a low score: even a round registered after it (by an older
+        # kernel) is not reviewed, merged or confirmed.
+        return "changes_requested"
     if merge == "observed_failure" and (last_observation(state, item) or {}).get(
         "reason"
     ) == "checks_failed":
         return "checks_failed"
     if merge == "observed_failure":
-        return "merge_failed"
+        return "merged_outside_kernel" if merged_outside(state, item) else "merge_failed"
     if merge == "cancelled":
         return "cancelled"
     if merge is not None:
@@ -376,6 +408,8 @@ def decide(
     if type(override) is not bool:
         raise Rejected("invalid_input", "override_checks must be true or false")
     pr, item = find(state, data["candidate_id"])
+    if (low := closing_review(pr)) is not None:
+        raise Rejected("domain_conflict", closed(low))
     current = item is pr["rounds"][-1] and not pr.get("withdrawn")
     unconfirmed = status(state, pr) == "human_confirmation_required" and item["confirmation"] is None
     try:
@@ -714,6 +748,8 @@ def submit(
             raise Rejected("domain_conflict", "This pull request is already merged")
         if merge in {"attempt_started", "unknown"}:
             raise Rejected("domain_conflict", "Read back the merge attempt before a new round")
+        if (low := closing_review(pr)) is not None:
+            raise Rejected("domain_conflict", closed(low))
         reviewed = reviewed_rounds(pr)
         if last["head_sha"] == head and merge != "observed_failure" and not pr.get("withdrawn"):
             raise Rejected("domain_conflict", "A new round requires a new head commit")
@@ -817,6 +853,8 @@ def review(
         raise Rejected("invalid_input", "Review reason exceeds its bound")
     if pr.get("withdrawn"):
         raise Rejected("domain_conflict", "This pull request was withdrawn from this WI")
+    if (low := closing_review(pr)) is not None:
+        raise Rejected("domain_conflict", closed(low))
     if item is not pr["rounds"][-1] or item["review"] is not None or not item["review_request"]:
         raise Rejected("domain_conflict", "Only the current unreviewed round can be reviewed")
     if context.actor != item["author"]["actor"]:
@@ -871,7 +909,8 @@ def review(
         events.append(event("EffectCancelled", effect_id=item["review_dispatch"],
                             reason="pull_request_reviewed"))
     following = (
-        "merge" if passed else "human_confirmation" if number >= MAX_ROUNDS else "revise"
+        "merge" if passed else "close" if number >= 2 and score < CLOSE_SCORE
+        else "human_confirmation" if number >= MAX_ROUNDS else "revise"
     )
     return Decision(
         events,
@@ -887,6 +926,7 @@ def receive(state: Json, data: Json, context: HostContext, wi: str, at: str) -> 
     if (
         effect is None
         or pr.get("withdrawn")
+        or closing_review(pr) is not None
         or item is not pr["rounds"][-1]
         or item["review"] is not None
         or effect["status"] not in {"attempt_started", "unknown"}
@@ -924,6 +964,8 @@ def receive(state: Json, data: Json, context: HostContext, wi: str, at: str) -> 
 
 def can_begin(state: Json, effect: Json) -> None:
     pr, item = find(state, effect["candidate_id"])
+    if (low := closing_review(pr)) is not None:
+        raise Rejected("domain_conflict", closed(low))
     if effect["effect_kind"] == DISPATCH_KIND:
         if (
             state["status"] != "active"
@@ -946,8 +988,8 @@ def can_begin(state: Json, effect: Json) -> None:
 def startable(state: Json, effect: Json) -> bool:
     """Whether `can_begin` admits a new attempt of this merge or review request now.
 
-    A WI no longer active or completed, a withdrawn PR or a superseded round
-    refuses every new attempt for good; an open attempt is still read back."""
+    A WI no longer active or completed, a withdrawn PR, a PR closed for a low score
+    or a superseded round refuses every new attempt for good; an open attempt is still read back."""
     try:
         can_begin(state, effect)
     except Rejected:
@@ -1098,6 +1140,39 @@ def dispatch_view(state: Json, item: Json) -> Json | None:
     }
 
 
+def holder_step(pr: Json, item: Json, value: str) -> Json | None:
+    """The holder's next step on a PR whose latest round needs a fix or a confirmation.
+
+    Any review of round two or later scored below CLOSE_SCORE closes the PR, whatever
+    head follows; a head fixed after three rounds is confirmed by a standing merge
+    authority, else by the human, in the holding session. Whether the Agent holds a
+    grant is read only at confirmation."""
+    low = closing_review(pr)
+    if value in {"changes_requested", "human_confirmation_required"} and low is not None:
+        return {
+            "intent": "withdraw_pull_request",
+            "reason": "pull_request_below_close_score",
+            "repository": pr["repository"],
+            "number": pr["number"],
+            "agent_action": closed(low),
+        }
+    if value == "changes_requested":
+        return {"intent": "submit_pull_request", "reason": "pull_request_changes_requested",
+                "agent_action": "Revise the pull request per the review and register the new head"}
+    if value == "human_confirmation_required":
+        ask = "the review outcome and ask them to confirm in the holding session"
+        return {
+            "intent": "confirm_pull_request_merge",
+            "reason": "pull_request_human_confirmation_required",
+            "agent_action": "If your Agent holds a standing merge authority, the holding session "
+                            "confirms this head fixed after three reviewed rounds without "
+                            "human_input_ref; otherwise tell the human " + ask
+                            if item.get("review_block") == "three_rounds"
+                            else "Tell the human " + ask,
+        }
+    return None
+
+
 def next_action(state: Json, context: HostContext) -> Json | None:
     """What the WI waits on from this Agent's sessions for its pull requests."""
     if state["status"] != "active":
@@ -1142,19 +1217,13 @@ def next_action(state: Json, context: HostContext) -> Json | None:
                 "failed_checks_omitted": merge_blocked["failed_checks_omitted"],
                 "agent_action": merge_blocked["agent_action"],
             }
-        if value in {"changes_requested", "merge_failed"}:
+        if value == "merge_failed":
             return {
                 "intent": "submit_pull_request",
                 "reason": "pull_request_" + value,
                 "candidate_id": item["candidate_id"],
             }
-        if value == "human_confirmation_required":
-            return {
-                "intent": "confirm_pull_request_merge",
-                "reason": "pull_request_human_confirmation_required",
-                "candidate_id": item["candidate_id"],
-                **({"agent_action": "A standing merge authority of your Agent confirms this "
-                    "fixed head without human_input_ref; otherwise ask the human"}
-                   if item.get("review_block") == "three_rounds" else {}),
-            }
+        step = holder_step(pr, item, value)
+        if step is not None:
+            return {**step, "candidate_id": item["candidate_id"]}
     return None

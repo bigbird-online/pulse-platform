@@ -58,13 +58,22 @@ def usage_evidence_sha256(cohort: Mapping[str, Any]) -> str:
 
 _CLAUDE_SUFFIX_RE = re.compile(r"(?:-\d{8})?(?:\[[0-9a-z]+\])?$")
 _CLAUDE_VERSION_RE = re.compile(r"(?<=-)(\d{1,2})-(\d{1,2})(?=-|$)")
+# Antigravity (agy) names each thinking level of one model family as a model id
+# with a level suffix (Relay/src/agy-models.ts: gemini-4-neon-high,
+# claude-opus-5-5-high, gpt-oss-120b-medium). The levels are one model at one
+# price; no catalog id ends in these four levels ("-max" does, e.g.
+# gpt-5.1-codex-max, and is not one of them).
+_AGY_LEVEL_RE = re.compile(r"-(?:low|medium|high|xhigh)$")
 
 
 def _or_model_id(model: str) -> str:
     if "/" in model:
         return model
+    model = _AGY_LEVEL_RE.sub("", model, count=1)
     if model.startswith(("gpt-", "o1", "o3", "o4")):
         return f"openai/{model}"
+    if model.startswith("gemini-"):
+        return f"google/{model}"
     if model.startswith("claude-"):
         # Anthropic API ids (Claude Code transcripts, CC SDK results) spell
         # versions with hyphens and may carry a snapshot date or a context

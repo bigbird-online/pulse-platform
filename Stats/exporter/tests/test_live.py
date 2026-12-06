@@ -1316,6 +1316,42 @@ class CCQuotaDocumentTests(unittest.TestCase):
             self.assertEqual(cc_quota.load_quota(path, NOW), (None, "quota_source_unavailable"))
 
 
+class CodexQuotaFileMetricTests(unittest.TestCase):
+    """The snapshot carries both Codex windows from the publisher's account reading."""
+
+    def _render(self, directory, document):
+        from dataclasses import replace
+        fixture = LiveFixture(pathlib.Path(directory))
+        path = fixture.root / "codex-quota-v1.json"
+        path.write_text(json.dumps(document), encoding="utf-8")
+        path.chmod(0o600)
+        fixture.paths = replace(fixture.paths, codex_quota=path)
+        rendered = fixture.service(FakeRunner(ack=ack_result(), systemd=systemd_result())).render_json()
+        return {item["id"]: item for item in json.loads(rendered)["metrics"]}
+
+    def test_five_hour_window_is_published_beside_the_weekly_one(self) -> None:
+        week = {"used_percent": 100, "window_minutes": 10080, "resets_at": int((NOW + timedelta(days=2)).timestamp())}
+        five = {"used_percent": 12, "window_minutes": 300, "resets_at": int((NOW + timedelta(hours=2)).timestamp())}
+        document = {"schema": "pulse.stats.codex_quota/v1", "status": "available", "limit_id": "codex",
+                    "account_ref": "a" * 64, "plan_type": "plus", "observed_at": NOW.isoformat(),
+                    "windows": [five, week], "weekly": week}
+        with tempfile.TemporaryDirectory() as directory:
+            metrics = self._render(directory, document)
+        self.assertEqual(metrics["relay.codex.used_percent"]["value"], 100)
+        metric = metrics["relay.codex.5h_used_percent"]
+        self.assertEqual((metric["status"], metric["value"], metric["window"]), ("available", 12, "5h"))
+        # The 5-hour reset time is published with the reading, so readers can drop it once it passes.
+        self.assertEqual(metrics["relay.codex.5h_resets_at"]["value"], five["resets_at"])
+        # Weekly current but no 5-hour window: the 5-hour figure and its reset are unknown, never 0.
+        with tempfile.TemporaryDirectory() as directory:
+            metrics = self._render(directory, dict(document, windows=[week]))
+        self.assertEqual(metrics["relay.codex.used_percent"]["value"], 100)
+        for metric_id in ("relay.codex.5h_used_percent", "relay.codex.5h_resets_at"):
+            metric = metrics[metric_id]
+            self.assertEqual((metric["status"], metric["value"], metric["reason"]),
+                             ("unknown", None, "five_hour_window_unavailable"), metric_id)
+
+
 class CCQuotaFileMetricTests(unittest.TestCase):
     """The snapshot reads Relay's CC publication; the header probe is never called."""
 
@@ -1345,6 +1381,7 @@ class CCQuotaFileMetricTests(unittest.TestCase):
             self.assertEqual(weekly["observed_at"], observed.isoformat())
             self.assertEqual(metrics["relay.cc.resets_at"]["value"], int((NOW + timedelta(days=3)).timestamp()))
             self.assertEqual(metrics["relay.cc.5h_used_percent"]["value"], 46.0)
+            self.assertEqual(metrics["relay.cc.5h_resets_at"]["value"], int((NOW + timedelta(hours=2)).timestamp()))
         # A five-hour reading from before its current window is withheld.
         with tempfile.TemporaryDirectory() as directory:
             metrics = self._render(LiveFixture(pathlib.Path(directory)),
@@ -1362,7 +1399,8 @@ class CCQuotaFileMetricTests(unittest.TestCase):
         ):
             with self.subTest(name), tempfile.TemporaryDirectory() as directory:
                 metrics = self._render(LiveFixture(pathlib.Path(directory)), document)
-                for metric_id in ("relay.cc.used_percent", "relay.cc.resets_at", "relay.cc.5h_used_percent"):
+                for metric_id in ("relay.cc.used_percent", "relay.cc.resets_at", "relay.cc.5h_used_percent",
+                                  "relay.cc.5h_resets_at"):
                     self.assertEqual(metrics[metric_id]["status"], "unknown", metric_id)
                     self.assertIsNone(metrics[metric_id]["value"], metric_id)
                     self.assertEqual(metrics[metric_id]["reason"], reason, metric_id)

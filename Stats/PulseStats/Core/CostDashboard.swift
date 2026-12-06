@@ -101,7 +101,7 @@ struct CostDashboard: Codable, Equatable, Sendable {
         formatter.locale = Locale(identifier: "en_US_POSIX"); formatter.timeZone = calendar.timeZone
         formatter.dateFormat = "yyyy-MM-dd"
         guard view.query.fromDate == formatter.string(from: start), view.query.toDate == formatter.string(from: end) else { return nil }
-        return view.naming(workItems ?? [])
+        return view.naming(workItems ?? [], collectionBacklog: collectionBacklog)
     }
 
     private func matchesTenantDimensions(period: CostPeriod) -> Bool {
@@ -272,12 +272,6 @@ enum CostDimension: String, CaseIterable, Identifiable {
     }
 }
 
-enum CostTab: String, CaseIterable, Identifiable {
-    case collaboration, procurement
-    var id: String { rawValue }
-    var title: String { self == .collaboration ? "协作成本" : "采购费用" }
-}
-
 struct CostQueryView: Codable, Equatable, Sendable {
     let period: String
     let dimension: String
@@ -304,12 +298,28 @@ struct CostQueryView: Codable, Equatable, Sendable {
     var total: CostAdjustedTotal? = nil
     var adjustmentOnlyGroups: [CostQueryGroup]? = nil
     var closedWeek: CostClosedWeek? = nil
+    /// The publication's collection backlog, attached by `naming`; never part of a published view.
+    /// While present every amount in the view is only the collected part.
+    var collectionBacklog: CollectionBacklog? = nil
     var validStages: CostStageProjection? {
         guard let stages, stages.isValid(in: query, recordedAt: recordedAt) else { return nil }
         return stages
     }
-    var populationScopeText: String {
-        populationScope == "all_registered_tenants" ? "全平台 · 已登记活动" : populationScope == "filtered_activity" ? "筛选后的已登记活动" : "已登记活动 · 租户未标注"
+    /// The period as people count days: both ends included. The publisher ends every period
+    /// the day after its publication day (half-open), so the last day is the query's end minus one;
+    /// the ledger's entry time is not the period's end.
+    /// 今日 "11-27"; 本周 "11-23 — 11-27"; 本月 "11-01 — 11-27".
+    var periodText: String {
+        let parse = DateFormatter(); parse.locale = Locale(identifier: "en_US_POSIX")
+        parse.timeZone = TimeZone(identifier: query.timezone); parse.dateFormat = "yyyy-MM-dd"
+        guard let from = parse.date(from: query.fromDate), let to = parse.date(from: query.toDate) else {
+            return query.fromDate + " — " + query.toDate
+        }
+        var calendar = Calendar(identifier: .gregorian); calendar.timeZone = parse.timeZone
+        let end = max(from, calendar.date(byAdding: .day, value: -1, to: to) ?? to)
+        let show = DateFormatter(); show.locale = parse.locale; show.timeZone = parse.timeZone; show.dateFormat = "MM-dd"
+        let (a, b) = (show.string(from: from), show.string(from: end))
+        return a == b ? a : a + " — " + b
     }
 
     var validOutcomes: WIOutcomeResult? {
@@ -354,35 +364,54 @@ struct CostQueryView: Codable, Equatable, Sendable {
         }
     }
     /// The same rows, each carrying the published name of the WI it names
-    /// and that WI's merged PRs in this period.
-    func naming(_ items: [CostWorkItem]) -> CostQueryView {
+    /// and that WI's merged PRs in this period. Under a collection backlog the WI's PR cost
+    /// and its family total with children read as the collected part, like the view total.
+    func naming(_ items: [CostWorkItem], collectionBacklog: CollectionBacklog? = nil) -> CostQueryView {
         let byID = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let pullRequests = validPullRequests
-        let families = Dictionary((workItemFamilies ?? []).filter(\.isValid).map { ($0.wi, $0) },
-                                  uniquingKeysWith: { first, _ in first })
+        let collected = collectionBacklog == nil
+        let families = Dictionary((workItemFamilies ?? []).filter(\.isValid).map { family -> (String, CostWorkItemFamily) in
+            var copy = family; copy.collected = collected; return (family.wi, copy)
+        }, uniquingKeysWith: { first, _ in first })
         func named(_ row: CostQueryGroup) -> CostQueryGroup {
             var copy = row; copy.workItem = row.key["wi"].flatMap { byID[$0] }
             copy.parentWorkItem = copy.workItem?.parent.flatMap { byID[$0] }
-            copy.pullRequests = row.key["wi"].flatMap { pullRequests?.summary(for: $0) }
+            copy.pullRequests = row.key["wi"].flatMap { pullRequests?.summary(for: $0) }.map { prs in
+                var item = prs.item; item?.collected = collected
+                return CostRowPullRequests(count: prs.count, item: item)
+            }
             copy.family = row.key["wi"].flatMap { families[$0] }
             return copy
         }
         var copy = self
+        copy.collectionBacklog = collectionBacklog
         copy.groups = groups.map(named)
         copy.outcomeOnlyGroups = outcomeOnlyGroups?.map(named)
         copy.pullRequestOnlyGroups = pullRequestOnlyGroups?.map(named)
         return copy
     }
     var presentationRows: [CostQueryGroup] {
-        var rows: [CostQueryGroup]
-        if validOutcomes == nil {
-            rows = groups.map { row in var copy = row; copy.outcomes = nil; return copy }
-        } else {
-            rows = groups + (outcomeOnlyGroups ?? []).filter {
-                $0.usage?.eventCount == 0 && ($0.outcomes?.knownCount ?? 0) > 0 && $0.cost.amount == nil
-            }
+        let prs = validPullRequests
+        // A row without usage this period stays when it shows an accepted outcome or a
+        // verified merged PR. The publisher gives such a WI no PR-only row of its own.
+        func showsOutput(_ row: CostQueryGroup) -> Bool {
+            guard row.usage?.eventCount == 0, row.cost.amount == nil else { return false }
+            let merged = row.key["wi"].flatMap { prs?.summary(for: $0).count } ?? 0
+            return (row.outcomes?.knownCount ?? 0) > 0 || merged > 0
         }
-        guard validPullRequests != nil else { return rows }
+        var rows: [CostQueryGroup]
+        if let outcomes = validOutcomes {
+            // Only accepted Outcomes are output; submitted, rejected and the like stay in the list.
+            let accepted = Set(outcomes.items.filter(\.isAccepted).map(\.outcomeRef))
+            func acceptedOnly(_ row: CostQueryGroup) -> CostQueryGroup {
+                var copy = row; copy.outcomes = row.outcomes?.restricted(to: accepted); return copy
+            }
+            rows = groups.map(acceptedOnly) + (outcomeOnlyGroups ?? []).map(acceptedOnly).filter(showsOutput)
+        } else {
+            func withoutOutcomes(_ row: CostQueryGroup) -> CostQueryGroup { var copy = row; copy.outcomes = nil; return copy }
+            rows = groups.map(withoutOutcomes) + (outcomeOnlyGroups ?? []).map(withoutOutcomes).filter(showsOutput)
+        }
+        guard prs != nil else { return rows }
         let shown = Set(rows.compactMap { $0.key["wi"] })
         return rows + (pullRequestOnlyGroups ?? []).filter {
             $0.usage?.eventCount == 0 && ($0.outputCount ?? 0) > 0 && $0.cost.amount == nil
@@ -441,6 +470,32 @@ struct CostQueryView: Codable, Equatable, Sendable {
     /// Unpriced own usage still shows the priced entries; an unreadable total leaves the own amount.
     var adjustedTotalAmount: Decimal? { publishedAdjustedTotal ?? totalCostAmount }
     /// Beside the headline amount: the entries in it and what it does not cover.
+    /// 总成本 subtitle: the price basis always, then the adjustment and retained-data notes when present.
+    /// The one name of the amount's price basis, on the 总成本 tile and the full window's total line alike.
+    static let priceBasis = "按 API 报价折算"
+    static func totalCostNote(completeness: String? = nil, adjustment: String?, retained: String?) -> String {
+        ([priceBasis] + [completeness, adjustment, retained].compactMap { $0 }).joined(separator: " · ")
+    }
+    /// Beside a total that is not the complete amount: the same words as the full window.
+    var totalCompletenessText: String? {
+        guard summary.cost.amountIsIncomplete, totalCostAmount != nil else { return nil }
+        return summary.cost.anomalyReasons.contains { !QueryMachineCost.attributionReasons.contains($0) }
+            ? "已计价部分" : "完整性未证明"
+    }
+
+    /// Beside a row's amount while the publication has a collection backlog.
+    static let uncollectedRowText = "数据未收齐：金额为已收部分"
+    /// The full window's total line. While the publication has a collection backlog the whole
+    /// table is incomplete, whatever the amount's own reasons say.
+    func totalLine(collectionBacklog: CollectionBacklog?) -> String {
+        if collectionBacklog != nil { return "未收齐 · 已收部分 \(StatsFormat.usdDecimal(adjustedTotalAmount))" }
+        if totalCompletenessText == "已计价部分" {
+            return "已计价部分 \(StatsFormat.usdDecimal(totalCostAmount)) · 完整成本未知"
+        }
+        return Self.priceBasis + " \(StatsFormat.usdDecimal(totalCostAmount ?? summary.cost.amount))"
+            + (totalCompletenessText.map { " · " + $0 } ?? "")
+    }
+
     var adjustmentNote: String? {
         guard total != nil, let note = adjustments?.noteText else { return nil }
         guard publishedAdjustedTotal != nil else { return "调整未计入：合计无效" }
@@ -448,12 +503,6 @@ struct CostQueryView: Codable, Equatable, Sendable {
         if totalCostAmount == nil { gaps.append("自身用量未计价") }
         if let unpriced = adjustments?.unpricedEntryCount, unpriced > 0 { gaps.append("\(unpriced) 条调整未计价") }
         return gaps.isEmpty ? note : note + "（" + gaps.joined(separator: "，") + "）"
-    }
-    /// Rows needing a correction, and rows whose only reasons are proof gaps.
-    var reasonClassCounts: (anomaly: Int, proofGapOnly: Int) {
-        let rows = presentationRows
-        return (rows.filter { $0.cost.hasAnomaly }.count,
-                rows.filter { !$0.cost.hasAnomaly && !$0.cost.proofGapReasons.isEmpty }.count)
     }
 }
 
@@ -475,7 +524,7 @@ struct CostStageProjection: Codable, Equatable, Sendable {
         case "unsupported_filter": return "该筛选范围尚不支持产出统计"
         default:
             if reason == "stage_projection_failed" { return "产出视图暂不可用，用量仍按已验证事实显示" }
-            return reason == "stage_payload_too_large" ? "产出明细超出展示上限，须按同一查询水位读取" : "尚无可用产出记录，不等于零"
+            return reason == "stage_payload_too_large" ? "产出明细超出展示上限，未列出" : "尚无可用产出记录，不等于零"
         }
     }
 
@@ -683,9 +732,11 @@ struct CostQueryUsage: Codable, Equatable, Sendable {
     var wiUnassignedEventCount: Int? = nil
     var wiUnassignedPricedUsd: String? = nil
     var sourceDetails: [CostSourceDetail]? = nil
-    var sourceDetailsTitle: String {
-        guard let sourceDetails, !sourceDetails.isEmpty else { return "数据源 · 明细未提供" }
-        return "数据源 · \(sourceDetails.count) 项"
+    /// The 数据源 group's title; nil when it would hold nothing (no source detail and no paused
+    /// node), so no group opens onto a lone sentence.
+    func sourceDetailsTitle(pausedPeers: Int = 0) -> String? {
+        if let sourceDetails, !sourceDetails.isEmpty { return "数据源 · \(sourceDetails.count) 项" }
+        return pausedPeers > 0 ? "数据源" : nil
     }
     var conflictedEventCount: Int? = nil
     var timeUnallocatedEventCount: Int? = nil
@@ -804,18 +855,34 @@ struct CostWorkItem: Codable, Equatable, Sendable {
     }
 }
 
-/// How a row's usage got its WI. Keys: declared, holder_supplement,
-/// scheduled_job, classified (reviewed non-WI), undeclared (a human request
-/// that declared no WI), unattributed.
+/// How a row's usage got its WI. Keys: declared, holder_supplement (the session's
+/// own kernel writes), workspace (the WI named by the managed workspace path),
+/// launch (a Relay launch record's WI), scheduled_job, undeclared (a session with
+/// no WI evidence that is not a scheduled job), unattributed. The snapshot's v1 values fold
+/// launch and workspace into `classified`, a launch record on a named WI's row and confirmed
+/// non-WI work elsewhere; the row detail's attribution_sources keeps them apart.
 struct CostAttribution: Codable, Equatable, Sendable {
     let sources: [String: CostAttributionSource]
     var job: CostScheduledJob? = nil
     static let labels: [(key: String, text: String)] = [
-        ("declared", "声明"), ("holder_supplement", "持有补充"), ("exploration", "探索"), ("scheduled_job", "自动任务"),
-        ("classified", "已审非 WI"), ("undeclared", "未声明 WI"), ("unattributed", "未关联")]
-    var summary: String {
-        Self.labels.compactMap { item in sources[item.key].map { "\(item.text) \($0.eventCount) 条" } }
-            .joined(separator: " · ")
+        ("declared", "声明"), ("holder_supplement", "按会话写入归入"), ("workspace", "受管工作区"), ("launch", "按启动记录归入"), ("exploration", "探索"),
+        ("scheduled_job", "定时任务"), ("classified", "确认非 WI"), ("undeclared", "未声明 WI"), ("unattributed", "未关联 WI")]
+    /// The 归属方式 line of a row whose WI value is `wi`. The words follow the row: on a
+    /// named WI's row the legacy collector's `classified` usage got the WI from a Relay launch
+    /// record that names it (execution or scheduled-session receipts), so it reads
+    /// 按启动记录归入, not "确认非 WI" and not a review; on the retired
+    /// 非 WI 工作 (`none`) row a declaration is a declared none (声明非 WI). `omitting` leaves out
+    /// layers the reader already sees elsewhere.
+    func summary(wi: String?, omitting: Set<String> = []) -> String {
+        let named = wi.map { !$0.hasPrefix("cron:") && $0 != "not_applicable" && $0 != "none"
+            && CostQueryGroup.workItemLabel($0) == nil } ?? false
+        return Self.labels.filter { !omitting.contains($0.key) }.compactMap { item in
+            sources[item.key].map { source in
+                let text = item.key == "classified" && named ? "按启动记录归入"
+                    : item.key == "declared" && wi == "none" ? "声明非 WI" : item.text
+                return "\(text) \(source.eventCount) 条"
+            }
+        }.joined(separator: " · ")
     }
 }
 
@@ -847,19 +914,80 @@ struct CostQueryGroup: Codable, Equatable, Sendable, Identifiable {
     var parentWorkItem: CostWorkItem? = nil
     /// A parent WI's total with its children; attached, never decoded.
     var family: CostWorkItemFamily? = nil
+    /// The published rows merged into this Agent × WI row; attached, never decoded.
+    var parts: [CostQueryGroup]? = nil
+    /// Another Agent's row of the same WI shows the WI's PRs and accepted outcomes;
+    /// this row does not repeat them.
+    var outputShownOn: String? = nil
+    /// The detail's headline: the WI title (a child's prefixed with "↳ "), else what the row is.
+    var detailHeadline: String {
+        if let item = workItem { return StatsFormat.workItem(item.title, parent: item.parent) }
+        if scheduledJobID != nil { return "定时任务" }
+        return Self.workItemLabel(currentWorkItemKey) ?? key["wi"] ?? "未关联 WI"
+    }
+    /// The row's WI value under the current classes. Older publications and cached snapshots
+    /// still carry `none` (非 WI 工作, retired): a scheduled job's usage reads as `cron`, the
+    /// rest as `undeclared`.
+    var currentWorkItemKey: String {
+        let wi = key["wi"] ?? "unassigned"
+        guard wi == "none" else { return wi }
+        return attribution?.sources["scheduled_job"] != nil ? "cron" : "undeclared"
+    }
+    /// The one word for each non-WI value, in the WI column and the detail headline alike.
+    static func workItemLabel(_ value: String) -> String? {
+        ["cron": "定时任务", "ambiguous": "WI 待核验", "unassigned": "未关联 WI",
+         "undeclared": "未声明 WI"][value]
+    }
+    /// One sentence under the headline saying what the label means. It states only the
+    /// attribution state; a cause is named only when the row's attribution sources prove it.
+    var workItemMeaning: String? {
+        if let name = scheduledJobName { return "定时任务「\(name)」，由 Relay 调度运行，任务没有配置 WI。" }
+        switch currentWorkItemKey {
+        case "cron": return "已核实的定时任务用量，不属于任何 WI。"
+        case "undeclared": return "会话没有声明所属 WI，也不是定时任务；金额照计，需补上声明。"
+        case "unassigned": return "有用量，但现有证据判不出属于哪个 WI。"
+        case "ambiguous":
+            let held = holderSupplementCount
+            return "现有证据不能确定这部分用量属于哪一个 WI，待核对。"
+                + (held > 0 ? "其中 \(held) 条用量所在请求期间，会话写过多个 WI。" : "")
+        default: return nil
+        }
+    }
+    /// The detail's "编号 · 状态" line; a child's ID is prefixed with "↳ ". Nil without a named WI.
+    /// The amount is drawn as needing attention. A row without usage this period shows "—"
+    /// in the plain colour: having no usage is not an anomaly.
+    var amountNeedsAttention: Bool { cost.hasAnomaly && (usage?.eventCount ?? 0) > 0 }
+    /// The WI's summary under the headline; left out when it only repeats the title.
+    var detailSummary: String? {
+        guard let item = workItem, let summary = item.summary?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !summary.isEmpty, summary != item.title.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+        return summary
+    }
+    var detailWorkItemLine: String? {
+        workItem.map { StatsFormat.workItem($0.id, parent: $0.parent) + " · " + $0.statusText }
+    }
+    /// An outcome's WI as shown in this row's detail: this row's own child WI gets "↳ ".
+    func outcomeWorkItemText(_ wi: String) -> String {
+        StatsFormat.workItem(wi, parent: wi == workItem?.id ? workItem?.parent : nil)
+    }
     /// A scheduler job without a WI: its key is `cron:<job ID>`.
     var scheduledJobID: String? {
         guard let wi = key["wi"], wi.hasPrefix("cron:") else { return nil }
         return String(wi.dropFirst("cron:".count))
     }
-    /// Confirmed non-WI work: reviewed cron/none or a scheduler job.
-    /// Usage outside any WI: scheduled jobs, declared non-WI work, and human requests that declared no WI.
-    var isNonWI: Bool { ["cron", "none", "undeclared"].contains(key["wi"] ?? "") || scheduledJobID != nil }
-    /// "自动任务：<任务名>" for a scheduler job row.
-    var scheduledJobText: String? {
+    /// Usage outside any WI: scheduled jobs and sessions that declared no WI.
+    var isNonWI: Bool { ["cron", "undeclared"].contains(currentWorkItemKey) || scheduledJobID != nil }
+    /// A scheduler job row's task name (its ID when the name is unknown), shown in the row detail.
+    var scheduledJobName: String? {
         guard let id = scheduledJobID else { return nil }
         let name = attribution?.job?.id == id ? attribution?.job?.name : nil
-        return "自动任务：" + (name ?? id)
+        return name ?? id
+    }
+    /// The detail's 归属方式 line. The holder-supplement layer is left out: the detail's ● sentence
+    /// already gives its count.
+    var detailAttributionSummary: String? {
+        guard let text = attribution?.summary(wi: key["wi"], omitting: ["holder_supplement"]), !text.isEmpty else { return nil }
+        return text
     }
     /// Part of this row's WI came from the session's own WI writes, not a declaration.
     var hasHolderSupplement: Bool { attribution?.sources["holder_supplement"] != nil }
@@ -878,40 +1006,80 @@ struct CostQueryGroup: Codable, Equatable, Sendable, Identifiable {
         return conflicts.isEmpty ? text : text + "；登记为 " + conflicts.joined(separator: "、")
     }
     var subcallLabel: String? {
+        if parts != nil {
+            let used = usageParts, labels = used.compactMap(\.subcallLabel)
+            guard !labels.isEmpty else { return nil }
+            if used.count == 1 { return labels[0] }
+            return labels.contains("子调用待核验") ? "子调用待核验" : "含子调用"
+        }
         guard let calls = detail?.subcalls else { return nil }
         guard calls.isValid(eventCount: usage?.eventCount ?? 0, runtime: key["runtime"]) else { return "子调用待核验" }
         return calls.eventCount == usage?.eventCount ? "子调用" : "含子调用"
     }
     var hasActivity: Bool {
-        (usage?.eventCount ?? 0) > 0 || (outcomes?.knownCount ?? 0) > 0 || (outputCount ?? 0) > 0
+        (usage?.eventCount ?? 0) > 0
+            || (outputShownOn == nil && ((outcomes?.knownCount ?? 0) > 0 || (outputCount ?? 0) > 0))
     }
-    /// The output column: PRs the core merged for this WI; nil is unknown, never zero.
-    var outputCount: Int? { pullRequests?.count }
+    /// A real WI: its output column counts PRs and outcomes; other rows show "—".
+    var hasWorkItemOutput: Bool {
+        guard let wi = key["wi"] else { return false }
+        return !isNonWI && !["unassigned", "ambiguous", "not_applicable"].contains(wi)
+    }
+    /// PRs the core merged for this WI, unless another Agent's row of the WI shows them;
+    /// nil is unknown, never zero.
+    var outputCount: Int? { outputShownOn == nil ? pullRequests?.count : nil }
+    /// Accepted WI Outcomes this row shows, when the count is verified (0 included).
+    var outcomeCount: Int? { outputShownOn == nil && outcomes?.isValid == true ? outcomes?.exactCount : nil }
+    /// Accepted WI Outcomes known on this row; the full count may be larger when unverified.
+    /// Nil when the Outcome record is missing, invalid, or shows nothing known.
+    var outcomeKnownCount: Int? {
+        guard outputShownOn == nil, let outcomes, outcomes.isValid else { return nil }
+        return outcomes.exactCount ?? (outcomes.knownCount > 0 ? outcomes.knownCount : nil)
+    }
+    /// The output column as a number for sorting and bare-number filters: PRs plus the
+    /// accepted outcomes this row shows. Nil when neither is known or another row shows them.
+    var outputSortValue: Int? {
+        guard hasWorkItemOutput, outputShownOn == nil, outputCount != nil || outcomeKnownCount != nil else { return nil }
+        return (outputCount ?? 0) + (outcomeKnownCount ?? 0)
+    }
+    /// The detail's outcome line when there is no outcome to list: a verified zero or an unknown.
+    var outcomeAbsenceText: String? {
+        if outcomeCount == 0 { return "本期没有已验收成果（已核验）" }
+        if outcomeKnownCount == nil { return "成果未提供，不等于 0 项" }
+        return nil
+    }
+    /// The output column: "n 个 PR · m 项成果". A part that is zero is left out; an unknown part
+    /// says so ("成果未提供"), never 0; both zero is "0 个 PR"; both unknown is "未提供".
     var outputText: String {
-        if isNonWI { return "—" }
-        if ["unassigned", "ambiguous"].contains(key["wi"] ?? "unassigned") { return "未关联" }
-        return outputCount.map { "\($0) 个 PR" } ?? "未提供"
+        if !hasWorkItemOutput || outputShownOn != nil { return "—" }
+        return Self.outputText(prs: outputCount, exactOutcomes: outcomeCount, knownOutcomes: outcomeKnownCount)
     }
-    /// Accepted WI Outcomes, shown beside the PR output.
-    var outcomeCount: Int? { outcomes?.isValid == true ? outcomes?.count : nil }
-    var outcomeText: String {
-        if isNonWI { return "—" }
-        if ["unassigned", "ambiguous"].contains(key["wi"] ?? "unassigned") { return "未关联" }
-        return outcomeCount.map { "\($0) 项" } ?? "未提供"
+    /// The output words for a row or an Agent's rows added up. `prsAtLeast` marks the PR count as
+    /// a known lower bound ("≥n 个 PR"), when some rows' PRs are unknown.
+    static func outputText(prs: Int?, prsAtLeast: Bool = false, exactOutcomes exact: Int?, knownOutcomes known: Int?) -> String {
+        if prs == nil && known == nil && exact == nil { return "未提供" }
+        let prText: String?
+        if let prs { prText = prs > 0 ? (prsAtLeast ? "≥" : "") + "\(prs) 个 PR" : nil } else { prText = "PR 未提供" }
+        let outcomeText: String?
+        if let exact { outcomeText = exact > 0 ? "\(exact) 项成果" : nil }
+        else if let known { outcomeText = "≥\(known) 项成果" }
+        else { outcomeText = "成果未提供" }
+        let parts = [prText, outcomeText].compactMap { $0 }
+        if parts.isEmpty { return "0 个 PR" }
+        if prs == 0 && prText == nil && exact == nil && known == nil { return "0 个 PR · 成果未提供" }
+        return parts.joined(separator: " · ")
     }
     /// Relay channels, scheduled runs, and the native session entrypoints the meter extracts.
     static func entrypointTitle(_ name: String) -> String {
         if name.hasPrefix("codex:"), name.count > "codex:".count { return "Codex（\(name.dropFirst("codex:".count))）" }
-        return ["codex_app": "Codex App", "feishu": "飞书", "telegram": "Telegram", "cli": "命令行", "automation": "无",
+        return ["codex_app": "Codex App", "feishu": "飞书", "telegram": "Telegram", "cli": "命令行", "automation": "自动任务",
                 "sdk": "SDK", "codex_exec": "Codex 命令行", "pi_cli": "Pi 命令行", "relay": "Relay"][name] ?? name
     }
     var id: String { key.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "|") }
     var name: String { key.values.first ?? "未知分组" }
     var title: String {
-        if name == "ambiguous" {
-            return key.keys.first == "wi" ? "WI 归属待核验" : "归属冲突"
-        }
-        if name == "undeclared" && key.keys.first == "wi" { return "未声明 WI" }
+        if key.keys.first == "wi", let label = Self.workItemLabel(currentWorkItemKey) { return label }
+        if name == "ambiguous" { return "归属冲突" }
         // The meter publisher names a missing model or entrypoint "unknown"; older ones "unassigned".
         if name == "unassigned" || (name == "unknown" && key.keys.first != "wi") {
             switch key.keys.first {
@@ -925,14 +1093,21 @@ struct CostQueryGroup: Codable, Equatable, Sendable, Identifiable {
             }
         }
         switch key.keys.first {
-        case "agent": return ["pulse": "Pulse", "aki": "Aki", "hestia": "Hestia", "duke": "Duke"][name] ?? name
+        case "agent": return StatsFormat.agentName(name)
         // Historical receipts keep the node that measured them.
         case "node": return CostNode.title(name)
-        case "runtime": return ["codex": "Codex", "pi": "Pi", "cc": "Claude Code", "cc_sdk": "Claude Code SDK"][name] ?? name
+        case "runtime": return CostRuntime.title(name)
         case "entrypoint": return Self.entrypointTitle(name)
         default: return name
         }
     }
+}
+
+/// The one table of runtime ids the meter publishes and their product names.
+/// An id not listed here shows as published.
+enum CostRuntime {
+    static let titles = ["codex": "Codex", "cc": "Claude Code", "cc_sdk": "Claude Code SDK", "pi": "Pi", "agy": "Antigravity"]
+    static func title(_ id: String) -> String { titles[id] ?? id }
 }
 
 enum CostNode {
@@ -981,6 +1156,13 @@ struct QueryMachineCost: Codable, Equatable, Sendable {
     /// and then every reason stays an anomaly.
     var anomalies: [String]? = nil
     var proofGaps: [String]? = nil
+    /// A merged Agent × WI row only: how many of its parts the publisher withheld for a
+    /// join conflict. Their amount is unknown; the other parts' priced amount still shows. Never decoded.
+    var withheldConflictParts = 0
+    enum CodingKeys: String, CodingKey {
+        case machineCashUsd, partialMachineCashUsd, cashBasis, reasons, unpriced, unpricedCount, unpricedReasonCounts,
+             unpricedSha256, pricedMachineCashUsd, pricedEventCount, anomalies, proofGaps
+    }
     var unpricedEventCount: Int { unpricedCount ?? unpriced.count }
     var anomalyReasons: [String] { anomalies ?? reasons }
     var proofGapReasons: [String] { anomalies == nil ? [] : proofGaps ?? [] }
@@ -1028,12 +1210,29 @@ struct QueryMachineCost: Codable, Equatable, Sendable {
               machineCashUsd == nil || CostText.decimal(machineCashUsd) != nil,
               partialMachineCashUsd == nil || CostText.decimal(partialMachineCashUsd) != nil else { return false }
         if machineCashUsd != nil && (partialMachineCashUsd != nil || !reasons.isEmpty) { return false }
-        if partialMachineCashUsd != nil && (reasons.isEmpty || reasons.contains("join_conflict")) { return false }
+        // A published row withholds its whole amount on a join conflict; a merged row may show
+        // the priced part of its other parts.
+        if partialMachineCashUsd != nil && (reasons.isEmpty || (reasons.contains("join_conflict") && withheldConflictParts == 0)) {
+            return false
+        }
         return true
     }
     var amount: Decimal? { isValid ? CostText.decimal(machineCashUsd ?? partialMachineCashUsd) : nil }
     var exactAmount: String? { isValid ? machineCashUsd ?? partialMachineCashUsd : nil }
     var isPartial: Bool { isValid && partialMachineCashUsd != nil }
+    /// Reasons about which WI the usage belongs to. The publisher lists them with the cost reasons,
+    /// but every event behind the amount is still priced.
+    static let attributionReasons: Set<String> = ["attribution_unknown"]
+    /// The amount leaves usage out: a reason other than an attribution one.
+    var amountIsIncomplete: Bool {
+        isValid && machineCashUsd == nil && reasons.contains { !Self.attributionReasons.contains($0) }
+    }
+    /// Beside a priced part: what it leaves out, with the parts a conflict withheld named apart.
+    var partialText: String? {
+        guard isPartial, amountIsIncomplete else { return nil }
+        let withheld = withheldConflictParts > 0 ? "；另有 \(withheldConflictParts) 组用量因来源冲突未计金额" : ""
+        return "金额为已计价部分，完整成本未知" + withheld
+    }
     /// Anomalies only: problems that need a correction.
     var note: String {
         guard isValid else { return "成本数据冲突，未采用金额" }
@@ -1070,7 +1269,9 @@ struct CostProviderActivity: Codable, Equatable, Sendable {
     func amount(at now: Date) -> Decimal? {
         guard status == "available", coverage == "returned_rows_only",
               let observedAt, observedAt <= now, now.timeIntervalSince(observedAt) < 86400,
-              let requests, requests >= 0, firstReturnedDay != nil, lastReturnedDay != nil else { return nil }
+              let requests, requests >= 0 else { return nil }
+        // 本月已完成的 UTC 日都没有返回行：读成功即本月至今 $0，没有起止日
+        guard (firstReturnedDay != nil && lastReturnedDay != nil) || (requests == 0 && usageUsd == "0") else { return nil }
         let month = DateFormatter()
         month.locale = Locale(identifier: "en_US_POSIX")
         month.timeZone = TimeZone(secondsFromGMT: 0)
@@ -1149,6 +1350,7 @@ enum CostText {
         case "provider_not_connected": return "OpenRouter 账务尚未接入"
         case "provider_read_failed": return "OpenRouter 账务读取失败"
         case "invalid_provider_snapshot": return "OpenRouter 账务校验失败"
+        case "provider_month_coverage_incomplete": return "OpenRouter 记录尚未覆盖本月全部已结束的 UTC 日期"
         case "provider_snapshot_stale": return "OpenRouter 记录已过期"
         case "no_returned_rows_in_month": return "本月未返回账务记录，不能当作零"
         default: return code
@@ -1206,6 +1408,8 @@ struct WIOutcomeItem: Codable, Equatable, Sendable, Identifiable {
     /// Who accepted it; newer queries only. `self_with_controls` is an Agent review.
     var verificationLevel: String? = nil
     var id: String { outcomeRef }
+    /// Accepted: the only status the output column counts.
+    var isAccepted: Bool { status == "accepted" }
     var statusText: String {
         switch status {
         case "accepted" where verificationLevel == "self_with_controls": return "主会话审核通过（非人类验收）"
@@ -1233,6 +1437,17 @@ struct WIOutcomeReferences: Codable, Equatable, Sendable {
             && (!["unavailable","conflict"].contains(status) || count == nil)
             && (count != 0 || status == "complete")
     }
+    /// The count as a fact: only a complete projection proves it. The publisher also puts the
+    /// known number in `count` for `observed` and `partial`; that is a lower bound.
+    var exactCount: Int? { status == "complete" ? count : nil }
+    /// The same references kept to `accepted`. The count stays exact only when it was exact,
+    /// and a zero stays exact only when the coverage is complete.
+    func restricted(to accepted: Set<String>) -> WIOutcomeReferences {
+        let kept = refs.filter(accepted.contains)
+        let exact = count != nil && (!kept.isEmpty || status == "complete")
+        return WIOutcomeReferences(status: status, count: exact ? kept.count : nil, knownCount: kept.count,
+                                   refs: kept, metricScope: metricScope)
+    }
 }
 
 /// A parent WI with children in the view: its own amount and PRs plus theirs.
@@ -1243,12 +1458,16 @@ struct CostWorkItemFamily: Codable, Equatable, Sendable {
     let costUsd: String?
     let costComplete: Bool
     let pullRequestCount: Int?
+    /// False under the publication's collection backlog; attached, never decoded.
+    var collected = true
+    enum CodingKeys: String, CodingKey { case wi, children, costUsd, costComplete, pullRequestCount }
     var isValid: Bool {
         !children.isEmpty && Set(children).count == children.count && !children.contains(wi)
             && (pullRequestCount ?? 0) >= 0 && (!costComplete || costUsd != nil)
     }
     var text: String {
-        let amount = CostText.decimal(costUsd).map { StatsFormat.usdDecimal($0) + (costComplete ? "" : "（已计价部分）") }
+        let qualifier = !collected ? "（已收部分，数据未收齐）" : costComplete ? "" : "（已计价部分）"
+        let amount = CostText.decimal(costUsd).map { StatsFormat.usdDecimal($0) + qualifier }
             ?? "金额未提供"
         let prs = pullRequestCount.map { "\($0) 个 PR" } ?? "PR 未提供"
         return "含子 WI 合计（本 WI 与 \(children.count) 个子 WI）：\(amount) · \(prs)"
@@ -1300,11 +1519,14 @@ struct WIPullRequestWorkItem: Codable, Equatable, Sendable {
     let costComplete: Bool
     let costPerPullRequestUsd: String?
     let pullRequests: [WIPullRequest]
+    /// False under the publication's collection backlog; attached, never decoded.
+    var collected = true
+    enum CodingKeys: String, CodingKey { case wi, count, costUsd, costComplete, costPerPullRequestUsd, pullRequests }
     var costText: String {
         guard let cost = CostText.decimal(costUsd), let per = CostText.decimal(costPerPullRequestUsd) else {
             return "本期无用量记录，成本未提供"
         }
-        let qualifier = costComplete ? "" : "（已计价部分，完整成本未知）"
+        let qualifier = !collected ? "（已收部分，数据未收齐）" : costComplete ? "" : "（已计价部分，完整成本未知）"
         return "WI 本期 \(StatsFormat.usdDecimal(cost)) · 每 PR \(StatsFormat.usdDecimal(per))" + qualifier
     }
 }
@@ -1319,6 +1541,8 @@ struct WIPullRequest: Codable, Equatable, Sendable, Identifiable {
     let decision: String
     var id: String { "\(repository)#\(number)" }
     var title: String { (repository.split(separator: "/").last.map(String.init) ?? repository) + " #\(number)" }
+    /// The merge time; the merge commit stays in the query.
+    var mergedText: String { "合并于 " + (mergedAt.map(StatsFormat.beijingMinute) ?? "未知") }
     var reviewText: String {
         let review = score.map { "审核 \($0) 分" } ?? "无审核分"
         let gate = decision == "human" ? " · 人类确认合并" : ""
@@ -1353,10 +1577,11 @@ struct PullRequestAnomalies: Codable, Equatable, Sendable {
         let title: String?
         let author: String?
         var id: String { repository + "@" + sha }
+        /// Repository, time, title and author: what a person needs; the SHA stays in the query.
         var line: String {
             let name = repository.split(separator: "/").last.map(String.init) ?? repository
-            let parts = [title, author].compactMap { $0 }
-            return "直接提交 main · \(name) " + String(sha.prefix(10)) + parts.map { " · " + $0 }.joined()
+            let parts = [committedAt.map(StatsFormat.beijingMinute), title, author].compactMap { $0 }
+            return "直接提交 main · \(name)" + parts.map { " · " + $0 }.joined()
         }
     }
     struct List<Item: Codable & Equatable & Sendable>: Codable, Equatable, Sendable {
@@ -1388,10 +1613,10 @@ struct PullRequestAnomalies: Codable, Equatable, Sendable {
             let headRef: String?
             let agentHint: String?
             var id: String { "\(repository)#\(number)" }
+            /// "PULSE #1884 · <title>": what a person needs to find the PR.
             var line: String {
                 let name = repository.split(separator: "/").last.map(String.init) ?? repository
-                let parts = [headRef, agentHint.map { "提示 " + $0 }, title].compactMap { $0 }
-                return "未登记 · \(name) #\(number)" + parts.map { " · " + $0 }.joined()
+                return "\(name) #\(number)" + (title.map { " · " + $0 } ?? "")
             }
         }
         let fromDate: String
@@ -1410,14 +1635,6 @@ struct PullRequestAnomalies: Codable, Equatable, Sendable {
         }
         /// Beside the PR tile: "另 N 个未登记" when there are any.
         var tileText: String? { knownCount.flatMap { $0 > 0 ? "另 \($0) 个未登记" : nil } }
-        func headline(_ period: String) -> String? {
-            guard let count = knownCount else {
-                return "\(period)未经内核登记的已合并 PR 未核验：" + PullRequestAnomalies.reasonText(reason)
-            }
-            guard count > 0 else { return nil }
-            let hints = agents.map { "\($0.agent) \($0.count)" } + ((unhintedCount ?? 0) > 0 ? ["无提示 \(unhintedCount ?? 0)"] : [])
-            return "\(period)另有 \(count) 个已合并 PR 未经内核登记 · 分支前缀提示（未核实）：" + hints.joined(separator: " · ")
-        }
     }
     /// The entry for exactly this query period (matched by its dates, not its name).
     func unregistered(from: String, to: String) -> Unregistered? {
@@ -1437,14 +1654,6 @@ struct PullRequestAnomalies: Codable, Equatable, Sendable {
         unregisteredPullRequests = try? c?.decodeIfPresent([String: Unregistered].self, forKey: .unregisteredPullRequests)
     }
 
-    /// Reference count, never an anomaly: "GitHub 直接合并 N 个（关卡尚未强制）".
-    var referenceLine: String? {
-        guard status != "unverified", let days = windowDays else { return nil }
-        guard let count = unenforcedMerges?.count else {
-            return enforcedSince == nil ? "近 \(days) 天 GitHub 直接合并 未核验（关卡尚未强制）" : nil
-        }
-        return count > 0 || enforcedSince == nil ? "近 \(days) 天 GitHub 直接合并 \(count) 个（关卡尚未强制）" : nil
-    }
     /// Without an enforcement date no GitHub merge is an anomaly.
     var mergeCount: Int? { status == "unverified" || enforcedSince == nil ? nil : unrecordedMerges?.count }
     var commitCount: Int? { status == "unverified" ? nil : directCommits?.count }
@@ -1484,6 +1693,9 @@ struct CostActivityDetail: Codable, Equatable, Sendable {
     let attributionRefs: [String]
     let attributionRefCount: Int
     var subcalls: CostRuntimeSubcalls? = nil
+    /// The row's attribution sources before they were folded into the snapshot's v1 values
+    /// (launch and workspace publish as classified); readers before it ignore the field.
+    var attributionSources: [String: CostAttributionSource]? = nil
 }
 
 struct CostRuntimeSubcall: Codable, Equatable, Sendable, Identifiable {
@@ -1496,12 +1708,9 @@ struct CostRuntimeSubcall: Codable, Equatable, Sendable, Identifiable {
     let eventCount: Int
     var label: String? = nil
     var id: String { callRef + ":" + childScopeRef }
-    static func runtimeName(_ value: String) -> String {
-        ["codex":"Codex", "pi":"Pi", "cc":"Claude Code", "cc_sdk":"Claude Code SDK"][value] ?? value
-    }
-    var chain: String { Self.runtimeName(parentRuntime) + " → " + Self.runtimeName(childRuntime) }
+    var chain: String { CostRuntime.title(parentRuntime) + " → " + CostRuntime.title(childRuntime) }
     var isValid: Bool {
-        let runtimes = ["codex", "pi", "cc", "cc_sdk"]
+        let runtimes = CostRuntime.titles.keys
         return eventCount > 0 && parentScopeRef != childScopeRef
             && [parentScopeRef, childScopeRef, callRef].allSatisfy { $0.range(of: #"^ccf1_[0-9a-f]{64}$"#, options: .regularExpression) != nil }
             && runtimes.contains(parentRuntime) && runtimes.contains(childRuntime)
@@ -1537,28 +1746,78 @@ struct DashboardStatusContext {
     let harness: HarnessViewModel
     let health: RuntimeHealth
     let incidents: [Incident]
+    /// Snapshot time: bounds currency of the whole reading and the WI counts.
     let observedAt: Date?
+    /// Each runtime capability's own observation time (nil = not reported); 正常 rests on all of them.
+    let runtimeObservations: [Date?]
+
+    /// The observation time of every runtime-role capability in a snapshot, missing ones kept as nil.
+    static func runtimeObservations(in snapshot: PulseSnapshot?) -> [Date?] {
+        snapshot?.capabilities.filter { $0.aggregationRole == .runtime }.map(\.freshness.observedAt) ?? []
+    }
 
     /// Current measured operation, never proof of an entire reporting period.
-    /// Cross-endpoint collaboration verification is a separate card and gate.
-    func currentStatus(now: Date, resources: OikosPlatformViewModel? = nil) -> (value: String, note: String, lamp: StatusLamp) {
-        guard let observedAt, observedAt <= now, now.timeIntervalSince(observedAt) < 2700,
-              health != .stale else { return ("待更新", "运行读数过期", .gray) }
+    /// One word per lamp: red 有异常, amber 需关注; the note names where.
+    /// 无法确认 means evidence is missing, incomplete or timed in the future; 待更新 only that it expired.
+    /// 正常 needs every runtime observation present and timed no later than the snapshot, plus current
+    /// resource readings; it names the oldest of them. The snapshot time never stands in for a reading.
+    /// Order: alarms from current evidence; then whether both kinds of evidence exist with valid times
+    /// (any gap is 无法确认); only then whether they expired (待更新).
+    func currentStatus(now: Date, resources: OikosPlatformViewModel) -> (value: String, note: String, lamp: StatusLamp) {
+        guard let observedAt else { return ("无法确认", "运行证据读不到", .gray) }
+        guard observedAt <= now else { return ("无法确认", "运行报告时间异常", .gray) }
+        let runtimeExpired = now.timeIntervalSince(observedAt) >= 2700 || health == .stale
         let open = incidents.filter { $0.state == .open && $0.openedAt <= now }
-        if health == .critical || open.contains(where: { $0.severity == .critical }) {
-            return ("有异常", "当前运行异常", .red)
+        if !runtimeExpired && (health == .critical || open.contains(where: { $0.severity == .critical })) {
+            return ("有异常", "运行监测", .red)
         }
-        if health == .warning || !open.isEmpty {
-            return ("有异常", "当前运行异常", .amber)
+        if !runtimeExpired && (health == .warning || !open.isEmpty) {
+            return ("需关注", "运行监测", .amber)
         }
-        if let resources, resources.available {
-            if resources.confirmedCount > 0 { return ("有异常", "当前资源异常", .red) }
-            if resources.lamp == .amber { return ("需关注", "资源需关注", .amber) }
-            if resources.unknownCount > 0 { return ("无法确认", "资源读数不全", .gray) }
+        if resources.available {
+            if resources.confirmedCount > 0 { return ("有异常", "节点资源", .red) }
+            if resources.lamp == .amber { return ("需关注", "节点资源", .amber) }
+            if resources.unknownCount > 0 { return ("无法确认", "部分资源读不到", .gray) }
         }
-        guard health == .ok else { return ("无法确认", "缺少运行证据", .gray) }
-        if let resources, !resources.available { return ("待更新", "资源读数过期", .gray) }
-        return ("正常", "已监测项均正常", .green)
+        // Presence and time validity of both kinds of evidence.
+        guard runtimeExpired || health == .ok else { return ("无法确认", "运行证据读不到", .gray) }
+        let runtimeTimes = runtimeObservations.compactMap { $0 }
+        guard !runtimeTimes.isEmpty, runtimeTimes.count == runtimeObservations.count, let oldestRuntime = runtimeTimes.min()
+        else { return ("无法确认", "运行证据读不到", .gray) }
+        // A reading cannot postdate the snapshot that carries it (nor, therefore, now).
+        guard runtimeTimes.allSatisfy({ $0 <= observedAt }) else { return ("无法确认", "运行报告时间异常", .gray) }
+        switch resources.evidence {
+        case .current, .expired: break
+        case .timeAnomaly: return ("无法确认", "资源报告时间异常", .gray)
+        case .incomplete: return ("无法确认", "资源读数不完整", .gray)
+        case .missing: return ("无法确认", "资源读数缺失", .gray)
+        }
+        // A withheld expired report carries no node rows; a current one must.
+        let oldestResource = resources.nodes.map(\.observedAt).min()
+        guard resources.evidence == .expired || oldestResource != nil else { return ("无法确认", "资源读数缺失", .gray) }
+        // Only complete, validly timed evidence can have expired.
+        guard !runtimeExpired, now.timeIntervalSince(oldestRuntime) < 2700 else { return ("待更新", "运行读数已过期", .gray) }
+        guard resources.evidence == .current, let oldestResource else { return ("待更新", "资源读数已过期", .gray) }
+        return ("正常", StatsFormat.shortClockBeijing(min(oldestRuntime, oldestResource), now: now) + " 检查", .green)
+    }
+
+    static let workItemFactsWarningText = "WI 账本读数不可信：在办、要你出手、WI 数暂不准"
+
+    /// Said under the summary tiles only while the WI ledger read behind 在办、要你出手
+    /// and WI 数 failed, is stale or incomplete; nil when those figures can be trusted.
+    func workItemFactsWarning(now: Date) -> String? {
+        let current = observedAt.map { $0 <= now && now.timeIntervalSince($0) < 2700 } ?? false
+        return current && authority.isValidated ? nil : Self.workItemFactsWarningText
+    }
+
+    /// The WI 数 tile: "created / closed", a dash for an unknown side.
+    static func workItemCountsValue(_ counts: (created: Int?, closed: Int?)) -> String {
+        (counts.created.map(String.init) ?? "—") + " / " + (counts.closed.map(String.init) ?? "—")
+    }
+
+    /// "今日新增/关闭": names the selected period; the value already carries both counts.
+    static func workItemCountsNote(period: CostPeriod) -> String {
+        period.title + "新增/关闭"
     }
 
     /// WI created and closed in the selected period, from the same snapshot.
@@ -1618,6 +1877,9 @@ extension CostQueryGroup {
         detail = try? c.decodeIfPresent(CostActivityDetail.self,forKey:.detail)
         tenant = try? c.decodeIfPresent(CostTenantIdentity.self,forKey:.tenant)
         attribution = try? c.decodeIfPresent(CostAttribution.self,forKey:.attribution)
+        if let exact = detail?.attributionSources, let folded = attribution {
+            attribution = CostAttribution(sources: exact, job: folded.job)
+        }
         adjustments = try? c.decodeIfPresent(CostAdjustments.self,forKey:.adjustments)
         total = try? c.decodeIfPresent(CostAdjustedTotal.self,forKey:.total)
     }
@@ -1741,5 +2003,287 @@ struct CostDashboardCarrier: Decodable {
         guard output.count <= limit else { throw TransportError.tooLarge }
         guard status == Z_STREAM_END, stream.avail_in == 0 else { throw TransportError.stream }
         return output
+    }
+}
+
+// MARK: - One row per Agent × WI
+
+extension QueryMachineCost {
+    /// Several rows' costs as one row: amounts add, reasons unite, unpriced samples join.
+    /// A part withheld for a join conflict adds nothing: the others' priced amount still shows
+    /// as the priced part, and the conflict stays a reason. A part that contradicts itself makes
+    /// the whole row show no amount.
+    static func merged(_ parts: [QueryMachineCost]) -> QueryMachineCost {
+        guard let first = parts.first else {
+            return QueryMachineCost(machineCashUsd: "0", partialMachineCashUsd: nil,
+                                    cashBasis: "openrouter_standard_token_cash", reasons: [], unpriced: [])
+        }
+        guard parts.count > 1 else { return first }
+        guard parts.allSatisfy(\.isValid) else {
+            return QueryMachineCost(machineCashUsd: nil, partialMachineCashUsd: nil, cashBasis: "merged_invalid",
+                                    reasons: [], unpriced: [])
+        }
+        let reasons = Array(Set(parts.flatMap(\.reasons))).sorted()
+        let classified = parts.allSatisfy { $0.anomalies != nil && $0.proofGaps != nil }
+        let known = parts.compactMap { CostText.decimal($0.machineCashUsd ?? $0.partialMachineCashUsd) }
+        let sum = known.reduce(Decimal(0), +)
+        let machine = reasons.isEmpty ? "\(sum)" : nil
+        let partial = !reasons.isEmpty && !known.isEmpty ? "\(sum)" : nil
+        let withheld = partial == nil ? 0 : parts.filter { $0.reasons.contains("join_conflict") }.count
+        let unpriced = parts.flatMap(\.unpriced)
+        var count: Int? = nil, counts: [String: Int]? = nil, digest: String? = nil
+        if parts.contains(where: { $0.unpricedCount != nil }) {
+            count = parts.reduce(0) { $0 + $1.unpricedEventCount }
+            var merged: [String: Int] = [:]
+            for part in parts {
+                if let own = part.unpricedReasonCounts {
+                    for (reason, n) in own { merged[reason, default: 0] += n }
+                } else {
+                    for item in part.unpriced { merged[item.reason, default: 0] += 1 }
+                }
+            }
+            counts = merged
+            let joined = parts.map { $0.unpricedSha256 ?? $0.unpriced.map(\.factRef).joined(separator: ",") }
+                .joined(separator: "\n")
+            digest = SHA256.hash(data: Data(joined.utf8)).map { String(format: "%02x", $0) }.joined()
+        }
+        var cost = QueryMachineCost(machineCashUsd: machine, partialMachineCashUsd: partial, cashBasis: first.cashBasis,
+                                    reasons: reasons, unpriced: unpriced, unpricedCount: count,
+                                    unpricedReasonCounts: counts, unpricedSha256: digest,
+                                    anomalies: classified ? Array(Set(parts.flatMap { $0.anomalies ?? [] })).sorted() : nil,
+                                    proofGaps: classified ? Array(Set(parts.flatMap { $0.proofGaps ?? [] })).sorted() : nil)
+        cost.withheldConflictParts = withheld
+        return cost
+    }
+}
+
+extension CostQueryGroup {
+    /// The split columns: shown in the row's expansion, summarised in the merged row.
+    static let splitColumns: [CostTableColumn] = [.entrypoint, .node, .runtime, .model]
+
+    /// Merge key: tenant, Agent and WI. Entry, node, Runtime and model are the row's split.
+    var workItemKey: [String: String] {
+        key.filter { ["tenant", "agent", "wi"].contains($0.key) }
+    }
+
+    /// The parts that carry usage, largest amount first; the expansion lists them.
+    var usageParts: [CostQueryGroup] {
+        (parts ?? [self]).filter { ($0.usage?.eventCount ?? 0) > 0 }
+            .sorted { ($0.cost.amount ?? -1, $1.id) > ($1.cost.amount ?? -1, $0.id) }
+    }
+
+    /// Rows of one Agent × WI become one row: amounts and Token add up. A WI's PRs and
+    /// accepted outcomes appear once: on its row with the largest amount; its other Agents'
+    /// rows show "—" and name that row.
+    static func workItemRows(_ source: [CostQueryGroup], acrossTenants: Bool = false) -> [CostQueryGroup] {
+        func mergeKey(_ row: CostQueryGroup) -> [String: String] {
+            var key = row.workItemKey
+            if acrossTenants { key.removeValue(forKey: "tenant") }
+            return key
+        }
+        var order: [String] = []
+        var grouped: [String: [CostQueryGroup]] = [:]
+        for row in source {
+            let id = CostQueryGroup(key: mergeKey(row), cost: row.cost).id
+            if grouped[id] == nil { order.append(id) }
+            grouped[id, default: []].append(row)
+        }
+        // Rows already merged stay as they are.
+        var rows = order.map { id in
+            let parts = grouped[id]!
+            if !acrossTenants && parts.count == 1 && parts[0].parts != nil { return parts[0] }
+            return merge(parts, key: mergeKey(parts[0]))
+        }
+        // A WI's PRs and outcomes belong to the WI, not to each Agent who worked on it.
+        let byWorkItem = Dictionary(grouping: rows.indices.filter { rows[$0].hasWorkItemOutput },
+                                    by: { rows[$0].key["wi"] ?? "" })
+        for (_, indices) in byWorkItem where indices.count > 1 {
+            let primary = indices.max { a, b in
+                (rows[a].cost.amount ?? -1, rows[b].id) < (rows[b].cost.amount ?? -1, rows[a].id)
+            }!
+            // Each outcome once per WI, by its stable reference.
+            rows[primary].outcomes = mergedOutcomes(indices.map { rows[$0].outcomes })
+            rows[primary].pullRequests = rows[primary].pullRequests ?? indices.compactMap { rows[$0].pullRequests }.first
+            for index in indices where index != primary {
+                rows[index].outputShownOn = CostTableColumn.agent.text(rows[primary])
+            }
+        }
+        return rows
+    }
+
+    private static func merge(_ parts: [CostQueryGroup], key: [String: String]) -> CostQueryGroup {
+        let used = parts.filter { ($0.usage?.eventCount ?? 0) > 0 }
+        let costParts = used.isEmpty ? Array(parts.prefix(1)) : used
+        var row = CostQueryGroup(key: key, cost: QueryMachineCost.merged(costParts.map(\.cost)))
+        row.parts = parts
+        if !used.isEmpty {
+            var tokens: [String: CostTokenQuantity] = [:]
+            for name in Set(used.flatMap { $0.usage?.tokens.keys.map { $0 } ?? [] }) {
+                let values = used.compactMap { $0.usage?.tokens[name] }
+                let known = values.compactMap(\.known)
+                tokens[name] = CostTokenQuantity(known: known.isEmpty ? nil : known.reduce(0, +),
+                                                 unknownEventCount: values.reduce(0) { $0 + $1.unknownEventCount })
+            }
+            let totals = used.map { $0.usage?.knownTotalTokens }
+            row.usage = CostGroupUsage(tokens: tokens, eventCount: used.reduce(0) { $0 + ($1.usage?.eventCount ?? 0) },
+                                       knownTotalTokens: totals.contains { $0 == nil } ? nil : totals.reduce(0) { $0 + ($1 ?? 0) })
+            let details = used.compactMap(\.detail)
+            row.detail = CostActivityDetail(firstUsageAt: details.compactMap(\.firstUsageAt).min(),
+                                            lastUsageAt: details.compactMap(\.lastUsageAt).max(),
+                                            factRefs: [], factRefCount: details.reduce(0) { $0 + $1.factRefCount },
+                                            attributionRefs: [], attributionRefCount: details.reduce(0) { $0 + $1.attributionRefCount })
+        } else {
+            row.usage = parts[0].usage
+        }
+        let attributions = parts.compactMap(\.attribution)
+        if !attributions.isEmpty {
+            var sources: [String: CostAttributionSource] = [:]
+            for attribution in attributions {
+                for (name, source) in attribution.sources {
+                    let old = sources[name]
+                    let amount = (CostText.decimal(old?.pricedMachineCashUsd) ?? 0) + (CostText.decimal(source.pricedMachineCashUsd) ?? 0)
+                    sources[name] = CostAttributionSource(eventCount: (old?.eventCount ?? 0) + source.eventCount,
+                                                          pricedMachineCashUsd: "\(amount)")
+                }
+            }
+            row.attribution = CostAttribution(sources: sources, job: attributions.compactMap(\.job).first)
+        }
+        row.tenant = parts.compactMap(\.tenant).first
+        row.outcomes = mergedOutcomes(parts.map(\.outcomes))
+        row.workItem = parts.compactMap(\.workItem).first
+        row.parentWorkItem = parts.compactMap(\.parentWorkItem).first
+        row.pullRequests = parts.compactMap(\.pullRequests).first
+        row.family = parts.compactMap(\.family).first
+        return row
+    }
+
+    /// The same outcome is referenced by every entry/model row of its WI and by each Agent's
+    /// row of it: count it once. Each record describes the whole WI, so a part without one adds
+    /// nothing; an invalid record leaves the count unproven.
+    static func mergedOutcomes(_ records: [WIOutcomeReferences?]) -> WIOutcomeReferences? {
+        let all = records.compactMap { $0 }
+        let valid = all.filter(\.isValid)
+        guard let first = valid.first else { return all.first }
+        guard all.count > 1 else { return first }
+        var refs: [String] = []
+        for ref in valid.flatMap(\.refs) where !refs.contains(ref) { refs.append(ref) }
+        let allCounted = valid.allSatisfy { $0.knownCount == $0.refs.count }
+        let rank = ["complete", "observed", "partial", "unavailable", "conflict"]
+        let status = valid.map(\.status).max { (rank.firstIndex(of: $0) ?? 4) < (rank.firstIndex(of: $1) ?? 4) } ?? "partial"
+        let known = allCounted ? refs.count : valid.map(\.knownCount).max() ?? 0
+        // The count stays exact only when every part is complete with an exact count of all its refs;
+        // otherwise the weakest coverage stays.
+        let exact = valid.count == all.count && allCounted && valid.allSatisfy { $0.exactCount != nil }
+        return WIOutcomeReferences(status: exact || status != "complete" ? status : "partial",
+                                   count: exact && (known > 0 || status == "complete") ? known : nil, knownCount: known, refs: refs, metricScope: first.metricScope)
+    }
+}
+
+// MARK: - One line per Agent on the card
+
+/// One Agent line on the 产出与成本 card, with all its rows from the full table.
+struct CostAgentSummary: Equatable, Identifiable {
+    /// The tenant to filter by when all rows share one published tenant.
+    let tenant: String?
+    /// The published agent value (`pulse`, `unassigned`, …).
+    let agent: String
+    /// The line's merged rows, scheduled jobs and undeclared usage included.
+    let rows: [CostQueryGroup]
+    /// The line's amount: every part with usage, merged the way an Agent × WI row is.
+    let total: CostQueryGroup
+    /// WI output assigned using each Agent’s amount across all tenants.
+    private let outputRows: [CostQueryGroup]
+    var id: String { (tenant.map { $0 + "/" } ?? "") + agent }
+    var name: String { rows.first.map { CostTableColumn.agent.text($0) } ?? StatsFormat.agentName(agent) }
+    /// The tenant as the full table's 租户 column writes it.
+    var tenantText: String? {
+        let names = Set(rows.filter { $0.key["tenant"] != nil }.map { CostTableColumn.tenant.text($0) })
+        return names.isEmpty ? nil : names.sorted().joined(separator: "、")
+    }
+    var amountText: String { CostTableColumn.amount.text(total) }
+    var amountNeedsAttention: Bool { total.amountNeedsAttention }
+    /// " · 金额为已计价部分，完整成本未知" when the amount is only the priced part; else empty.
+    /// The tooltip and the spoken label of a card line end with it.
+    var completenessSuffix: String { total.cost.partialText.map { " · " + $0 } ?? "" }
+
+    /// PRs and accepted outcomes of the WIs this Agent's rows show, added up once for both the 产出
+    /// text and its sort key; a WI shown on another Agent's row adds nothing here. A count stays
+    /// exact only when every row's is; otherwise the known part is a lower bound ("≥"). A part
+    /// with nothing known is nil, never 0. Nil when no row shows WI output.
+    private var outputParts: (prs: Int?, prsAtLeast: Bool, exactOutcomes: Int?, knownOutcomes: Int?)? {
+        let shown = outputRows
+        guard !shown.isEmpty else { return nil }
+        let prs = shown.compactMap(\.outputCount).reduce(0, +)
+        let prsUnknown = shown.contains { $0.outputCount == nil }
+        let known = shown.compactMap(\.outcomeKnownCount).reduce(0, +)
+        let exact = shown.allSatisfy { $0.outcomeCount != nil }
+        return (prsUnknown && prs == 0 ? nil : prs, prsUnknown, exact ? known : nil, exact || known > 0 ? known : nil)
+    }
+
+    /// The 产出 cell: "—" without WI output, "未提供" when nothing is known.
+    var outputText: String {
+        guard let parts = outputParts else { return "—" }
+        return CostQueryGroup.outputText(prs: parts.prs, prsAtLeast: parts.prsAtLeast,
+                                         exactOutcomes: parts.exactOutcomes, knownOutcomes: parts.knownOutcomes)
+    }
+
+    /// The 产出 column as a number for sorting, from the same parts as `outputText`: known PRs plus
+    /// known outcomes. Nil exactly when the cell reads "—" or "未提供"; a verified zero is 0.
+    var outputSortValue: Int? {
+        guard let parts = outputParts, parts.prs != nil || parts.knownOutcomes != nil else { return nil }
+        return (parts.prs ?? 0) + (parts.knownOutcomes ?? 0)
+    }
+
+    /// The amount of some merged rows: every part with usage, merged the way an Agent × WI row is.
+    private static func total(_ agent: String, _ rows: [CostQueryGroup]) -> CostQueryGroup {
+        let used = rows.flatMap { $0.parts ?? [$0] }.filter { ($0.usage?.eventCount ?? 0) > 0 }
+        var total = CostQueryGroup(key: ["agent": agent],
+                                   cost: used.isEmpty ? rows[0].cost : QueryMachineCost.merged(used.map(\.cost)))
+        total.usage = CostGroupUsage(tokens: [:], eventCount: used.reduce(0) { $0 + ($1.usage?.eventCount ?? 0) },
+                                     knownTotalTokens: nil)
+        return total
+    }
+
+    /// Group the period's merged rows by Agent. The default order is highest amount first.
+    static func summaries(_ rows: [CostQueryGroup], by column: CostTableColumn = .amount,
+                          ascending: Bool = false) -> [CostAgentSummary] {
+        let grouped = Dictionary(grouping: rows.filter(\.hasActivity)) { $0.key["agent"] ?? "unassigned" }
+        let parts = rows.flatMap { $0.parts ?? [$0] }
+        let outputRows = CostQueryGroup.workItemRows(parts, acrossTenants: true)
+            .filter { $0.hasWorkItemOutput && $0.outputShownOn == nil }
+        let outputByAgent = Dictionary(grouping: outputRows) { $0.key["agent"] ?? "unassigned" }
+        let summaries = grouped.map { agent, own in
+            let tenants = Set(own.map { $0.key["tenant"] })
+            let tenant = tenants.count == 1 ? own[0].key["tenant"] : nil
+            return CostAgentSummary(tenant: tenant, agent: agent, rows: own, total: total(agent, own),
+                                    outputRows: outputByAgent[agent] ?? [])
+        }
+        return sorted(summaries, by: column, ascending: ascending)
+    }
+
+    /// The card's lines in the order its header asks for, the way the full table sorts its rows:
+    /// 金额 and 产出 by number, an unknown always after the known values in either direction
+    /// (金额 also puts lines without usage last); 租户 and Agent by the text shown. Ties go by id.
+    static func sorted(_ lines: [CostAgentSummary], by column: CostTableColumn, ascending: Bool) -> [CostAgentSummary] {
+        lines.sorted { a, b in
+            let comparison: ComparisonResult
+            switch column {
+            case .amount, .outcome:
+                let lhs = column == .amount ? (a.total.usage?.eventCount == 0 ? nil : a.total.cost.amount) : a.outputSortValue.map { Decimal($0) }
+                let rhs = column == .amount ? (b.total.usage?.eventCount == 0 ? nil : b.total.cost.amount) : b.outputSortValue.map { Decimal($0) }
+                if (lhs == nil) != (rhs == nil) { return lhs != nil }
+                comparison = lhs == rhs ? .orderedSame : (lhs! < rhs! ? .orderedAscending : .orderedDescending)
+                if comparison == .orderedSame, column == .amount {
+                    let lhsUsed = (a.total.usage?.eventCount ?? 0) > 0, rhsUsed = (b.total.usage?.eventCount ?? 0) > 0
+                    if lhsUsed != rhsUsed { return lhsUsed }
+                }
+            case .tenant:
+                comparison = (a.tenantText ?? "").localizedStandardCompare(b.tenantText ?? "")
+            default:
+                comparison = a.name.localizedStandardCompare(b.name)
+            }
+            if comparison == .orderedSame { return a.id < b.id }
+            return comparison == (ascending ? .orderedAscending : .orderedDescending)
+        }
     }
 }

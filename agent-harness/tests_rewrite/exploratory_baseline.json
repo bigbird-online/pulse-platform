@@ -1,0 +1,1947 @@
+[
+ [
+  "draft",
+  {
+   "capabilities": [
+    {
+     "name": "local_read",
+     "reason": "authenticated_journal_read",
+     "source_revision": 1,
+     "state": "available"
+    },
+    {
+     "name": "local_work",
+     "reason": "no_current_execution_grant",
+     "source_revision": 1,
+     "state": "unavailable"
+    },
+    {
+     "name": "external_publish",
+     "reason": "adapter_not_connected",
+     "source_revision": 1,
+     "state": "unavailable"
+    },
+    {
+     "name": "terminal_settlement",
+     "reason": "inventory_approval_and_safe_physical_readback_required",
+     "source_revision": 1,
+     "state": "unavailable"
+    }
+   ],
+   "effects": [],
+   "error": null,
+   "next_action": {
+    "intent": "adopt_plan",
+    "reason": "draft"
+   },
+   "operation_id": "op_ea6867a82e59b4ab9718092ba2ff55b38748244c9955570d5b73391cffec67cb",
+   "request_id": "create",
+   "result": {
+    "current_observation": {
+     "acceptance": [
+      {
+       "ref": "AC-1",
+       "text": "Original facts survive retries"
+      }
+     ],
+     "access_grants": [],
+     "business_progress": "draft",
+     "candidates": {
+      "active": null,
+      "items": []
+     },
+     "child_reviews": [],
+     "children": [],
+     "collaborations": [],
+     "control_history": [],
+     "definition": {
+      "acceptance": [
+       "Original facts survive retries"
+      ],
+      "owner": "producer",
+      "resources": [
+       "repo/src",
+       "repo/tests"
+      ],
+      "summary": "Fixture work for tests.",
+      "what": "One preserved result",
+      "why": "A deterministic acceptance exercise"
+     },
+     "definition_revision": 1,
+     "delivery_obligations": {
+      "effect_ids": [],
+      "required_pending": 0,
+      "source": "journal",
+      "unsettled": 0
+     },
+     "disk_quota": {
+      "agent": null,
+      "agent_copies": null,
+      "agent_copies_enforced": false,
+      "bytes": null,
+      "host": null,
+      "hosts": {},
+      "level": "unmeasured",
+      "level_with_agent_copies": "unmeasured",
+      "limit_bytes": 1073741824,
+      "measured_at": null,
+      "named_copies": {},
+      "raised_by_human": false,
+      "unregistered": {}
+     },
+     "existing_execution": null,
+     "generation": 1,
+     "legacy_import": null,
+     "measurements": {
+      "attention": [],
+      "business_progress": "draft",
+      "coverage": "unavailable",
+      "intervals": [],
+      "outcomes": [],
+      "quality": [],
+      "source": "journal",
+      "terminal": null,
+      "usage": []
+     },
+     "merge_authority": [],
+     "migration": null,
+     "narrative": null,
+     "notices": {
+      "backlog": 0,
+      "count": 0,
+      "failed": 0,
+      "open": 0,
+      "resolved": 0,
+      "source": "journal",
+      "unresolved_send": 0
+     },
+     "parent": null,
+     "production_history": null,
+     "profile": "standard",
+     "pull_requests": [],
+     "records": [],
+     "source": "journal",
+     "source_publication": {
+      "operations": [],
+      "snapshots": []
+     },
+     "startup_profile": "standard",
+     "summary": "Fixture work for tests.",
+     "terminal": null,
+     "title": "Fixture work for tests.",
+     "workflow": {
+      "adoption": null,
+      "attempts": [],
+      "control_results": {},
+      "execution_progress": "no_plan",
+      "graph": null,
+      "node_stages": {}
+     },
+     "workspace_settlement": {
+      "inventory": "managed_journal_resources_only",
+      "resources": [],
+      "resources_retired": false,
+      "unretired_resource_count": 0
+     }
+    },
+    "original_request_result": {
+     "created": true,
+     "operation_id": "op_ea6867a82e59b4ab9718092ba2ff55b38748244c9955570d5b73391cffec67cb",
+     "revision": 1,
+     "work_item_id": "wi_ea6867a82e59b4ab9718092ba2ff55b3"
+    }
+   },
+   "schema": "harness.response/v1",
+   "status": "local_committed",
+   "work_item": {
+    "business_progress": "draft",
+    "generation": 1,
+    "id": "wi_ea6867a82e59b4ab9718092ba2ff55b3",
+    "local_revision": 1
+   }
+  }
+ ],
+ [
+  "light",
+  {
+   "capabilities": [
+    {
+     "name": "local_read",
+     "reason": "authenticated_journal_read",
+     "source_revision": 1,
+     "state": "available"
+    },
+    {
+     "name": "local_work",
+     "reason": "no_current_execution_grant",
+     "source_revision": 1,
+     "state": "unavailable"
+    },
+    {
+     "name": "external_publish",
+     "reason": "adapter_not_connected",
+     "source_revision": 1,
+     "state": "unavailable"
+    },
+    {
+     "name": "terminal_settlement",
+     "reason": "inventory_approval_and_safe_physical_readback_required",
+     "source_revision": 1,
+     "state": "unavailable"
+    }
+   ],
+   "effects": [],
+   "error": null,
+   "next_action": {
+    "intent": "start_work",
+    "reason": "draft"
+   },
+   "operation_id": "op_f94d4cd7a49baaf411020cd29abaa5087d50a01748b31e0129c406a5f38f76d6",
+   "request_id": "create-light",
+   "result": {
+    "current_observation": {
+     "acceptance": [
+      {
+       "ref": "AC-1",
+       "text": "Original facts survive retries"
+      }
+     ],
+     "access_grants": [],
+     "business_progress": "draft",
+     "candidates": {
+      "active": null,
+      "items": []
+     },
+     "child_reviews": [],
+     "children": [],
+     "collaborations": [],
+     "control_history": [],
+     "definition": {
+      "acceptance": [
+       "Original facts survive retries"
+      ],
+      "owner": "producer",
+      "resources": [
+       "repo/src",
+       "repo/tests"
+      ],
+      "summary": "Fixture work for tests.",
+      "what": "One preserved result",
+      "why": "A deterministic acceptance exercise"
+     },
+     "definition_revision": 1,
+     "delivery_obligations": {
+      "effect_ids": [],
+      "required_pending": 0,
+      "source": "journal",
+      "unsettled": 0
+     },
+     "disk_quota": {
+      "agent": null,
+      "agent_copies": null,
+      "agent_copies_enforced": false,
+      "bytes": null,
+      "host": null,
+      "hosts": {},
+      "level": "unmeasured",
+      "level_with_agent_copies": "unmeasured",
+      "limit_bytes": 1073741824,
+      "measured_at": null,
+      "named_copies": {},
+      "raised_by_human": false,
+      "unregistered": {}
+     },
+     "existing_execution": null,
+     "generation": 1,
+     "legacy_import": null,
+     "measurements": {
+      "attention": [],
+      "business_progress": "draft",
+      "coverage": "unavailable",
+      "intervals": [],
+      "outcomes": [],
+      "quality": [],
+      "source": "journal",
+      "terminal": null,
+      "usage": []
+     },
+     "merge_authority": [],
+     "migration": null,
+     "narrative": null,
+     "notices": {
+      "backlog": 0,
+      "count": 0,
+      "failed": 0,
+      "open": 0,
+      "resolved": 0,
+      "source": "journal",
+      "unresolved_send": 0
+     },
+     "parent": null,
+     "production_history": null,
+     "profile": "lightweight",
+     "pull_requests": [],
+     "records": [],
+     "source": "journal",
+     "source_publication": {
+      "operations": [],
+      "snapshots": []
+     },
+     "startup_profile": "lightweight",
+     "summary": "Fixture work for tests.",
+     "terminal": null,
+     "title": "Fixture work for tests.",
+     "workflow": {
+      "adoption": null,
+      "attempts": [],
+      "control_results": {},
+      "execution_progress": "no_plan",
+      "graph": null,
+      "node_stages": {}
+     },
+     "workspace_settlement": {
+      "inventory": "managed_journal_resources_only",
+      "resources": [],
+      "resources_retired": false,
+      "unretired_resource_count": 0
+     }
+    },
+    "original_request_result": {
+     "created": true,
+     "operation_id": "op_f94d4cd7a49baaf411020cd29abaa5087d50a01748b31e0129c406a5f38f76d6",
+     "revision": 1,
+     "work_item_id": "wi_f94d4cd7a49baaf411020cd29abaa508"
+    }
+   },
+   "schema": "harness.response/v1",
+   "status": "local_committed",
+   "work_item": {
+    "business_progress": "draft",
+    "generation": 1,
+    "id": "wi_f94d4cd7a49baaf411020cd29abaa508",
+    "local_revision": 1
+   }
+  }
+ ],
+ [
+  "start-light",
+  {
+   "capabilities": [
+    {
+     "name": "local_read",
+     "reason": "authenticated_journal_read",
+     "source_revision": 2,
+     "state": "available"
+    },
+    {
+     "name": "local_work",
+     "reason": "current_grant",
+     "source_revision": 2,
+     "state": "available"
+    },
+    {
+     "name": "external_publish",
+     "reason": "adapter_not_connected",
+     "source_revision": 2,
+     "state": "unavailable"
+    },
+    {
+     "name": "terminal_settlement",
+     "reason": "inventory_approval_and_safe_physical_readback_required",
+     "source_revision": 2,
+     "state": "unavailable"
+    }
+   ],
+   "effects": [],
+   "error": null,
+   "next_action": {
+    "intent": "record_work",
+    "reason": "active"
+   },
+   "operation_id": "op_512aa2be0c9b4f3dbeab08ea025fe5ee01d044f5eae4b7fdb865f28fbe7dc579",
+   "request_id": "start",
+   "result": {
+    "current_observation": {
+     "acceptance": [
+      {
+       "ref": "AC-1",
+       "text": "Original facts survive retries"
+      }
+     ],
+     "access_grants": [],
+     "business_progress": "active",
+     "candidates": {
+      "active": null,
+      "items": []
+     },
+     "child_reviews": [],
+     "children": [],
+     "collaborations": [],
+     "control_history": [],
+     "definition": {
+      "acceptance": [
+       "Original facts survive retries"
+      ],
+      "owner": "producer",
+      "resources": [
+       "repo/src",
+       "repo/tests"
+      ],
+      "summary": "Fixture work for tests.",
+      "what": "One preserved result",
+      "why": "A deterministic acceptance exercise"
+     },
+     "definition_revision": 1,
+     "delivery_obligations": {
+      "effect_ids": [],
+      "required_pending": 0,
+      "source": "journal",
+      "unsettled": 0
+     },
+     "disk_quota": {
+      "agent": "producer",
+      "agent_copies": null,
+      "agent_copies_enforced": false,
+      "bytes": null,
+      "host": null,
+      "hosts": {},
+      "level": "unmeasured",
+      "level_with_agent_copies": "unmeasured",
+      "limit_bytes": 1073741824,
+      "measured_at": null,
+      "named_copies": {},
+      "raised_by_human": false,
+      "unregistered": {}
+     },
+     "existing_execution": null,
+     "generation": 1,
+     "legacy_import": null,
+     "measurements": {
+      "attention": [],
+      "business_progress": "active",
+      "coverage": "unavailable",
+      "intervals": [],
+      "outcomes": [],
+      "quality": [],
+      "source": "journal",
+      "terminal": null,
+      "usage": []
+     },
+     "merge_authority": [],
+     "migration": null,
+     "narrative": null,
+     "notices": {
+      "backlog": 0,
+      "count": 0,
+      "failed": 0,
+      "open": 0,
+      "resolved": 0,
+      "source": "journal",
+      "unresolved_send": 0
+     },
+     "parent": null,
+     "production_history": null,
+     "profile": "lightweight",
+     "pull_requests": [],
+     "records": [],
+     "source": "journal",
+     "source_publication": {
+      "operations": [],
+      "snapshots": []
+     },
+     "startup_profile": "lightweight",
+     "summary": "Fixture work for tests.",
+     "terminal": null,
+     "title": "Fixture work for tests.",
+     "workflow": {
+      "adoption": null,
+      "attempts": [],
+      "control_results": {},
+      "execution_progress": "no_plan",
+      "graph": null,
+      "node_stages": {}
+     },
+     "workspace_settlement": {
+      "inventory": "managed_journal_resources_only",
+      "resources": [],
+      "resources_retired": false,
+      "unretired_resource_count": 0
+     }
+    },
+    "original_request_result": {
+     "operation_id": "op_512aa2be0c9b4f3dbeab08ea025fe5ee01d044f5eae4b7fdb865f28fbe7dc579",
+     "revision": 2,
+     "work_item_id": "wi_f94d4cd7a49baaf411020cd29abaa508"
+    }
+   },
+   "schema": "harness.response/v1",
+   "status": "local_committed",
+   "work_item": {
+    "business_progress": "active",
+    "generation": 1,
+    "id": "wi_f94d4cd7a49baaf411020cd29abaa508",
+    "local_revision": 2
+   }
+  }
+ ],
+ [
+  "start-draft",
+  {
+   "capabilities": [
+    {
+     "name": "local_read",
+     "reason": "authenticated_journal_read",
+     "source_revision": 1,
+     "state": "available"
+    },
+    {
+     "name": "local_work",
+     "reason": "no_current_execution_grant",
+     "source_revision": 1,
+     "state": "unavailable"
+    },
+    {
+     "name": "external_publish",
+     "reason": "adapter_not_connected",
+     "source_revision": 1,
+     "state": "unavailable"
+    },
+    {
+     "name": "terminal_settlement",
+     "reason": "inventory_approval_and_safe_physical_readback_required",
+     "source_revision": 1,
+     "state": "unavailable"
+    }
+   ],
+   "effects": [],
+   "error": {
+    "code": "domain_conflict",
+    "reason": "Standard work requires the current adopted plan",
+    "retryable": false
+   },
+   "next_action": {
+    "intent": "adopt_plan",
+    "reason": "draft"
+   },
+   "operation_id": null,
+   "request_id": "start-d",
+   "result": {
+    "current_observation": {
+     "acceptance": [
+      {
+       "ref": "AC-1",
+       "text": "Original facts survive retries"
+      }
+     ],
+     "access_grants": [],
+     "business_progress": "draft",
+     "candidates": {
+      "active": null,
+      "items": []
+     },
+     "child_reviews": [],
+     "children": [],
+     "collaborations": [],
+     "control_history": [],
+     "definition": {
+      "acceptance": [
+       "Original facts survive retries"
+      ],
+      "owner": "producer",
+      "resources": [
+       "repo/src",
+       "repo/tests"
+      ],
+      "summary": "Fixture work for tests.",
+      "what": "One preserved result",
+      "why": "A deterministic acceptance exercise"
+     },
+     "definition_revision": 1,
+     "delivery_obligations": {
+      "effect_ids": [],
+      "required_pending": 0,
+      "source": "journal",
+      "unsettled": 0
+     },
+     "disk_quota": {
+      "agent": null,
+      "agent_copies": null,
+      "agent_copies_enforced": false,
+      "bytes": null,
+      "host": null,
+      "hosts": {},
+      "level": "unmeasured",
+      "level_with_agent_copies": "unmeasured",
+      "limit_bytes": 1073741824,
+      "measured_at": null,
+      "named_copies": {},
+      "raised_by_human": false,
+      "unregistered": {}
+     },
+     "existing_execution": null,
+     "generation": 1,
+     "legacy_import": null,
+     "measurements": {
+      "attention": [],
+      "business_progress": "draft",
+      "coverage": "unavailable",
+      "intervals": [],
+      "outcomes": [],
+      "quality": [],
+      "source": "journal",
+      "terminal": null,
+      "usage": []
+     },
+     "merge_authority": [],
+     "migration": null,
+     "narrative": null,
+     "notices": {
+      "backlog": 0,
+      "count": 0,
+      "failed": 0,
+      "open": 0,
+      "resolved": 0,
+      "source": "journal",
+      "unresolved_send": 0
+     },
+     "parent": null,
+     "production_history": null,
+     "profile": "standard",
+     "pull_requests": [],
+     "records": [],
+     "source": "journal",
+     "source_publication": {
+      "operations": [],
+      "snapshots": []
+     },
+     "startup_profile": "standard",
+     "summary": "Fixture work for tests.",
+     "terminal": null,
+     "title": "Fixture work for tests.",
+     "workflow": {
+      "adoption": null,
+      "attempts": [],
+      "control_results": {},
+      "execution_progress": "no_plan",
+      "graph": null,
+      "node_stages": {}
+     },
+     "workspace_settlement": {
+      "inventory": "managed_journal_resources_only",
+      "resources": [],
+      "resources_retired": false,
+      "unretired_resource_count": 0
+     }
+    },
+    "original_request_result": null
+   },
+   "schema": "harness.response/v1",
+   "status": "rejected",
+   "work_item": {
+    "business_progress": "draft",
+    "generation": 1,
+    "id": "wi_ea6867a82e59b4ab9718092ba2ff55b3",
+    "local_revision": 1
+   }
+  }
+ ],
+ [
+  "profile-standard",
+  {
+   "capabilities": [
+    {
+     "name": "conversation",
+     "reason": "independent",
+     "source_revision": null,
+     "state": "available"
+    }
+   ],
+   "effects": [],
+   "error": {
+    "code": "invalid_input",
+    "reason": "Unsupported business input field: profile",
+    "retryable": false
+   },
+   "next_action": null,
+   "operation_id": null,
+   "request_id": "c2",
+   "result": null,
+   "schema": "harness.response/v1",
+   "status": "rejected",
+   "work_item": null
+  }
+ ],
+ [
+  "operating-area",
+  {
+   "capabilities": [
+    {
+     "name": "conversation",
+     "reason": "independent",
+     "source_revision": null,
+     "state": "available"
+    }
+   ],
+   "effects": [],
+   "error": {
+    "code": "invalid_input",
+    "reason": "Unsupported business input field: operating_area",
+    "retryable": false
+   },
+   "next_action": null,
+   "operation_id": null,
+   "request_id": "c3",
+   "result": null,
+   "schema": "harness.response/v1",
+   "status": "rejected",
+   "work_item": null
+  }
+ ],
+ [
+  "empty-acceptance",
+  {
+   "capabilities": [
+    {
+     "name": "conversation",
+     "reason": "independent",
+     "source_revision": null,
+     "state": "available"
+    }
+   ],
+   "effects": [],
+   "error": {
+    "code": "invalid_input",
+    "reason": "Acceptance criteria are required",
+    "retryable": false
+   },
+   "next_action": null,
+   "operation_id": null,
+   "request_id": "c4",
+   "result": null,
+   "schema": "harness.response/v1",
+   "status": "rejected",
+   "work_item": null
+  }
+ ],
+ [
+  "inspect-draft",
+  {
+   "capabilities": [
+    {
+     "name": "local_read",
+     "reason": "authenticated_journal_read",
+     "source_revision": 1,
+     "state": "available"
+    },
+    {
+     "name": "local_work",
+     "reason": "no_current_execution_grant",
+     "source_revision": 1,
+     "state": "unavailable"
+    },
+    {
+     "name": "external_publish",
+     "reason": "adapter_not_connected",
+     "source_revision": 1,
+     "state": "unavailable"
+    },
+    {
+     "name": "terminal_settlement",
+     "reason": "inventory_approval_and_safe_physical_readback_required",
+     "source_revision": 1,
+     "state": "unavailable"
+    }
+   ],
+   "effects": [],
+   "error": null,
+   "next_action": {
+    "intent": "adopt_plan",
+    "reason": "draft"
+   },
+   "operation_id": null,
+   "request_id": null,
+   "result": {
+    "current_observation": {
+     "acceptance": [
+      {
+       "ref": "AC-1",
+       "text": "Original facts survive retries"
+      }
+     ],
+     "access_grants": [],
+     "business_progress": "draft",
+     "candidates": {
+      "active": null,
+      "items": []
+     },
+     "child_reviews": [],
+     "children": [],
+     "collaborations": [],
+     "control_history": [],
+     "definition": {
+      "acceptance": [
+       "Original facts survive retries"
+      ],
+      "owner": "producer",
+      "resources": [
+       "repo/src",
+       "repo/tests"
+      ],
+      "summary": "Fixture work for tests.",
+      "what": "One preserved result",
+      "why": "A deterministic acceptance exercise"
+     },
+     "definition_revision": 1,
+     "delivery_obligations": {
+      "effect_ids": [],
+      "required_pending": 0,
+      "source": "journal",
+      "unsettled": 0
+     },
+     "disk_quota": {
+      "agent": null,
+      "agent_copies": null,
+      "agent_copies_enforced": false,
+      "bytes": null,
+      "host": null,
+      "hosts": {},
+      "level": "unmeasured",
+      "level_with_agent_copies": "unmeasured",
+      "limit_bytes": 1073741824,
+      "measured_at": null,
+      "named_copies": {},
+      "raised_by_human": false,
+      "unregistered": {}
+     },
+     "existing_execution": null,
+     "generation": 1,
+     "legacy_import": null,
+     "measurements": {
+      "attention": [],
+      "business_progress": "draft",
+      "coverage": "unavailable",
+      "intervals": [],
+      "outcomes": [],
+      "quality": [],
+      "source": "journal",
+      "terminal": null,
+      "usage": []
+     },
+     "merge_authority": [],
+     "migration": null,
+     "narrative": null,
+     "notices": {
+      "backlog": 0,
+      "count": 0,
+      "failed": 0,
+      "open": 0,
+      "resolved": 0,
+      "source": "journal",
+      "unresolved_send": 0
+     },
+     "parent": null,
+     "production_history": null,
+     "profile": "standard",
+     "pull_requests": [],
+     "records": [],
+     "source": "journal",
+     "source_publication": {
+      "operations": [],
+      "snapshots": []
+     },
+     "startup_profile": "standard",
+     "summary": "Fixture work for tests.",
+     "terminal": null,
+     "title": "Fixture work for tests.",
+     "workflow": {
+      "adoption": null,
+      "attempts": [],
+      "control_results": {},
+      "execution_progress": "no_plan",
+      "graph": null,
+      "node_stages": {}
+     },
+     "workspace_settlement": {
+      "inventory": "managed_journal_resources_only",
+      "resources": [],
+      "resources_retired": false,
+      "unretired_resource_count": 0
+     }
+    },
+    "original_request_result": null
+   },
+   "schema": "harness.response/v1",
+   "status": "read_only",
+   "work_item": {
+    "business_progress": "draft",
+    "generation": 1,
+    "id": "wi_ea6867a82e59b4ab9718092ba2ff55b3",
+    "local_revision": 1
+   }
+  }
+ ],
+ [
+  "inspect-light",
+  {
+   "capabilities": [
+    {
+     "name": "local_read",
+     "reason": "authenticated_journal_read",
+     "source_revision": 2,
+     "state": "available"
+    },
+    {
+     "name": "local_work",
+     "reason": "current_grant",
+     "source_revision": 2,
+     "state": "available"
+    },
+    {
+     "name": "external_publish",
+     "reason": "adapter_not_connected",
+     "source_revision": 2,
+     "state": "unavailable"
+    },
+    {
+     "name": "terminal_settlement",
+     "reason": "inventory_approval_and_safe_physical_readback_required",
+     "source_revision": 2,
+     "state": "unavailable"
+    }
+   ],
+   "effects": [],
+   "error": null,
+   "next_action": {
+    "intent": "record_work",
+    "reason": "active"
+   },
+   "operation_id": null,
+   "request_id": null,
+   "result": {
+    "current_observation": {
+     "acceptance": [
+      {
+       "ref": "AC-1",
+       "text": "Original facts survive retries"
+      }
+     ],
+     "access_grants": [],
+     "business_progress": "active",
+     "candidates": {
+      "active": null,
+      "items": []
+     },
+     "child_reviews": [],
+     "children": [],
+     "collaborations": [],
+     "control_history": [],
+     "definition": {
+      "acceptance": [
+       "Original facts survive retries"
+      ],
+      "owner": "producer",
+      "resources": [
+       "repo/src",
+       "repo/tests"
+      ],
+      "summary": "Fixture work for tests.",
+      "what": "One preserved result",
+      "why": "A deterministic acceptance exercise"
+     },
+     "definition_revision": 1,
+     "delivery_obligations": {
+      "effect_ids": [],
+      "required_pending": 0,
+      "source": "journal",
+      "unsettled": 0
+     },
+     "disk_quota": {
+      "agent": "producer",
+      "agent_copies": null,
+      "agent_copies_enforced": false,
+      "bytes": null,
+      "host": null,
+      "hosts": {},
+      "level": "unmeasured",
+      "level_with_agent_copies": "unmeasured",
+      "limit_bytes": 1073741824,
+      "measured_at": null,
+      "named_copies": {},
+      "raised_by_human": false,
+      "unregistered": {}
+     },
+     "existing_execution": null,
+     "generation": 1,
+     "legacy_import": null,
+     "measurements": {
+      "attention": [],
+      "business_progress": "active",
+      "coverage": "unavailable",
+      "intervals": [],
+      "outcomes": [],
+      "quality": [],
+      "source": "journal",
+      "terminal": null,
+      "usage": []
+     },
+     "merge_authority": [],
+     "migration": null,
+     "narrative": null,
+     "notices": {
+      "backlog": 0,
+      "count": 0,
+      "failed": 0,
+      "open": 0,
+      "resolved": 0,
+      "source": "journal",
+      "unresolved_send": 0
+     },
+     "parent": null,
+     "production_history": null,
+     "profile": "lightweight",
+     "pull_requests": [],
+     "records": [],
+     "source": "journal",
+     "source_publication": {
+      "operations": [],
+      "snapshots": []
+     },
+     "startup_profile": "lightweight",
+     "summary": "Fixture work for tests.",
+     "terminal": null,
+     "title": "Fixture work for tests.",
+     "workflow": {
+      "adoption": null,
+      "attempts": [],
+      "control_results": {},
+      "execution_progress": "no_plan",
+      "graph": null,
+      "node_stages": {}
+     },
+     "workspace_settlement": {
+      "inventory": "managed_journal_resources_only",
+      "resources": [],
+      "resources_retired": false,
+      "unretired_resource_count": 0
+     }
+    },
+    "original_request_result": null
+   },
+   "schema": "harness.response/v1",
+   "status": "read_only",
+   "work_item": {
+    "business_progress": "active",
+    "generation": 1,
+    "id": "wi_f94d4cd7a49baaf411020cd29abaa508",
+    "local_revision": 2
+   }
+  }
+ ],
+ [
+  "create_lightweight",
+  {
+   "capabilities": [
+    {
+     "name": "local_read",
+     "reason": "authenticated_journal_read",
+     "source_revision": 1,
+     "state": "available"
+    },
+    {
+     "name": "local_work",
+     "reason": "no_current_execution_grant",
+     "source_revision": 1,
+     "state": "unavailable"
+    },
+    {
+     "name": "external_publish",
+     "reason": "adapter_not_connected",
+     "source_revision": 1,
+     "state": "unavailable"
+    },
+    {
+     "name": "terminal_settlement",
+     "reason": "inventory_approval_and_safe_physical_readback_required",
+     "source_revision": 1,
+     "state": "unavailable"
+    }
+   ],
+   "effects": [],
+   "error": null,
+   "next_action": {
+    "intent": "start_work",
+    "reason": "draft"
+   },
+   "operation_id": "op_e6469044d8dc411738f0e75861a2f632c454480e4facb988dfeb936cd3e790e4",
+   "request_id": "p-create_lightweight",
+   "result": {
+    "current_observation": {
+     "acceptance": [
+      {
+       "ref": "AC-1",
+       "text": "A fixed observable artifact"
+      }
+     ],
+     "access_grants": [],
+     "affiliation": {
+      "candidates": [
+       {
+        "ref": "CR-ONE",
+        "type": "current_result"
+       },
+       {
+        "ref": "OA-PULSE",
+        "type": "operating_area"
+       }
+      ],
+      "execution_authority": false,
+      "reason": "existing_affiliation",
+      "reference": {
+       "ref": "PORTFOLIO-DEFAULT",
+       "type": "portfolio_default"
+      },
+      "state": "admitted",
+      "work_class": null,
+      "work_classes": [
+       "improvement"
+      ]
+     },
+     "business_progress": "draft",
+     "candidates": {
+      "active": null,
+      "items": []
+     },
+     "child_reviews": [],
+     "children": [],
+     "collaborations": [],
+     "control_history": [],
+     "definition": {
+      "acceptance": [
+       "A fixed observable artifact"
+      ],
+      "owner": "producer",
+      "resources": [
+       "repo"
+      ],
+      "summary": "Fixture work for tests.",
+      "what": "Execute a confirmed plan",
+      "why": "Keep the same collaboration facts"
+     },
+     "definition_revision": 1,
+     "delivery_obligations": {
+      "effect_ids": [],
+      "required_pending": 0,
+      "source": "journal",
+      "unsettled": 0
+     },
+     "disk_quota": {
+      "agent": null,
+      "agent_copies": null,
+      "agent_copies_enforced": false,
+      "bytes": null,
+      "host": null,
+      "hosts": {},
+      "level": "unmeasured",
+      "level_with_agent_copies": "unmeasured",
+      "limit_bytes": 1073741824,
+      "measured_at": null,
+      "named_copies": {},
+      "raised_by_human": false,
+      "unregistered": {}
+     },
+     "existing_execution": null,
+     "generation": 1,
+     "legacy_import": null,
+     "measurements": {
+      "attention": [],
+      "business_progress": "draft",
+      "coverage": "unavailable",
+      "intervals": [],
+      "outcomes": [],
+      "quality": [],
+      "source": "journal",
+      "terminal": null,
+      "usage": []
+     },
+     "merge_authority": [],
+     "migration": null,
+     "narrative": null,
+     "notices": {
+      "backlog": 0,
+      "count": 0,
+      "failed": 0,
+      "open": 0,
+      "resolved": 0,
+      "source": "journal",
+      "unresolved_send": 0
+     },
+     "parent": null,
+     "production_history": null,
+     "profile": "lightweight",
+     "pull_requests": [],
+     "records": [],
+     "source": "journal",
+     "source_publication": {
+      "operations": [],
+      "snapshots": []
+     },
+     "startup_profile": "lightweight",
+     "summary": "Fixture work for tests.",
+     "terminal": null,
+     "title": "Fixture work for tests.",
+     "workflow": {
+      "adoption": null,
+      "attempts": [],
+      "control_results": {},
+      "execution_progress": "no_plan",
+      "graph": null,
+      "node_stages": {}
+     },
+     "workspace_settlement": {
+      "inventory": "managed_journal_resources_only",
+      "resources": [],
+      "resources_retired": false,
+      "unretired_resource_count": 0
+     }
+    },
+    "original_request_result": {
+     "created": true,
+     "operation_id": "op_e6469044d8dc411738f0e75861a2f632c454480e4facb988dfeb936cd3e790e4",
+     "revision": 1,
+     "work_item_id": "wi_20261009_132"
+    }
+   },
+   "schema": "harness.response/v1",
+   "status": "local_committed",
+   "work_item": {
+    "business_progress": "draft",
+    "generation": 1,
+    "id": "wi_20261009_132",
+    "local_revision": 1
+   }
+  }
+ ],
+ [
+  "p-start",
+  {
+   "capabilities": [
+    {
+     "name": "local_read",
+     "reason": "authenticated_journal_read",
+     "source_revision": 2,
+     "state": "available"
+    },
+    {
+     "name": "local_work",
+     "reason": "current_grant",
+     "source_revision": 2,
+     "state": "available"
+    },
+    {
+     "name": "external_publish",
+     "reason": "adapter_not_connected",
+     "source_revision": 2,
+     "state": "unavailable"
+    },
+    {
+     "name": "terminal_settlement",
+     "reason": "inventory_approval_and_safe_physical_readback_required",
+     "source_revision": 2,
+     "state": "unavailable"
+    }
+   ],
+   "effects": [],
+   "error": null,
+   "next_action": {
+    "intent": "record_work",
+    "reason": "active"
+   },
+   "operation_id": "op_68085fdecb648ee0a9c78e5ed0944676ade214aaff4774c3cbbd137e1cbe655b",
+   "request_id": "p-start",
+   "result": {
+    "current_observation": {
+     "acceptance": [
+      {
+       "ref": "AC-1",
+       "text": "A fixed observable artifact"
+      }
+     ],
+     "access_grants": [],
+     "affiliation": {
+      "candidates": [
+       {
+        "ref": "CR-ONE",
+        "type": "current_result"
+       },
+       {
+        "ref": "OA-PULSE",
+        "type": "operating_area"
+       }
+      ],
+      "execution_authority": false,
+      "reason": "existing_affiliation",
+      "reference": {
+       "ref": "PORTFOLIO-DEFAULT",
+       "type": "portfolio_default"
+      },
+      "state": "admitted",
+      "work_class": null,
+      "work_classes": [
+       "improvement"
+      ]
+     },
+     "business_progress": "active",
+     "candidates": {
+      "active": null,
+      "items": []
+     },
+     "child_reviews": [],
+     "children": [],
+     "collaborations": [],
+     "control_history": [],
+     "definition": {
+      "acceptance": [
+       "A fixed observable artifact"
+      ],
+      "owner": "producer",
+      "resources": [
+       "repo"
+      ],
+      "summary": "Fixture work for tests.",
+      "what": "Execute a confirmed plan",
+      "why": "Keep the same collaboration facts"
+     },
+     "definition_revision": 1,
+     "delivery_obligations": {
+      "effect_ids": [],
+      "required_pending": 0,
+      "source": "journal",
+      "unsettled": 0
+     },
+     "disk_quota": {
+      "agent": "producer",
+      "agent_copies": null,
+      "agent_copies_enforced": false,
+      "bytes": null,
+      "host": null,
+      "hosts": {},
+      "level": "unmeasured",
+      "level_with_agent_copies": "unmeasured",
+      "limit_bytes": 1073741824,
+      "measured_at": null,
+      "named_copies": {},
+      "raised_by_human": false,
+      "unregistered": {}
+     },
+     "existing_execution": null,
+     "generation": 1,
+     "legacy_import": null,
+     "measurements": {
+      "attention": [],
+      "business_progress": "active",
+      "coverage": "unavailable",
+      "intervals": [],
+      "outcomes": [],
+      "quality": [],
+      "source": "journal",
+      "terminal": null,
+      "usage": []
+     },
+     "merge_authority": [],
+     "migration": null,
+     "narrative": null,
+     "notices": {
+      "backlog": 0,
+      "count": 0,
+      "failed": 0,
+      "open": 0,
+      "resolved": 0,
+      "source": "journal",
+      "unresolved_send": 0
+     },
+     "parent": null,
+     "production_history": null,
+     "profile": "lightweight",
+     "pull_requests": [],
+     "records": [],
+     "source": "journal",
+     "source_publication": {
+      "operations": [],
+      "snapshots": []
+     },
+     "startup_profile": "lightweight",
+     "summary": "Fixture work for tests.",
+     "terminal": null,
+     "title": "Fixture work for tests.",
+     "workflow": {
+      "adoption": null,
+      "attempts": [],
+      "control_results": {},
+      "execution_progress": "no_plan",
+      "graph": null,
+      "node_stages": {}
+     },
+     "workspace_settlement": {
+      "inventory": "managed_journal_resources_only",
+      "resources": [],
+      "resources_retired": false,
+      "unretired_resource_count": 0
+     }
+    },
+    "original_request_result": {
+     "operation_id": "op_68085fdecb648ee0a9c78e5ed0944676ade214aaff4774c3cbbd137e1cbe655b",
+     "revision": 2,
+     "work_item_id": "wi_20261009_132"
+    }
+   },
+   "schema": "harness.response/v1",
+   "status": "local_committed",
+   "work_item": {
+    "business_progress": "active",
+    "generation": 1,
+    "id": "wi_20261009_132",
+    "local_revision": 2
+   }
+  }
+ ],
+ [
+  "p-inspect-create_lightweight",
+  {
+   "capabilities": [
+    {
+     "name": "local_read",
+     "reason": "authenticated_journal_read",
+     "source_revision": 2,
+     "state": "available"
+    },
+    {
+     "name": "local_work",
+     "reason": "current_grant",
+     "source_revision": 2,
+     "state": "available"
+    },
+    {
+     "name": "external_publish",
+     "reason": "adapter_not_connected",
+     "source_revision": 2,
+     "state": "unavailable"
+    },
+    {
+     "name": "terminal_settlement",
+     "reason": "inventory_approval_and_safe_physical_readback_required",
+     "source_revision": 2,
+     "state": "unavailable"
+    }
+   ],
+   "effects": [],
+   "error": null,
+   "next_action": {
+    "intent": "record_work",
+    "reason": "active"
+   },
+   "operation_id": null,
+   "request_id": null,
+   "result": {
+    "current_observation": {
+     "acceptance": [
+      {
+       "ref": "AC-1",
+       "text": "A fixed observable artifact"
+      }
+     ],
+     "access_grants": [],
+     "affiliation": {
+      "candidates": [
+       {
+        "ref": "CR-ONE",
+        "type": "current_result"
+       },
+       {
+        "ref": "OA-PULSE",
+        "type": "operating_area"
+       }
+      ],
+      "execution_authority": false,
+      "reason": "existing_affiliation",
+      "reference": {
+       "ref": "PORTFOLIO-DEFAULT",
+       "type": "portfolio_default"
+      },
+      "state": "admitted",
+      "work_class": null,
+      "work_classes": [
+       "improvement"
+      ]
+     },
+     "business_progress": "active",
+     "candidates": {
+      "active": null,
+      "items": []
+     },
+     "child_reviews": [],
+     "children": [],
+     "collaborations": [],
+     "control_history": [],
+     "definition": {
+      "acceptance": [
+       "A fixed observable artifact"
+      ],
+      "owner": "producer",
+      "resources": [
+       "repo"
+      ],
+      "summary": "Fixture work for tests.",
+      "what": "Execute a confirmed plan",
+      "why": "Keep the same collaboration facts"
+     },
+     "definition_revision": 1,
+     "delivery_obligations": {
+      "effect_ids": [],
+      "required_pending": 0,
+      "source": "journal",
+      "unsettled": 0
+     },
+     "disk_quota": {
+      "agent": "producer",
+      "agent_copies": null,
+      "agent_copies_enforced": false,
+      "bytes": null,
+      "host": null,
+      "hosts": {},
+      "level": "unmeasured",
+      "level_with_agent_copies": "unmeasured",
+      "limit_bytes": 1073741824,
+      "measured_at": null,
+      "named_copies": {},
+      "raised_by_human": false,
+      "unregistered": {}
+     },
+     "existing_execution": null,
+     "generation": 1,
+     "legacy_import": null,
+     "measurements": {
+      "attention": [],
+      "business_progress": "active",
+      "coverage": "unavailable",
+      "intervals": [],
+      "outcomes": [],
+      "quality": [],
+      "source": "journal",
+      "terminal": null,
+      "usage": []
+     },
+     "merge_authority": [],
+     "migration": null,
+     "narrative": null,
+     "notices": {
+      "backlog": 0,
+      "count": 0,
+      "failed": 0,
+      "open": 0,
+      "resolved": 0,
+      "source": "journal",
+      "unresolved_send": 0
+     },
+     "parent": null,
+     "production_history": null,
+     "profile": "lightweight",
+     "pull_requests": [],
+     "records": [],
+     "source": "journal",
+     "source_publication": {
+      "operations": [],
+      "snapshots": []
+     },
+     "startup_profile": "lightweight",
+     "summary": "Fixture work for tests.",
+     "terminal": null,
+     "title": "Fixture work for tests.",
+     "workflow": {
+      "adoption": null,
+      "attempts": [],
+      "control_results": {},
+      "execution_progress": "no_plan",
+      "graph": null,
+      "node_stages": {}
+     },
+     "workspace_settlement": {
+      "inventory": "managed_journal_resources_only",
+      "resources": [],
+      "resources_retired": false,
+      "unretired_resource_count": 0
+     }
+    },
+    "original_request_result": null
+   },
+   "schema": "harness.response/v1",
+   "status": "read_only",
+   "work_item": {
+    "business_progress": "active",
+    "generation": 1,
+    "id": "wi_20261009_132",
+    "local_revision": 2
+   }
+  }
+ ],
+ [
+  "create_draft",
+  {
+   "capabilities": [
+    {
+     "name": "local_read",
+     "reason": "authenticated_journal_read",
+     "source_revision": 1,
+     "state": "available"
+    },
+    {
+     "name": "local_work",
+     "reason": "no_current_execution_grant",
+     "source_revision": 1,
+     "state": "unavailable"
+    },
+    {
+     "name": "external_publish",
+     "reason": "adapter_not_connected",
+     "source_revision": 1,
+     "state": "unavailable"
+    },
+    {
+     "name": "terminal_settlement",
+     "reason": "inventory_approval_and_safe_physical_readback_required",
+     "source_revision": 1,
+     "state": "unavailable"
+    }
+   ],
+   "effects": [],
+   "error": null,
+   "next_action": {
+    "agent_action": "Read existing decisions; ask the human only for an undecided choice; preserve this WI and request",
+    "background_retry": false,
+    "execution_authority": false,
+    "intent": "resolve_business_affiliation",
+    "reason": "business_affiliation_missing"
+   },
+   "operation_id": "op_8e7b536ba70a38febfbed285ba87d7b3cbdb0cdfb2198772608dbf16583bc466",
+   "request_id": "p-create_draft",
+   "result": {
+    "current_observation": {
+     "acceptance": [
+      {
+       "ref": "AC-1",
+       "text": "A fixed observable artifact"
+      }
+     ],
+     "access_grants": [],
+     "affiliation": {
+      "candidates": [
+       {
+        "ref": "CR-ONE",
+        "type": "current_result"
+       },
+       {
+        "ref": "OA-PULSE",
+        "type": "operating_area"
+       }
+      ],
+      "execution_authority": false,
+      "next_action": "review_existing_decisions_then_ask_only_undecided_affiliation",
+      "reason": "business_affiliation_missing",
+      "state": "decision_required",
+      "work_classes": [
+       "improvement"
+      ]
+     },
+     "business_progress": "draft",
+     "candidates": {
+      "active": null,
+      "items": []
+     },
+     "child_reviews": [],
+     "children": [],
+     "collaborations": [],
+     "control_history": [],
+     "definition": {
+      "acceptance": [
+       "A fixed observable artifact"
+      ],
+      "owner": "producer",
+      "resources": [
+       "repo"
+      ],
+      "summary": "Fixture work for tests.",
+      "what": "Execute a confirmed plan",
+      "why": "Keep the same collaboration facts"
+     },
+     "definition_revision": 1,
+     "delivery_obligations": {
+      "effect_ids": [],
+      "required_pending": 0,
+      "source": "journal",
+      "unsettled": 0
+     },
+     "disk_quota": {
+      "agent": null,
+      "agent_copies": null,
+      "agent_copies_enforced": false,
+      "bytes": null,
+      "host": null,
+      "hosts": {},
+      "level": "unmeasured",
+      "level_with_agent_copies": "unmeasured",
+      "limit_bytes": 1073741824,
+      "measured_at": null,
+      "named_copies": {},
+      "raised_by_human": false,
+      "unregistered": {}
+     },
+     "existing_execution": null,
+     "generation": 1,
+     "legacy_import": null,
+     "measurements": {
+      "attention": [],
+      "business_progress": "draft",
+      "coverage": "unavailable",
+      "intervals": [],
+      "outcomes": [],
+      "quality": [],
+      "source": "journal",
+      "terminal": null,
+      "usage": []
+     },
+     "merge_authority": [],
+     "migration": null,
+     "narrative": null,
+     "notices": {
+      "backlog": 0,
+      "count": 0,
+      "failed": 0,
+      "open": 0,
+      "resolved": 0,
+      "source": "journal",
+      "unresolved_send": 0
+     },
+     "parent": null,
+     "production_history": null,
+     "profile": "standard",
+     "pull_requests": [],
+     "records": [],
+     "source": "journal",
+     "source_publication": {
+      "operations": [],
+      "snapshots": []
+     },
+     "startup_profile": "standard",
+     "summary": "Fixture work for tests.",
+     "terminal": null,
+     "title": "Fixture work for tests.",
+     "workflow": {
+      "adoption": null,
+      "attempts": [],
+      "control_results": {},
+      "execution_progress": "no_plan",
+      "graph": null,
+      "node_stages": {}
+     },
+     "workspace_settlement": {
+      "inventory": "managed_journal_resources_only",
+      "resources": [],
+      "resources_retired": false,
+      "unretired_resource_count": 0
+     }
+    },
+    "original_request_result": {
+     "created": true,
+     "operation_id": "op_8e7b536ba70a38febfbed285ba87d7b3cbdb0cdfb2198772608dbf16583bc466",
+     "revision": 1,
+     "work_item_id": "wi_20261009_955"
+    }
+   },
+   "schema": "harness.response/v1",
+   "status": "local_committed",
+   "work_item": {
+    "business_progress": "draft",
+    "generation": 1,
+    "id": "wi_20261009_955",
+    "local_revision": 1
+   }
+  }
+ ],
+ [
+  "p-inspect-create_draft",
+  {
+   "capabilities": [
+    {
+     "name": "local_read",
+     "reason": "authenticated_journal_read",
+     "source_revision": 1,
+     "state": "available"
+    },
+    {
+     "name": "local_work",
+     "reason": "no_current_execution_grant",
+     "source_revision": 1,
+     "state": "unavailable"
+    },
+    {
+     "name": "external_publish",
+     "reason": "adapter_not_connected",
+     "source_revision": 1,
+     "state": "unavailable"
+    },
+    {
+     "name": "terminal_settlement",
+     "reason": "inventory_approval_and_safe_physical_readback_required",
+     "source_revision": 1,
+     "state": "unavailable"
+    }
+   ],
+   "effects": [],
+   "error": null,
+   "next_action": {
+    "agent_action": "Read existing decisions; ask the human only for an undecided choice; preserve this WI and request",
+    "background_retry": false,
+    "execution_authority": false,
+    "intent": "resolve_business_affiliation",
+    "reason": "business_affiliation_missing"
+   },
+   "operation_id": null,
+   "request_id": null,
+   "result": {
+    "current_observation": {
+     "acceptance": [
+      {
+       "ref": "AC-1",
+       "text": "A fixed observable artifact"
+      }
+     ],
+     "access_grants": [],
+     "affiliation": {
+      "candidates": [
+       {
+        "ref": "CR-ONE",
+        "type": "current_result"
+       },
+       {
+        "ref": "OA-PULSE",
+        "type": "operating_area"
+       }
+      ],
+      "execution_authority": false,
+      "next_action": "review_existing_decisions_then_ask_only_undecided_affiliation",
+      "reason": "business_affiliation_missing",
+      "state": "decision_required",
+      "work_classes": [
+       "improvement"
+      ]
+     },
+     "business_progress": "draft",
+     "candidates": {
+      "active": null,
+      "items": []
+     },
+     "child_reviews": [],
+     "children": [],
+     "collaborations": [],
+     "control_history": [],
+     "definition": {
+      "acceptance": [
+       "A fixed observable artifact"
+      ],
+      "owner": "producer",
+      "resources": [
+       "repo"
+      ],
+      "summary": "Fixture work for tests.",
+      "what": "Execute a confirmed plan",
+      "why": "Keep the same collaboration facts"
+     },
+     "definition_revision": 1,
+     "delivery_obligations": {
+      "effect_ids": [],
+      "required_pending": 0,
+      "source": "journal",
+      "unsettled": 0
+     },
+     "disk_quota": {
+      "agent": null,
+      "agent_copies": null,
+      "agent_copies_enforced": false,
+      "bytes": null,
+      "host": null,
+      "hosts": {},
+      "level": "unmeasured",
+      "level_with_agent_copies": "unmeasured",
+      "limit_bytes": 1073741824,
+      "measured_at": null,
+      "named_copies": {},
+      "raised_by_human": false,
+      "unregistered": {}
+     },
+     "existing_execution": null,
+     "generation": 1,
+     "legacy_import": null,
+     "measurements": {
+      "attention": [],
+      "business_progress": "draft",
+      "coverage": "unavailable",
+      "intervals": [],
+      "outcomes": [],
+      "quality": [],
+      "source": "journal",
+      "terminal": null,
+      "usage": []
+     },
+     "merge_authority": [],
+     "migration": null,
+     "narrative": null,
+     "notices": {
+      "backlog": 0,
+      "count": 0,
+      "failed": 0,
+      "open": 0,
+      "resolved": 0,
+      "source": "journal",
+      "unresolved_send": 0
+     },
+     "parent": null,
+     "production_history": null,
+     "profile": "standard",
+     "pull_requests": [],
+     "records": [],
+     "source": "journal",
+     "source_publication": {
+      "operations": [],
+      "snapshots": []
+     },
+     "startup_profile": "standard",
+     "summary": "Fixture work for tests.",
+     "terminal": null,
+     "title": "Fixture work for tests.",
+     "workflow": {
+      "adoption": null,
+      "attempts": [],
+      "control_results": {},
+      "execution_progress": "no_plan",
+      "graph": null,
+      "node_stages": {}
+     },
+     "workspace_settlement": {
+      "inventory": "managed_journal_resources_only",
+      "resources": [],
+      "resources_retired": false,
+      "unretired_resource_count": 0
+     }
+    },
+    "original_request_result": null
+   },
+   "schema": "harness.response/v1",
+   "status": "read_only",
+   "work_item": {
+    "business_progress": "draft",
+    "generation": 1,
+    "id": "wi_20261009_955",
+    "local_revision": 1
+   }
+  }
+ ]
+]

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { dueQuotaRetry, earliestResetAt, MAX_PENDING_QUOTA_RETRIES, MAX_QUOTA_RETRIES, nextQuotaRetries, pendingQuotaRetry, subscriptionResetAt } from '../src/quota-retry.js';
+import { claimQuotaRetry, dueQuotaRetry, earliestResetAt, interruptedQuotaRetries, MAX_PENDING_QUOTA_RETRIES, MAX_QUOTA_RETRIES, nextQuotaRetries, pendingQuotaRetry, subscriptionResetAt } from '../src/quota-retry.js';
 
 const SESSION = "You've hit your session limit · resets 5:20pm (Asia/Taipei)";
 const SLOT = '2026-11-15T09:00:00.000Z';
@@ -19,6 +19,16 @@ describe('subscriptionResetAt', () => {
       .toBe('2026-11-15T09:50:00.000Z');
   });
 
+  it('reads every limit window CC names, including the 5-hour one', () => {
+    // Verbatim from the 2026-11-28 04:42 hypnos run; read at the moment it ended.
+    expect(subscriptionResetAt("You've hit your 5-hour limit · resets 5:40am (Asia/Taipei)", new Date('2026-11-27T20:42:30Z'))
+      ?.toISOString()).toBe('2026-11-27T21:40:00.000Z');
+    for (const window of ['daily', 'Opus', 'Opus weekly', 'usage']) {
+      expect(subscriptionResetAt(`You've hit your ${window} limit · resets 5:20pm (Asia/Taipei)`, AT)?.toISOString()).toBe(RESET);
+    }
+    expect(subscriptionResetAt("You've hit your limit · resets 5:20pm (Asia/Taipei)", AT)?.toISOString()).toBe(RESET);
+  });
+
   it('rolls a time already past today to the next day and honours an explicit date', () => {
     expect(subscriptionResetAt("You've hit your weekly limit · resets 2pm (Asia/Taipei)", AT)?.toISOString())
       .toBe('2026-11-16T06:00:00.000Z');
@@ -31,6 +41,15 @@ describe('subscriptionResetAt', () => {
     expect(subscriptionResetAt(SESSION, inMinute)?.toISOString()).toBe(RESET);
     expect(subscriptionResetAt("You've hit your weekly limit · resets Nov 15, 5:20pm (Asia/Taipei)", inMinute)?.toISOString())
       .toBe(RESET);
+  });
+
+  it('reads a reset only from a notice line, on that line', () => {
+    expect(subscriptionResetAt(`cc exited with code 1\n${SESSION}`, AT)?.toISOString()).toBe(RESET);
+    expect(subscriptionResetAt(`The banner reads: ${SESSION}`, AT)).toBeUndefined();
+    expect(subscriptionResetAt("You've hit your session limit\nresets 5:20pm (Asia/Taipei)", AT)).toBeUndefined();
+    // Only the notice's own " · resets" names its reset; other words that follow do not.
+    expect(subscriptionResetAt("You've hit your 5-hour limit. The dashboard resets 5:20pm (Asia/Taipei).", AT)).toBeUndefined();
+    expect(subscriptionResetAt("You've hit your 5-hour limit, resets 5:20pm (Asia/Taipei)", AT)).toBeUndefined();
   });
 
   it('ignores other failures, unknown zones and resets beyond the wait limit', () => {
@@ -107,6 +126,16 @@ describe('dueQuotaRetry', () => {
     const late = new Date('2026-11-15T09:30:00Z');
     expect(dueQuotaRetry(retries, { definitionHash: 'c'.repeat(64) }, late)).toBeUndefined();
     expect(dueQuotaRetry(retries, { definitionHash: DEF, activatedAt: '2026-11-15T09:23:00.000Z' }, late)).toBeUndefined();
+  });
+  it('marks a due retry started before it runs; a started retry is never due again and is left to the restart', () => {
+    const late = new Date('2026-11-15T09:30:00Z');
+    expect(claimQuotaRetry(retries, LATER, { definitionHash: DEF }, late)).toBeUndefined();
+    expect(claimQuotaRetry(retries, SLOT, { definitionHash: DEF }, new Date('2026-11-15T09:21:00Z'))).toBeUndefined();
+    const claimed = claimQuotaRetry(retries, SLOT, { definitionHash: DEF }, late)!;
+    expect(claimed).toEqual([{ ...retries![0]!, startedAttempt: retries![0]!.attempts }]);
+    expect(dueQuotaRetry(claimed, { definitionHash: DEF }, late)).toBeUndefined();
+    expect(interruptedQuotaRetries(claimed)).toEqual(claimed);
+    expect(interruptedQuotaRetries(retries)).toEqual([]);
   });
 });
 

@@ -37,6 +37,7 @@ function createMockAdapter(id: 'cc' | 'codex' | 'cc-sdk' | 'pi'): ConversationRu
     id,
     events,
     sentMessages,
+    prepareCustody:()=>[],custodyKeys:()=>[],releaseCustody:()=>{},
     spawn: vi.fn(async (config) => {
       const process = processFor(config.tenantId, id);
       processes.set(config.tenantId, process);
@@ -397,7 +398,7 @@ describe('conversation runtime contract', () => {
     cc.events.emit('error', 'member-000:amanda', new Error('429 code=1310 Weekly/Monthly Limit Exhausted'));
     await new Promise((resolve) => setImmediate(resolve));
 
-    expect(cc.kill).toHaveBeenCalledWith('member-000:amanda');
+    expect(cc.kill).toHaveBeenCalledWith('member-000:amanda',{queueDisposition:'transfer'});
     expect(codex.spawn).toHaveBeenCalledOnce();
     expect(codex.send).toHaveBeenCalledWith(
       'member-000:amanda',
@@ -481,7 +482,7 @@ describe('conversation runtime contract', () => {
     cc.events.emit('session-end', 'member-000:amanda', { type: 'rate-limited', retryCount: 1 } satisfies SessionEndReason);
     await new Promise((resolve) => setImmediate(resolve));
 
-    expect(cc.kill).toHaveBeenCalledWith('member-000:amanda');
+    expect(cc.kill).toHaveBeenCalledWith('member-000:amanda',{queueDisposition:'transfer'});
     expect(codex.spawn).toHaveBeenCalledOnce();
     expect(codex.send).toHaveBeenCalledWith(
       'member-000:amanda',
@@ -817,79 +818,15 @@ function restoreEnvVar(key: string, previous: string | undefined): void {
   else process.env[key] = previous;
 }
 
-describe('context auto-compact injection', () => {
-  function ccResultWithContextWindow(usedPct: number, windowSize = 200_000): StreamJsonMessage {
-    return {
-      type: 'result',
-      context_window: { used_percentage: usedPct, context_window_size: windowSize },
-    } as unknown as StreamJsonMessage;
-  }
-
-  it('injects /compact once when used_percentage reaches 80', async () => {
+describe('context compaction', () => {
+  it('Relay never sends /compact on its own, however full a CC result reports the context', async () => {
     const cc = createMockAdapter('cc');
     const manager = createConversationRuntimeManager();
     manager.register(cc);
     await manager.spawn({ tenantId: 't', runtime: 'cc', workspace: '/tmp', sessionId: 's' });
-
-    cc.events.emit('response', 't', ccResultWithContextWindow(79));
-    expect(cc.sentMessages).toHaveLength(0);
-
-    cc.events.emit('response', 't', ccResultWithContextWindow(80));
-    expect(cc.sentMessages).toHaveLength(1);
-    expect(cc.sentMessages[0]).toMatchObject({ type: 'human', content: '/compact' });
-  });
-
-  it('does not inject twice for the same session', async () => {
-    const cc = createMockAdapter('cc');
-    const manager = createConversationRuntimeManager();
-    manager.register(cc);
-    await manager.spawn({ tenantId: 't', runtime: 'cc', workspace: '/tmp', sessionId: 's' });
-
-    cc.events.emit('response', 't', ccResultWithContextWindow(85));
-    cc.events.emit('response', 't', ccResultWithContextWindow(90));
-    cc.events.emit('response', 't', ccResultWithContextWindow(100));
-
-    expect(cc.sentMessages).toHaveLength(1);
-  });
-
-  it('re-injects after kill clears the dedup key', async () => {
-    const cc = createMockAdapter('cc');
-    const manager = createConversationRuntimeManager();
-    manager.register(cc);
-    await manager.spawn({ tenantId: 't', runtime: 'cc', workspace: '/tmp', sessionId: 's-1' });
-
-    cc.events.emit('response', 't', ccResultWithContextWindow(85));
-    expect(cc.sentMessages).toHaveLength(1);
-
-    await manager.kill('t');
-    await manager.spawn({ tenantId: 't', runtime: 'cc', workspace: '/tmp', sessionId: 's-2' });
-
-    cc.events.emit('response', 't', ccResultWithContextWindow(85));
-    expect(cc.sentMessages).toHaveLength(2);
-  });
-
-  it('does not inject for codex adapter', async () => {
-    const cc = createMockAdapter('cc');
-    const codex = createMockAdapter('codex');
-    const manager = createConversationRuntimeManager();
-    manager.register(cc);
-    manager.register(codex);
-    await manager.spawn({ tenantId: 't', workspace: '/tmp', sessionId: 's', conversationRuntimePreference: ['codex'] });
-
-    codex.events.emit('response', 't', ccResultWithContextWindow(100));
-    expect(codex.sentMessages).toHaveLength(0);
-  });
-
-  it('ignores result messages without context_window field', async () => {
-    const cc = createMockAdapter('cc');
-    const manager = createConversationRuntimeManager();
-    manager.register(cc);
-    await manager.spawn({ tenantId: 't', runtime: 'cc', workspace: '/tmp', sessionId: 's' });
-
-    cc.events.emit('response', 't', { type: 'assistant', content: 'hi' } as StreamJsonMessage);
-    cc.events.emit('response', 't', { type: 'result' } as StreamJsonMessage);
-    cc.events.emit('response', 't', { type: 'result', context_window: {} } as unknown as StreamJsonMessage);
-
+    for (const usedPct of [80, 100]) {
+      cc.events.emit('response', 't', { type: 'result', context_window: { used_percentage: usedPct, context_window_size: 200_000 } } as unknown as StreamJsonMessage);
+    }
     expect(cc.sentMessages).toHaveLength(0);
   });
 });
@@ -1161,4 +1098,67 @@ describe('exact human message and native usage identity',()=>{
     expect(capture.begin).toHaveBeenLastCalledWith('cc',expect.objectContaining({sessionId:'cc-session'}),expect.any(String));
     await manager.killAll();manager.dispose();
   });
+});
+
+describe('fallback custody across control and shutdown',()=>{
+  for(const refusal of ['effect','response','no-fallback'] as const)it(`does not acquire or persist the head when fallback is refused for ${refusal}`,async()=>{
+    const cc=createMockAdapter('cc'),codex=createMockAdapter('codex'),retained=vi.fn(),manager=createConversationRuntimeManager({retainQueuedTurns:retained});manager.on('error',()=>{});
+    cc.emitShutdown=()=>new Set();codex.emitShutdown=()=>new Set();manager.register(cc);manager.register(codex);
+    try{
+      await manager.spawn({tenantId:'refusal',runtime:'cc',conversationRuntimePreference:refusal==='no-fallback'?['cc']:['cc','codex'],workspace:'/tmp',sessionId:'original'});await manager.send('refusal',{type:'human',content:'already executed head'});
+      if(refusal==='effect')cc.events.emit('turn-effect','refusal','side-effect-observed');
+      if(refusal==='response')cc.events.emit('response','refusal',{type:'assistant',content:'visible response'});
+      cc.events.emit('error','refusal',new Error('fault'));await new Promise(resolve=>setImmediate(resolve));
+      const control=manager.beginRecoveryControl('refusal');await control.finish('ready');manager.emitShutdown();
+      expect(retained).not.toHaveBeenCalled();expect(codex.spawn).not.toHaveBeenCalled();
+    }finally{manager.dispose();}
+  });
+
+  it('strictly returns only manager-owned fallback turns before control, leaves epochs untouched on failure, and ignores late old work',async()=>{
+    const {createMaintenanceBarrier}=await import('../src/maintenance-barrier.js');
+    const cc=createMockAdapter('cc'),codex=createMockAdapter('codex'),barrier=createMaintenanceBarrier(),start=barrier.startupResumeByKey();
+    const saved:Array<{seq:number;message:StreamJsonMessage}>=[];let diskFails=true;
+    const manager=createConversationRuntimeManager({barrier,retainQueuedTurns:turns=>{if(diskFails)throw new Error('disk full');saved.push(...turns);}});manager.on('error',()=>{});manager.register(cc);manager.register(codex);
+    const gate=Promise.withResolvers<ConversationProcess>();vi.mocked(codex.spawn).mockImplementation(()=>gate.promise);
+    let transferred=false;cc.prepareCustody=()=>[{tenantId:'key',runtime:'cc',turns:transferred?[]:vi.mocked(cc.send).mock.calls.slice(1).map(([,message,turn])=>({message,turn,seq:turn!.arrival!.seq,queuedAt:1})),commit:()=>{transferred=true;}}];
+    let originalEpoch!:import('../src/types.js').RecoveryTicket;start(register=>{register('key',ticket=>{originalEpoch=ticket;});});await manager.waitForRecovery('key');
+    try{
+      await manager.spawn({tenantId:'key',runtime:'cc',conversationRuntimePreference:['cc','codex'],workspace:'/tmp',sessionId:'original'});
+      await manager.send('key',{type:'human',content:'head'},{seq:50});await manager.send('key',{type:'human',content:'tail'},{seq:51});
+      cc.events.emit('error','key',new Error('source failed'));await vi.waitFor(()=>expect(codex.spawn).toHaveBeenCalledOnce());
+      cc.events.emit('response','key',{type:'result',subtype:'success'}); // late bookkeeping cannot change the transferred snapshot
+      expect(manager.getStatus()).toContainEqual(expect.objectContaining({tenantId:'key',state:'busy'}));
+      expect(()=>manager.beginRecoveryControl('key')).toThrow('disk full');expect(originalEpoch.isCurrent()).toBe(true);expect(originalEpoch.signal.aborted).toBe(false);expect(saved).toEqual([]);
+      let admitted=false;const newer=manager.send('key',{type:'human',content:'new N'},{onAccepted:()=>{admitted=true;}});void newer.catch(()=>{});await new Promise(resolve=>setImmediate(resolve));expect(admitted).toBe(false);
+      diskFails=false;const control=manager.beginRecoveryControl('key');expect(saved.map(turn=>[turn.seq,turn.message.content])).toEqual([[50,'head'],[51,'tail']]);expect(originalEpoch.isCurrent()).toBe(false);
+      await manager.kill('key');await manager.spawn({tenantId:'key',runtime:'cc',workspace:'/tmp',sessionId:'new',recoveryTicket:control});await control.finish('ready');await newer;
+      expect(admitted).toBe(true);expect(cc.sentMessages.at(-1)?.content).toBe('new N');
+      gate.resolve(processFor('key','codex'));await new Promise(resolve=>setImmediate(resolve));
+      expect(codex.send).not.toHaveBeenCalled();expect(manager.get('key')?.runtime).toBe('cc');expect(cc.sentMessages.filter(message=>message.content==='new N')).toHaveLength(1);
+    }finally{gate.resolve(processFor('key','codex'));manager.dispose();}
+  });
+
+  it('keeps unadmitted fallback custody visible and blocks new input when replacement and strict shutdown persistence fail',async()=>{
+    const cc=createMockAdapter('cc'),codex=createMockAdapter('codex'),saved:unknown[]=[];let diskFails=true;
+    const manager=createConversationRuntimeManager({retainQueuedTurns:turns=>{if(diskFails)throw new Error('disk full');saved.push(...turns);}});manager.on('error',()=>{});cc.emitShutdown=()=>new Set();codex.emitShutdown=()=>new Set();manager.register(cc);manager.register(codex);vi.mocked(codex.spawn).mockRejectedValue(new Error('replacement unavailable'));
+    let transferred=false;cc.prepareCustody=()=>[{tenantId:'key',runtime:'cc',turns:transferred?[]:vi.mocked(cc.send).mock.calls.slice(1).map(([,message,turn])=>({message,turn,seq:turn!.arrival!.seq,queuedAt:1})),commit:()=>{transferred=true;}}];
+    try{
+      await manager.spawn({tenantId:'key',runtime:'cc',conversationRuntimePreference:['cc','codex'],workspace:'/tmp',sessionId:'original'});await manager.send('key',{type:'human',content:'head'},{seq:50});await manager.send('key',{type:'human',content:'tail'},{seq:51});
+      cc.events.emit('error','key',new Error('source failed'));await vi.waitFor(()=>expect(codex.spawn).toHaveBeenCalledOnce());await new Promise(resolve=>setImmediate(resolve));
+      expect(()=>manager.emitShutdown()).toThrow('disk full');expect(manager.getStatus()).toContainEqual(expect.objectContaining({tenantId:'key',state:'busy'}));expect(saved).toEqual([]);
+      diskFails=false;manager.emitShutdown();expect(saved).toEqual([expect.objectContaining({seq:50}),expect.objectContaining({seq:51})]);
+    }finally{manager.dispose();}
+  });
+});
+
+it('hands only the fallback tail back when its replacement has already admitted the head',async()=>{
+  const cc=createMockAdapter('cc'),codex=createMockAdapter('codex'),saved:import('../src/maintenance-barrier.js').QueuedTurn[]=[],manager=createConversationRuntimeManager({retainQueuedTurns:turns=>{saved.push(...turns);}});manager.on('error',()=>{});manager.register(cc);manager.register(codex);
+  let transferred=false;cc.prepareCustody=()=>[{tenantId:'key',runtime:'cc',turns:transferred?[]:vi.mocked(cc.send).mock.calls.slice(1).map(([,message,turn])=>({message,turn,seq:turn!.arrival!.seq,queuedAt:1})),commit(){transferred=true;}}];
+  Object.assign(codex,{admitsTurns:true});const tail=Promise.withResolvers<void>();vi.mocked(codex.send).mockImplementation(async(_key,message,turn)=>{if(message.content==='head')turn?.arrival?.accepted();else await tail.promise;});
+  try{
+    await manager.spawn({tenantId:'key',runtime:'cc',conversationRuntimePreference:['cc','codex'],workspace:'/tmp',sessionId:'original'});await manager.send('key',{type:'human',content:'head'},{seq:50});await manager.send('key',{type:'human',content:'tail'},{seq:51});
+    cc.events.emit('error','key',new Error('source failed'));await vi.waitFor(()=>expect(codex.send).toHaveBeenCalledTimes(2));
+    const control=manager.beginRecoveryControl('key');expect(saved.map(turn=>[turn.seq,turn.message.content])).toEqual([[51,'tail']]);await manager.kill('key');await control.finish('ready');
+    tail.resolve();await new Promise(resolve=>setImmediate(resolve));expect(saved.map(turn=>turn.seq)).toEqual([51]);
+  }finally{tail.resolve();manager.dispose();}
 });

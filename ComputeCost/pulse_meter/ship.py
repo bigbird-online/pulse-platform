@@ -22,9 +22,26 @@ from typing import Any, Callable, Iterable, Mapping
 
 from . import store
 
-# v2：批内含 session_entrypoints。接收端只收 v2；v1 接收端遇 v2 按“batch header mismatch”整批拒收，
-# 发送端游标不动、记 ship_state 为 failed，接收端升级后下一轮从原处补齐。部署：先升接收端，回滚反序。
-BATCH_SCHEMA = "pulse_meter_batch/v2"
+# v3：wi_claims 行带 parser_version，接收端按解析版本整行合并（store._merge_expr）。发送端只发最新版本。
+# 旧接收端（v2 及更早）只认自己的版本，遇 v3 按“batch header mismatch”整批拒收：发送端游标不动、
+# 记 ship_state 为 failed，接收端升级后下一轮从原处补齐，不会有被旧接收端确认却丢了 parser_version 的行。
+# v2 来自未升级的节点，它的 wi_claims 一律记 parser_version 0（最旧）。
+# wi_evidence、native_sessions 表的行同理：旧接收端按“row table … does not match”整批拒收，游标不动，接收端升级后补齐。
+# v4：wi_evidence 行带 action、request_id。旧接收端（v3 及更早）同样整批拒收 v4，不会确认丢了这两列的行；
+# 接收端收 v4、v3、v2，v3、v2 的 wi_evidence 两列记空串（旧 hook 的记录）。
+# v5：wi_evidence 行另带 start_known。旧接收端（v4 及更早）同样整批拒收 v5；接收端收 v5 到 v2，v4 及更早的
+# start_known 记 0（起止相等的按开始未知办）。旧格式补的空串与 0 只用于首次进库：同一主键已记下的非空值与 1
+# 不被它覆盖（store._merge_expr 的 wi_evidence），v5 已入库、回执丢失后节点回滚按旧格式重发同一行也不改。
+# 批头可带 hook_deployed_at（节点新版 hook 的部署边界，store.HOOK_DEPLOYED）；旧接收端不读批头的这一项，
+# 节点每批都带，接收端升级后下一批补上。
+# session_parents、session_tool_parents 和 tool_parent_retractions 不改批格式：旧接收端遇到未知表按
+# “row table … does not match”整批拒收，游标不动。工具父链墓碑用独立游标，避免旧发送端推进 retractions
+# 后，重新升级时跳过未确认的工具父链墓碑。
+# 部署：先升接收端，再升节点；回滚反序。
+BATCH_SCHEMA = "pulse_meter_batch/v5"
+ACCEPTED_SCHEMAS = (BATCH_SCHEMA, "pulse_meter_batch/v4", "pulse_meter_batch/v3", "pulse_meter_batch/v2")
+JOINED_EVIDENCE_SCHEMAS = (BATCH_SCHEMA, "pulse_meter_batch/v4")     # wi_evidence 行带 action、request_id
+LEGACY_BATCH_SCHEMA = "pulse_meter_batch/v2"
 ACK_SCHEMA = "pulse_meter_ack/v1"
 MAX_ROWS = 5000
 MAX_GZIP_BYTES = 4 * 1024 * 1024
@@ -65,11 +82,15 @@ def _pending_count(conn, acked: Mapping[str, int]) -> int:
 
 
 def header(conn, peer_id: str, *, pending_rows: int) -> dict[str, Any]:
-    return {"schema": BATCH_SCHEMA, "peer": peer_id, "db_epoch": store.meta(conn, "db_epoch"),
+    head = {"schema": BATCH_SCHEMA, "peer": peer_id, "db_epoch": store.meta(conn, "db_epoch"),
             "backlog_bytes": int(store.meta(conn, "backlog_bytes") or 0),
             "backlog_files": int(store.meta(conn, "backlog_files") or 0),
             "pending_rows": pending_rows, "node_seq": int(store.meta(conn, "next_seq") or 1) - 1,
             "source_details": source_details(conn)}
+    deployed = store.meta(conn, store.HOOK_DEPLOYED)
+    if deployed is not None:
+        head[store.HOOK_DEPLOYED] = deployed
+    return head
 
 
 def encode(head: Mapping[str, Any], rows: Iterable[Mapping[str, Any]]) -> bytes:
@@ -227,7 +248,7 @@ def _decode(data: bytes) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         records = [json.loads(line) for line in lines if line.strip()]
     except (OSError, ValueError, EOFError) as exc:
         raise ShipError("batch is not gzip JSONL") from exc
-    if not records or not isinstance(records[0], dict) or records[0].get("schema") != BATCH_SCHEMA:
+    if not records or not isinstance(records[0], dict) or records[0].get("schema") not in ACCEPTED_SCHEMAS:
         raise ShipError("batch header mismatch")
     return records[0], records[1:]
 
@@ -235,6 +256,8 @@ def _decode(data: bytes) -> tuple[dict[str, Any], list[dict[str, Any]]]:
 def apply_batch(central, head: Mapping[str, Any], rows: list[Mapping[str, Any]], *, peer: str,
                 allowed_peers: Iterable[str] | None = None) -> dict[str, Any]:
     """校验并在一个事务里写入一批；返回 ack。central 为已打开的汇总库连接。"""
+    if head.get("schema") not in ACCEPTED_SCHEMAS:
+        raise ShipError("batch header mismatch")
     if head.get("peer") != peer or (allowed_peers is not None and peer not in set(allowed_peers)):
         raise ShipError(f"peer {head.get('peer')!r} is not registered")
     epoch = head.get("db_epoch")
@@ -250,18 +273,39 @@ def apply_batch(central, head: Mapping[str, Any], rows: list[Mapping[str, Any]],
         if not isinstance(seq, int) or isinstance(seq, bool):
             raise ShipError("row has no change_seq")
         top[table] = max(top.get(table, 0), seq)
-        if table == "retractions":
+        if table in ("retractions", "tool_parent_retractions"):
             _check_tombstone(row, peer)
-        clean.append((table, {c: row.get(c) for c in store.COLUMNS[table]}))
+        clean_row = {c: row.get(c) for c in store.COLUMNS[table]}
+        if table == "wi_claims":
+            # v2 批来自未升级的节点，行里没有 parser_version：记 0（最旧），任何新版解析都能整行替换它
+            version = row.get("parser_version", 0) if head.get("schema") != LEGACY_BATCH_SCHEMA else 0
+            if not isinstance(version, int) or isinstance(version, bool) or version < 0:
+                raise ShipError("wi_claims row has an invalid parser_version")
+            clean_row["parser_version"] = version
+        if table == "wi_evidence":
+            # v4 之前的批来自未升级的节点：action、request_id 记空串
+            for column in ("action", "request_id"):
+                value = row.get(column, "") if head.get("schema") in JOINED_EVIDENCE_SCHEMAS else ""
+                if not isinstance(value, str):
+                    raise ShipError("wi_evidence row has an invalid " + column)
+                clean_row[column] = value
+            # v5 之前的批：start_known 记 0
+            known = row.get("start_known", 0) if head.get("schema") == BATCH_SCHEMA else 0
+            if known not in (0, 1) or isinstance(known, bool):
+                raise ShipError("wi_evidence row has an invalid start_known")
+            clean_row["start_known"] = known
+        clean.append((table, clean_row))
     pending = head.get("pending_rows")
     if not isinstance(pending, int) or isinstance(pending, bool) or pending < 0:
         raise ShipError("batch has no pending_rows")
+    deployed = head.get(store.HOOK_DEPLOYED)
+    if deployed is not None and (not isinstance(deployed, str) or store.utc_text(deployed) != deployed):
+        raise ShipError("batch has an invalid hook_deployed_at")
     now = store.utc_now()
     with store.transaction(central) as writer:
         for table, row in clean:
-            if table == "retractions":                # 墓碑：节点已撤销这一行，汇总库删掉它（不留墓碑）
-                if row["table_name"] in store.RETRACTABLE:
-                    writer.delete(row["table_name"], json.loads(row["row_key"]))
+            if table in ("retractions", "tool_parent_retractions"):
+                writer.delete(row["table_name"], json.loads(row["row_key"]))
             else:
                 writer.put(table, row)
         for table in store.FACT_TABLES:
@@ -277,6 +321,9 @@ def apply_batch(central, head: Mapping[str, Any], rows: list[Mapping[str, Any]],
         if head.get("source_details") is not None:
             central.execute("INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                             (f"source_details:{peer}", json.dumps(head["source_details"], separators=(",", ":"))))
+        if deployed is not None:                     # 节点新版 hook 的部署边界：只取最早
+            central.execute("INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET"
+                            " value=min(value, excluded.value)", (f"{store.HOOK_DEPLOYED}:{peer}", deployed))
     return {"schema": ACK_SCHEMA, "acked": top, "applied": {t: n for t, n in writer.applied.items() if n or t in top},
             "central_epoch": store.meta(central, "db_epoch")}
 
@@ -284,7 +331,9 @@ def apply_batch(central, head: Mapping[str, Any], rows: list[Mapping[str, Any]],
 def _check_tombstone(row: Mapping[str, Any], peer: str) -> None:
     """墓碑必须指向白名单里的表、主键形状合法且属于发送节点；不合法整批拒收。"""
     table = row.get("table_name")
-    if table not in store.RETRACTABLE:
+    # 已升级的接收端也能接收先前解析器用通用墓碑表发送的工具父链撤销。
+    if table not in store.RETRACTABLE or (
+            row["t"] == "tool_parent_retractions" and table != "session_tool_parents"):
         raise ShipError(f"tombstone for table {table!r} is not allowed")
     try:
         key = json.loads(row.get("row_key"))

@@ -1216,8 +1216,7 @@ describe('restart admission before stopping a live conversation', () => {
         sessionId: 'retained-session', sessionRef: runtimeAuthorityRef('wrong-session'), runtime: 'pi', usageBinding,
       } } as never,
     });
-    await expect(handleRestart('owner', 'main', { router, runtime: pool, stateManager }))
-      .rejects.toThrow('session reference');
+    expect((await handleRestart('owner','main',{router,runtime:pool,stateManager})).text).toContain('session reference');
     expect(killed).toBe(false);
     expect(spawned).toBe(false);
   });
@@ -2610,4 +2609,51 @@ describe('agy runtime commands', () => {
     expect(result.text).toContain('runtime=agy');
     expect(result.text).toContain('conversationId=conv-123');
   });
+});
+
+
+describe('control command feedback when the only waiting copy cannot be persisted',()=>{
+  for(const [name,command] of [['reset',handleReset],['kill',handleKill],['restart',handleRestart]] as const)
+    it(`/${name} returns a visible failure and keeps the old session, epoch and sole message`,async()=>{
+      const {createMaintenanceBarrier}=await import('../src/maintenance-barrier.js');
+      const {createConversationRuntimeManager}=await import('../src/conversation-runtime.js');
+      const router=setupRouter(),key='owner:main',session:PersistedSession={poolKey:key,agentId:'main',runtime:'cc',sessionId:'uuid-duke',status:'active',lastActivity:1,turnCount:0,maxTurns:100};
+      const stateManager=createStateManager({[key]:session}),barrier=createMaintenanceBarrier(Date.now,{recordTurn:()=>false}),start=barrier.startupResumeByKey(),manager=createConversationRuntimeManager({barrier});
+      let ticket!:import('../src/types.js').RecoveryTicket,finish!:()=>void,plan!:Promise<void>;
+      start(register=>{plan=register(key,async owned=>{ticket=owned;await new Promise<void>(resolve=>{finish=resolve;});});});
+      await vi.waitFor(()=>expect(ticket).toBeDefined());
+      const hold=barrier.hold(60_000);if(!hold.ok)throw new Error('hold refused');
+      const message={type:'human',content:'only copy'} as const;
+      const waiting=barrier.admit(key,'cc',message,{seq:50,resume:true,recovery:ticket,owned:false,accepted:()=>{}});void waiting.catch(()=>{});
+      expect(barrier.status().unsecured).toBe(1);
+      const before=structuredClone(stateManager.getSession(key)),configured=router.getAgents('owner')[0]!.sessionId,signal=ticket.signal;
+      // Exercise restart's ordinary control branch, as with a runtime lacking canonical retry support.
+      const runtime=name==='restart'?{...manager,retryRecovery:undefined}:manager;
+      try{
+        const result=await command('owner','main',{router,runtime,stateManager});
+        expect(result.text).toMatch(/失败|尚未完成/);expect(result.text).toContain('recovery_pending_unsecured');
+        expect(stateManager.getSession(key)).toEqual(before);expect(router.getAgents('owner')[0]!.sessionId).toBe(configured);
+        expect(ticket.signal).toBe(signal);expect(signal.aborted).toBe(false);expect(ticket.canSubmit()).toBe(true);
+        expect(barrier.status().unsecured).toBe(1);expect(barrier.status().queued).toEqual([{tenantId:key,runtime:'cc'}]);
+      }finally{barrier.close(()=>{});finish();await Promise.allSettled([plan,waiting]);manager.dispose();}
+    });
+});
+
+
+it('restart keeps the was-busy wake turn started by a successful canonical recovery',async()=>{
+  const {createMaintenanceBarrier}=await import('../src/maintenance-barrier.js');
+  const {createConversationRuntimeManager}=await import('../src/conversation-runtime.js');
+  const {EventEmitter}=await import('node:events');
+  const router=setupRouter(),key='owner:main',events=new EventEmitter(),stateManager=createStateManager({[key]:{poolKey:key,agentId:'main',runtime:'cc',sessionId:'uuid-duke',status:'active',lastActivity:Date.now(),turnCount:0,maxTurns:100,wasBusyAtShutdown:true}});
+  let live:any;const sent:string[]=[],kill=vi.fn(async()=>{live=undefined;});
+  const barrier=createMaintenanceBarrier(),start=barrier.startupResumeByKey(),runtime=createConversationRuntimeManager({barrier});
+  runtime.register({id:'cc',spawn:async(config:any)=>(live={tenantId:key,runtime:'cc',sessionId:config.sessionId,state:'ready'}),get:()=>live,getAll:()=>live?[live]:[],getStatus:()=>[],send:async(_key:string,message:any)=>{sent.push(message.content);live.state='busy';},kill,killAll:async()=>{},on:events.on.bind(events),dispose:()=>{},emitShutdown:()=>new Set()} as never);
+  let allow=false,initial!:Promise<void>;
+  try{
+    start(register=>{initial=register(key,async ticket=>{if(!allow)throw new Error('initial unavailable');if(!stateManager.getSession(key)?.wasBusyAtShutdown)return;
+      await runtime.spawn({tenantId:key,runtime:'cc',workspace:'/tmp',sessionId:'uuid-duke',recoveryTicket:ticket});await runtime.send(key,{type:'human',content:'resume unfinished turn'},{resume:true,recovery:ticket});stateManager.updateSession(key,{wasBusyAtShutdown:false});
+    });});await expect(initial).rejects.toThrow('initial unavailable');allow=true;
+    const result=await handleRestart('owner','main',{router,runtime,stateManager});
+    expect(result.text).toContain('恢复保留消息');expect(sent).toEqual(['resume unfinished turn']);expect(kill).not.toHaveBeenCalled();expect(runtime.get(key)?.state).toBe('busy');
+  }finally{runtime.dispose();}
 });

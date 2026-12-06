@@ -235,7 +235,7 @@ Codex 的「手机点批准」体验来自 **App 原生 UI + 同一 approval 总
 
 - 启用 AskUserQuestion（去掉 `--disallowed-tools` 对该工具的全局禁用，或仅对实现了 A' 的 channel 放开）
 - 拦截 `tool_use` → 飞书交互卡片 → 用户点选 → **`pool.send` 发送结构化文字 prompt**（非 `tool_result`）
-- 依据：`vultr-pulse-space/memo/decision-2026-05-23-askuserquestion-feishu.md` 探针结论
+- 依据：`pulse-space/memo/2026-05/decision-2026-05-23-askuserquestion-feishu.md` 探针结论
 - TG 对齐放在飞书 UAT 之后（MVS 边界不变）
 
 #### Phase 2 — 完整工具权限 passthrough（战略项）
@@ -331,7 +331,7 @@ flowchart TB
 - [CC headless docs — permission-mode / allowedTools](https://code.claude.com/docs/en/headless)
 - [Codex PermissionRequest hooks](https://developers.openai.com/codex/hooks)
 - Relay: `pool.ts:1027-1068` spawn args, `pool.ts:103-109` AskUserQuestion disallow
-- Relay: `vultr-pulse-space/memo/decision-2026-05-23-askuserquestion-feishu.md` — A' vs tool_result
+- Relay: `pulse-space/memo/2026-05/decision-2026-05-23-askuserquestion-feishu.md` — A' vs tool_result
 - Relay: `feishu.ts:811-856` — 现有 `card.action.trigger` 先例
 
 ---

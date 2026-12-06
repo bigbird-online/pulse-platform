@@ -17,8 +17,11 @@
  *   re-enabled, so a pause PULSE or the human decided stays in force;
  * - at most MAX_AGENT_JOBS managed jobs per owner, each at most hourly
  *   (a single minute in the cron expression), batch runs at most an hour;
+ * - a one-time job (`schedule.at`) names a moment still ahead; once that moment
+ *   has passed it is edited only with a new moment and never re-enabled as is;
  * - a wake job (`wake.workItemId`) reuses the owner's collaboration-inbox gate
- *   and reminder target; a batch job runs in the owner's own workspace.
+ *   and reminder target; a batch job runs in the owner's own workspace and may
+ *   name a top-level `wi`, the WorkItem its runs' usage is booked to.
  *
  * Every change writes cron-jobs.json and its automation-control entry, then
  * reloads the scheduler. Node-placement mode and a held maintenance barrier
@@ -28,8 +31,8 @@ import { lstatSync, readFileSync, renameSync, unlinkSync, writeFileSync } from '
 import { dirname, isAbsolute, join, normalize } from 'node:path';
 import { validate as cronValidate } from 'node-cron';
 import { writeCronJobsConfig } from './runtime-artifact-receipt.js';
-import { loadJobs } from './scheduler.js';
-import { resolveCronJobsStatePath } from './job-store.js';
+import { calendarMinute, loadJobs, scheduleZoneProblem, validScheduleAt, validScheduleZone } from './scheduler.js';
+import { readCronJobsState, resolveCronJobsStatePath } from './job-store.js';
 import type { ScheduledJob } from './types.js';
 
 export const AGENT_JOBS_SCHEMA = 'pulse.agent_jobs/v1';
@@ -49,15 +52,19 @@ export interface AgentJobRequest {
   job_id?: string;
   /** add / edit */
   name?: string;
-  schedule?: { expr?: unknown; tz?: unknown };
+  schedule?: { expr?: unknown; at?: unknown; tz?: unknown };
   prompt?: unknown;
   wake?: { workItemId?: unknown };
   inject_file?: unknown;
   timeout?: unknown;
+  /** Batch jobs: absent keeps the job's WI, "none" clears it, a WI id sets it. */
+  wi?: unknown;
 }
 
 export interface AgentJobsDeps {
   cronJobsPath: string;
+  /** Scheduler run state; unset = the scheduler's own path for `cronJobsPath`. */
+  statePath?: string;
   controlPath: string;
   /** The owner's own workspace, from the agent configuration. */
   workspaceFor(owner: string): string | undefined;
@@ -81,23 +88,66 @@ function readDocument(path: string): CronDocument {
   return value;
 }
 
-function summary(job: ScheduledJob & Record<string, unknown>) {
+/** `firedFor(id)`: the moment the scheduler claimed a one-time job's run for, asked only of one-time jobs. */
+function summary(job: ScheduledJob & Record<string, unknown>, firedFor: (id: string) => string | undefined) {
   return {
     id: job.id, name: job.name, enabled: job.enabled, schedule: job.schedule,
+    // A one-time job that has had its run stays listed and never runs again.
+    ...(job.schedule.at !== undefined ? { fired: firedFor(job.id) === job.schedule.at } : {}),
     kind: job.wake ? 'wake' : 'batch', ...(job.wake ? { workItemId: job.wake.workItemId } : {}),
+    ...(job.wi ? { wi: job.wi } : {}),
     managed: job.managedBy === 'agent', protected: PROTECTED.test(job.id),
   };
 }
 
-/** At most hourly: one fixed minute, a valid expression and time zone. */
-function schedule(value: AgentJobRequest['schedule']): { expr: string; tz: string } {
+/** The wall-clock reading of `instant` in `tz`, as if it were UTC milliseconds. */
+function wallClock(instant: number, tz: string): number {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23',
+    year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric',
+  }).formatToParts(new Date(instant)).map(part => [part.type, Number(part.value)]));
+  return Date.UTC(parts.year!, parts.month! - 1, parts.day!, parts.hour!, parts.minute!);
+}
+
+/**
+ * The minute `at` names: an ISO instant with Z or offset, or `YYYY-MM-DDTHH:MM`
+ * read as wall-clock time in `tz`. Undefined when it is neither, when the day is
+ * not on the calendar (both forms share `calendarMinute`, before any zone or
+ * rounding), or when that wall-clock minute does not exist in `tz` (a
+ * daylight-saving gap).
+ */
+export function onceInstant(at: string, tz: string): Date | undefined {
+  if (validScheduleAt(at)) return new Date(Math.floor(Date.parse(at) / 60_000) * 60_000);
+  const local = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::00)?$/.exec(at);
+  if (!local) return undefined;
+  const [year, month, day, hour, minute] = local.slice(1).map(Number) as [number, number, number, number, number];
+  if (!calendarMinute(year, month, day, hour, minute)) return undefined;
+  const wanted = Date.UTC(year, month - 1, day, hour, minute);
+  let instant = wanted;
+  for (let pass = 0; pass < 3; pass++) instant += wanted - wallClock(instant, tz);
+  return wallClock(instant, tz) === wanted ? new Date(instant) : undefined;
+}
+
+/** A cron schedule at most hourly (one fixed minute), or one moment still ahead; a valid time zone. */
+function schedule(value: AgentJobRequest['schedule'], now: Date): ScheduledJob['schedule'] {
+  const tz = value?.tz === undefined ? 'Asia/Shanghai' : value.tz;
+  if (!validScheduleZone(tz)) fail(scheduleZoneProblem(tz)!);
+  if (value?.at !== undefined) {
+    if (value.expr !== undefined) fail('schedule takes expr or at, not both');
+    const at = typeof value.at === 'string' ? onceInstant(value.at.trim(), tz) : undefined;
+    if (!at) fail('schedule.at must be YYYY-MM-DDTHH:MM (read in schedule.tz) or an ISO time with Z or offset');
+    if (at.getTime() <= now.getTime()) fail(`schedule.at ${at.toISOString()} has already passed (now ${now.toISOString()})`);
+    return { at: at.toISOString(), tz };
+  }
   const expr = typeof value?.expr === 'string' ? value.expr.trim() : '';
-  const tz = typeof value?.tz === 'string' ? value.tz : 'Asia/Shanghai';
   const fields = expr.split(/\s+/);
   if (fields.length !== 5 || !cronValidate(expr)) fail('schedule.expr must be a 5-field cron expression');
   if (!/^\d{1,2}$/.test(fields[0]!) || Number(fields[0]) > 59) fail('schedule runs at most hourly: give one fixed minute');
-  try { new Intl.DateTimeFormat('en-US', { timeZone: tz }); } catch { fail('schedule.tz is not a time zone'); }
   return { expr, tz };
+}
+
+/** A one-time job whose moment has come: it can no longer run as it stands. */
+function passed(job: ScheduledJob, now: Date): boolean {
+  return job.schedule.at !== undefined && Date.parse(job.schedule.at) <= now.getTime();
 }
 
 function prompt(value: unknown): string {
@@ -116,20 +166,26 @@ function inboxOf(jobs: CronDocument['jobs'], owner: string) {
   return { python: inbox.agent.gate.command, script, harness, delivery: inbox.delivery };
 }
 
-function build(request: AgentJobRequest, jobs: CronDocument['jobs'], workspace: string,
+function build(request: AgentJobRequest, jobs: CronDocument['jobs'], workspace: string, now: Date,
   previous?: CronDocument['jobs'][number]): CronDocument['jobs'][number] {
   const owner = request.actor;
   const id = request.job_id!;
+  // An agent-managed job runs one run at a time; a one-time job never more (`jobConcurrency`).
+  if ((request as { maxConcurrent?: unknown }).maxConcurrent !== undefined) fail('maxConcurrent is not taken: an agent-managed job runs one run at a time');
   const name = typeof request.name === 'string' && request.name.trim() ? request.name.trim().slice(0, 80)
     : previous?.name ?? id;
   const wi = request.wake?.workItemId ?? previous?.wake?.workItemId;
+  if (request.wi !== undefined && request.wi !== 'none' && (typeof request.wi !== 'string' || !WI.test(request.wi))) {
+    fail('wi must be a WI id (wi_YYYYMMDD_NNN) or "none"');
+  }
   const base = {
     id, name, enabled: previous?.enabled ?? true, owner, managedBy: 'agent' as const,
-    schedule: request.schedule !== undefined ? schedule(request.schedule) : previous!.schedule,
+    schedule: request.schedule !== undefined ? schedule(request.schedule, now) : previous!.schedule,
   };
   const text = request.prompt !== undefined ? prompt(request.prompt) : previous!.agent.prompt;
   if (wi !== undefined) {
     if (typeof wi !== 'string' || !WI.test(wi)) fail('wake.workItemId must be a WI id');
+    if (request.wi !== undefined && request.wi !== 'none') fail('wi is for batch jobs; a wake job names its WI in wake.workItemId');
     const inbox = inboxOf(jobs, owner);
     if (!inbox.delivery?.to && !inbox.delivery?.feishuOpenId) fail(`${owner}-collab-inbox names no chat to remind`);
     return {
@@ -149,11 +205,12 @@ function build(request: AgentJobRequest, jobs: CronDocument['jobs'], workspace: 
   if (typeof timeout !== 'number' || !Number.isInteger(timeout) || timeout < 60 || timeout > MAX_BATCH_TIMEOUT) {
     fail(`timeout must be 60-${MAX_BATCH_TIMEOUT} seconds`);
   }
+  const usage = request.wi === undefined ? previous?.wi : request.wi === 'none' ? undefined : request.wi as string;
   const inject = request.inject_file ?? previous?.agent.inject_file;
   if (inject !== undefined && (typeof inject !== 'string' || isAbsolute(inject)
     || normalize(inject).startsWith('..'))) fail('inject_file must be a path inside the workspace');
   return {
-    ...base,
+    ...base, ...(usage ? { wi: usage } : {}),
     agent: { workspace, prompt: text, timeout, ...(inject ? { inject_file: inject } : {}) },
     delivery: { mode: 'none' },
   } as CronDocument['jobs'][number];
@@ -202,7 +259,12 @@ export function applyAgentJobs(request: AgentJobRequest, deps: AgentJobsDeps) {
     || !deps.hosted(owner, request.session, request.surface)) fail('not a conversation this Relay hosts for that Agent');
   const document = readDocument(deps.cronJobsPath);
   const own = document.jobs.filter(job => job.owner === owner);
-  if (request.action === 'list') return { schema: AGENT_JOBS_SCHEMA, jobs: own.map(summary) };
+  // One read of the run state per answer, only when a one-time job asks: every
+  // job of one answer is told from the same snapshot.
+  let runState: ReturnType<typeof readCronJobsState> | undefined;
+  const firedFor = (id: string): string | undefined =>
+    (runState ??= readCronJobsState(deps.statePath ?? resolveCronJobsStatePath(deps.cronJobsPath)))[id]?.onceFiredFor;
+  if (request.action === 'list') return { schema: AGENT_JOBS_SCHEMA, jobs: own.map(job => summary(job, firedFor)) };
 
   const refusal = deps.refusal();
   if (refusal) fail(refusal);
@@ -220,13 +282,14 @@ export function applyAgentJobs(request: AgentJobRequest, deps: AgentJobsDeps) {
     if (current) fail('job already exists; use edit');
     if (own.filter(job => job.managedBy === 'agent').length >= MAX_AGENT_JOBS) fail(`at most ${MAX_AGENT_JOBS} agent-managed jobs`);
     const workspace = deps.workspaceFor(owner) ?? fail(`${owner} has no configured workspace`);
-    document.jobs.push(build(request, document.jobs, workspace));
+    document.jobs.push(build(request, document.jobs, workspace, now));
     enabled = true;
   } else if (!current) {
     fail('job not found');
   } else if (request.action === 'edit') {
     if (!managed) fail('only agent-managed jobs are edited here');
-    document.jobs[index] = build(request, document.jobs, current.agent.workspace, current);
+    if (request.schedule === undefined && passed(current, now)) fail('this one-time job\'s moment has passed; edit it with a new schedule');
+    document.jobs[index] = build(request, document.jobs, current.agent.workspace, now, current);
     enabled = document.jobs[index]!.enabled;
   } else if (request.action === 'delete') {
     if (!managed) fail('only agent-managed jobs are deleted; disable this one');
@@ -235,6 +298,7 @@ export function applyAgentJobs(request: AgentJobRequest, deps: AgentJobsDeps) {
   } else {
     enabled = request.action === 'enable';
     if (enabled && !managed) fail('only agent-managed jobs are enabled here; a platform pause stays');
+    if (enabled && passed(current, now)) fail('this one-time job\'s moment has passed; edit it with a new schedule');
     document.jobs[index] = { ...current, enabled };
   }
   validateCandidate(deps.cronJobsPath, document);
@@ -251,5 +315,5 @@ export function applyAgentJobs(request: AgentJobRequest, deps: AgentJobsDeps) {
     fail(`change not applied, configuration restored: ${error instanceof Error ? error.message : String(error)}`);
   }
   const after = document.jobs.find(job => job.id === id);
-  return { schema: AGENT_JOBS_SCHEMA, action: request.action, job: after ? summary(after) : { id, deleted: true } };
+  return { schema: AGENT_JOBS_SCHEMA, action: request.action, job: after ? summary(after, firedFor) : { id, deleted: true } };
 }

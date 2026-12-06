@@ -207,6 +207,12 @@ def test_recovery_reads_a_committed_enter_back_and_reenters_only_as_the_same_tar
     # After the restart Relay reads back from the source session it is on.
     code, back = run(entry, {"ref": ref, "pid": 101, "phase": "readback"}, proc, capsys, monkeypatch)
     assert code == 0 and back["committed"] is True
+    # Its card is the source session's own read: the grant is not there.
+    assert back["start_card"]["local_work"] != "current_grant"
+    # Settled on the session that entered, the same readback briefs that session's grant.
+    code, here = run(entry, {"ref": ref, "pid": 103, "phase": "readback"}, proc, capsys, monkeypatch)
+    assert code == 0 and here["start_card"]["local_work"] == "current_grant"
+    assert here["start_card"]["title"]
     # A second, newly generated target identity cannot reuse the request: this is why the
     # recorded target session must be the one Relay settles on.
     session(proc, 104, "second-target")
@@ -230,3 +236,23 @@ def test_recovery_reads_an_uncommitted_enter_back_as_absent(rig, tmp_path, monke
         code, back = run(entry, {"ref": ref, "pid": pid, "phase": "readback"}, proc, capsys, monkeypatch)
         assert code == 0 and back["committed"] is False
     assert kernel.inspect(Query(target), host.handle)["work_item"]["business_progress"] == "draft"
+
+
+def test_human_continue_here_cards_the_grant_it_moved(rig, monkeypatch, capsys):
+    """/wi continue from another session of the same Agent runs continue_here; its start card
+    reads this session's grant after the move, not the execute's capabilities judged before it."""
+    _, _, kernel, host, wi, proc = rig
+    frontier(kernel, host, wi)
+    entry, ref, request = switch_request(rig, "/wi continue " + wi, "continue-here")
+    (proc.parent / "delivery").mkdir(mode=0o700, exist_ok=True)
+    session(proc, 103, "continue-session")
+    code, taken = run(entry, {**request, "pid": 103}, proc, capsys, monkeypatch)
+    assert code == 0 and taken["status"] == "local_committed", taken
+    work = next(c for c in taken["capabilities"] if c["name"] == "local_work")
+    assert work["reason"] == "held_by_same_agent_in_another_session"
+    assert taken["start_card"]["local_work"] == "current_grant"
+    # The producer's post-commit observation is the card's read: they agree on the grant.
+    seen = next(c for c in taken["latest_observation"]["capabilities"] if c["name"] == "local_work")
+    assert seen["reason"] == "current_grant"
+    assert taken["start_card"]["title"]
+    assert taken["start_card"]["latest_checkpoint"] == "done; next"

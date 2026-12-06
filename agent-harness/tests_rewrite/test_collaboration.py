@@ -144,6 +144,30 @@ def test_full_responsibility_revokes_old_holder_and_retry_survives_generation(ri
     )
 
 
+def test_accepted_responsibility_is_neither_withdrawn_nor_reassigned_and_moves_by_a_new_contract(rig):
+    # reassign_collaboration withdraws first, so it meets the same refusal; the guide
+    # (guide.py) names the successor contract as the way on, never reassign.
+    from harness_rewrite.guide import GUIDES
+    rig.adopt(graph(rig))
+    c = offer(rig, "responsibility")
+    original(respond(rig, c, "accept"))
+    rig.contexts["helper"] = replace(rig.contexts["helper"], generation=2)
+    refusal = "Accepted responsibility needs a new successor contract"
+    withdrawn = rig.send("withdraw_collaboration", {"contract_id": c, "reason": "settle"}, handle="helper")
+    reassigned = rig.send("reassign_collaboration", {"contract_id": c, "reason": "again", "recipients": [
+        {"principal": rig.contexts["third"].principal(), "resources": ["repo"]}]}, handle="helper")
+    for response in (withdrawn, reassigned):
+        assert error(response) == "domain_conflict" and refusal in json.dumps(response["error"])
+    for intent in ("withdraw_collaboration", "reassign_collaboration"):
+        fix = next(r["fix"] for r in GUIDES[intent]["rejections"] if r["reason"] == refusal)
+        assert "offer_collaboration" in fix and "reassign_collaboration" not in fix
+    # The way on: the current holder offers a new responsibility contract.
+    successor = rig.send("offer_collaboration", {"kind": "responsibility", "recipients": [
+        {"principal": rig.contexts["owner"].principal(), "resources": ["repo"]}],
+        "purpose": "Hand the WI back", "required": True, "main_only": False}, handle="helper")
+    assert original(successor)["contract_id"]
+
+
 def test_draft_transfer_never_starts_work_and_old_offers_cannot_restore_rights(rig):
     pending = offer(rig)
     c = offer(rig, "responsibility")

@@ -4,7 +4,7 @@
  */
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { telegramCommandName } from '../src/channels/telegram-intake.js';
@@ -160,6 +160,8 @@ function ccAdapter(options: { spawnDelayMs?: (tenantId: string) => number; recei
     get: vi.fn((tenantId: string) => processes.get(tenantId)),
     getAll: vi.fn(() => [...processes.values()]),
     getStatus: vi.fn(() => []),
+    // Messages remain with the intake journal until receipt; this fake has no runtime FIFO.
+    prepareCustody: () => [], custodyKeys: () => [], releaseCustody: () => {},
     on: vi.fn((event: string, handler: (...args: unknown[]) => void) => { events.on(event, handler); }) as ConversationRuntimeAdapter['on'],
     emitShutdown: vi.fn(() => new Set<string>()),
     dispose: vi.fn(),
@@ -570,4 +572,149 @@ describe('Telegram intake under a durable switch barrier', () => {  const ME = {
       }
     });
   }
+});
+
+// Real intake, the keyed coordinator, and durable pending records share one ordering boundary.
+describe('Telegram keyed startup recovery',()=>{
+  it('keeps a failed chat blocked, serves another chat, and retries its old pending before new input after kill',async()=>{
+    const dir=mkdtempSync(join(tmpdir(),'relay-tg-keyed-'));
+    const configPath=writeConfig(dir),state=memoryState();
+    const seed=(key:string,id:string,text:string,seq:number)=>state.updateSession(key,{poolKey:key,agentId:'pulse',runtime:'cc',sessionId:id,
+      status:'active',lastActivity:Date.now(),turnCount:0,maxTurns:100,pendingMaintenanceTurns:[{seq,queuedAt:Date.now(),message:{type:'human',content:text}}]});
+    seed('owner:pulse','session-a','old-A',50);seed('guest:pulse','session-b','old-B',60);
+    const barrier=createMaintenanceBarrier(Date.now,{recordTurn:turn=>{persistQueuedTurns(state,[turn],Date.now());return true;}});
+    const start=barrier.startupResumeByKey();
+    const {adapter,sent}=ccAdapter({receipts:true});
+    const spawn=adapter.spawn.bind(adapter);
+    let attempts=0;
+    adapter.spawn=vi.fn(async config=>{if(config.tenantId==='owner:pulse'&&++attempts===1)throw new Error('fixture startup failure');return spawn(config);});
+    const runtime=createConversationRuntimeManager({barrier});runtime.register(adapter);
+    const bots=createTelegramBots({runtime,router:createRouter(configPath),stateManager:state});
+    try{
+      await bots.start();
+      textUpdate(CHAT_A,'new-A');textUpdate(CHAT_B,'new-B');
+      start(register=>bots.registerResumed(register));
+      await until(()=>sent.filter(s=>s.tenantId==='guest:pulse').length===2,'healthy chat old and new');
+      expect(sent.filter(s=>s.tenantId==='guest:pulse').map(s=>s.text.split('\n')[0])).toEqual(['old-B','new-B']);
+      expect(sent.filter(s=>s.tenantId==='owner:pulse')).toEqual([]);
+      expect(state.getSession('owner:pulse')?.pendingMaintenanceTurns?.map(t=>t.seq)).toEqual([50]);
+      textUpdate(CHAT_A,'/kill');
+      await until(()=>telegram.state.calls.some(c=>c.method==='sendMessage'&&String(c.payload.text).includes('/restart')),'kill reports retained pending');
+      expect(sent.filter(s=>s.tenantId==='owner:pulse')).toEqual([]);
+      textUpdate(CHAT_A,'/restart');
+      await until(()=>sent.filter(s=>s.tenantId==='owner:pulse').length===2,'explicit retry before waiting live input');
+      expect(sent.filter(s=>s.tenantId==='owner:pulse').map(s=>s.text.split('\n')[0])).toEqual(['old-A','new-A']);
+      expect(state.getSession('owner:pulse')?.pendingMaintenanceTurns).toEqual([]);
+    }finally{bots.stop();runtime.dispose();rmSync(dir,{recursive:true,force:true});}
+  });
+
+  it('keeps a bot with an unknown routing failure behind registration while immediate controls still reply',async()=>{
+    const dir=mkdtempSync(join(tmpdir(),'relay-tg-discovery-'));
+    const configPath=writeConfig(dir),state=memoryState();
+    const barrier=createMaintenanceBarrier(),start=barrier.startupResumeByKey();
+    const {adapter,sent}=ccAdapter({receipts:true});
+    const runtime=createConversationRuntimeManager({barrier});runtime.register(adapter);
+    const router=createRouter(configPath),bots=createTelegramBots({runtime,router,stateManager:state});
+    try{
+      await bots.start();
+      const resolve=router.resolveByBotAgent.bind(router);
+      router.resolveByBotAgent=(agent,id)=>{if(id===String(CHAT_B))throw new Error('fixture registration failure');return resolve(agent,id);};
+      expect(()=>start(register=>bots.registerResumed(register))).not.toThrow();
+      textUpdate(CHAT_A,'must remain behind discovery');
+      await until(()=>acknowledgedThrough(lastUpdateId()),'input recorded while discovery failed');
+      expect(adapter.spawn).not.toHaveBeenCalled();expect(sent).toEqual([]);
+      expect(barrier.status().recovery?.discovering).toBe(false);
+      textUpdate(CHAT_A,'/status');
+      await until(()=>telegram.state.calls.some(call=>call.method==='sendMessage'&&call.payload.chat_id===CHAT_A),'status bypasses failed registration');
+      expect(sent).toEqual([]);
+    }finally{bots.stop();runtime.dispose();rmSync(dir,{recursive:true,force:true});}
+  });
+
+  it('continues later users and bots after one user routing registration fails',async()=>{
+    const dir=mkdtempSync(join(tmpdir(),'relay-tg-registration-isolation-'));
+    const configPath=writeConfig(dir),config=JSON.parse(readFileSync(configPath,'utf8'));
+    config.users.push({userId:'other',chatId:'777888999',defaultAgent:'ken',agents:[{id:'ken',name:'Ken',emoji:'K',botToken:'123456:ken',workspace:dir,sessionId:'session-ken',runtime:'cc'}]});
+    writeFileSync(configPath,JSON.stringify(config));
+    const state=memoryState(),barrier=createMaintenanceBarrier(),start=barrier.startupResumeByKey();
+    const {adapter,sent}=ccAdapter({receipts:true}),runtime=createConversationRuntimeManager({barrier});runtime.register(adapter);
+    const router=createRouter(configPath),bots=createTelegramBots({runtime,router,stateManager:state});
+    state.updateSession('guest:pulse',{poolKey:'guest:pulse',agentId:'pulse',sessionId:'session-b',runtime:'cc',status:'active',lastActivity:Date.now(),turnCount:0,maxTurns:100,
+      pendingMaintenanceTurns:[{seq:50,queuedAt:Date.now(),message:{type:'human',content:'later user old pending'}}]});
+    state.updateSession('other:ken',{poolKey:'other:ken',agentId:'ken',sessionId:'session-ken',runtime:'cc',status:'active',lastActivity:Date.now(),turnCount:0,maxTurns:100,
+      pendingMaintenanceTurns:[{seq:51,queuedAt:Date.now(),message:{type:'human',content:'later bot old pending'}}]});
+    try{
+      await bots.start();
+      const resolve=router.resolveByBotAgent.bind(router);
+      router.resolveByBotAgent=(agent,id)=>{if(agent==='pulse'&&id===String(CHAT_A))throw new Error('unknown key route failure');return resolve(agent,id);};
+      const attempts:Promise<void>[]=[];
+      start(register=>bots.registerResumed((key,operation,owner)=>{const task=register(key,operation,owner);attempts.push(task);return task;}));
+      await Promise.all(attempts);
+      expect(sent.map(turn=>turn.text).sort()).toEqual(['later bot old pending','later user old pending']);
+      await runtime.send('other:ken',{type:'human',content:'later bot new input'});
+      expect(sent.at(-1)).toMatchObject({tenantId:'other:ken',text:'later bot new input'});
+      expect(state.getSession('guest:pulse')?.pendingMaintenanceTurns).toEqual([]);
+      expect(state.getSession('other:ken')?.pendingMaintenanceTurns).toEqual([]);
+    }finally{bots.stop();runtime.dispose();rmSync(dir,{recursive:true,force:true});}
+  });
+});
+
+
+describe('keyed recovery registration across Telegram reload',()=>{
+  it('replaces the stopped owner and lets the native timer drive the fresh callback and current pending',async()=>{
+    const dir=mkdtempSync(join(tmpdir(),'relay-keyed-reload-')),path=writeConfig(dir),state=memoryState();
+    const barrier=createMaintenanceBarrier(),start=barrier.startupResumeByKey();
+    const {adapter,sent}=ccAdapter({receipts:true}),runtime=createConversationRuntimeManager({barrier});runtime.register(adapter);
+    const router=createRouter(path),bots=createTelegramBots({runtime,router,stateManager:state});
+    const owners:unknown[]=[],nativeRuns:string[]=[];
+    try{
+      await bots.start();
+      let discovering=true;
+      const runner:import('../src/types.js').RecoveryTaskRunner=(key,channel,owner)=>{
+        owners.push(owner);
+        const canonical=async(ticket:import('../src/types.js').RecoveryTicket)=>{
+          // The timer uses the same complete canonical flow as index, then the channel fresh-state replay.
+          if(state.getSession(key)?.pendingNativeRollover){nativeRuns.push(key);state.updateSession(key,{pendingNativeRollover:undefined});}
+          await channel(ticket);
+        };
+        if(discovering)return register(key,canonical,owner);
+        barrier.registerRecovery(key,canonical,owner!);return barrier.runRecovery(key);
+      };
+      let register!:import('../src/types.js').RecoveryTaskRunner;
+      start(run=>{register=run;bots.registerResumed(runner);});discovering=false;
+      await runtime.waitForRecovery('owner:pulse');
+      const oldOwner=owners[0] as {isCurrent():boolean};
+      writeConfig(dir,false);router.reload();await bots.reload();expect(oldOwner.isCurrent()).toBe(false);
+      writeConfig(dir);router.reload();await bots.reload();
+      await runtime.waitForRecovery('owner:pulse');
+      expect(owners.at(-2)).not.toBe(oldOwner);
+      state.updateSession('owner:pulse',{poolKey:'owner:pulse',agentId:'pulse',runtime:'cc',sessionId:'reload-session',status:'active',lastActivity:Date.now(),
+        pendingNativeRollover:{requestRef:'original-request'} as never,pendingMaintenanceTurns:[{seq:950,queuedAt:Date.now(),message:{type:'human',content:'pending after reload'}}]});
+      await barrier.runRecovery('owner:pulse'); // the native timer's dispatch
+      expect(nativeRuns).toEqual(['owner:pulse']);
+      expect(sent.map(s=>s.text.split('\n')[0])).toEqual(['pending after reload']);
+      expect(state.getSession('owner:pulse')?.pendingMaintenanceTurns).toEqual([]);
+    }finally{bots.stop();runtime.dispose();rmSync(dir,{recursive:true,force:true});}
+  });
+});
+
+describe('one admission owner across startup replay and Telegram intake',()=>{
+  it('joins waiting seq50 and sends 50,51,journal J,new N exactly once on real receipts',async()=>{
+    const dir=mkdtempSync(join(tmpdir(),'telegram-seq-replay-')),path=writeConfig(dir),state=memoryState(),key='owner:pulse';
+    state.updateSession(key,{poolKey:key,agentId:'pulse',runtime:'cc',sessionId:'original',status:'active',lastActivity:Date.now(),turnCount:0,maxTurns:100});
+    const barrier=createMaintenanceBarrier(Date.now,{recordTurn:turn=>{persistQueuedTurns(state,[turn],Date.now());return true;}}),start=barrier.startupResumeByKey();
+    const {adapter,sent}=ccAdapter({receipts:true}),runtime=createConversationRuntimeManager({barrier});runtime.register(adapter);
+    // This physical process existed before discovery. All sends still use the real manager/barrier.
+    await adapter.spawn({tenantId:key,runtime:'cc',workspace:'/tmp',sessionId:'original'});
+    const waiting=runtime.send(key,{type:'human',content:'50'},{seq:50});void waiting.catch(()=>{});
+    await until(()=>state.getSession(key)?.pendingMaintenanceTurns?.length===1,'waiting copy to acquire durable owner');
+    state.updateSession(key,{pendingMaintenanceTurns:[...state.getSession(key)!.pendingMaintenanceTurns!,{seq:51,queuedAt:Date.now(),message:{type:'human',content:'51'}}]});
+    const prior=createChannelIntakeJournal(state,'telegram:pulse');prior.accept(String(CHAT_A),'9000',{update_id:9000,message:{message_id:9000,date:0,chat:{id:CHAT_A,type:'private'},from:{id:CHAT_A,is_bot:false,first_name:'user'},text:'journal J'}});prior.close();
+    const bots=createTelegramBots({runtime,router:createRouter(path),stateManager:state});
+    try{
+      await bots.start();textUpdate(CHAT_A,'new N');start(register=>bots.registerResumed(register));
+      await until(()=>sent.length===4,'all four real ownership receipts');await waiting;
+      expect(sent.map(s=>s.text.split('\n')[0])).toEqual(['50','51','journal J','new N']);
+      expect(state.getSession(key)?.pendingMaintenanceTurns).toEqual([]);expect(intakeIds(state)).toEqual([]);
+    }finally{bots.stop();runtime.dispose();rmSync(dir,{recursive:true,force:true});}
+  });
 });

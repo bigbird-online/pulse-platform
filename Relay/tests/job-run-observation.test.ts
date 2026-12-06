@@ -15,6 +15,12 @@ describe('native cron result observations',()=>{
     expect(state.lastResult?.runId).toBe('run-one');expect(state.lastResult?.deliveryStatus).toBe('sent');
     expect(JSON.stringify(state)).not.toContain('private');expect(state.currentRun).toBeUndefined();
   });
+  it('keeps the Feishu template caption receipt beside the delivery receipt',()=>{
+    const j=job();const run=startObservation(j,new Date('2026-09-18T04:00:00Z'));
+    expect(finishObservation(j,{...ok,captionStatus:'sent'},run).lastResult?.captionStatus).toBe('sent');
+    expect(finishObservation(j,{...failed,captionStatus:'failed'},run).lastResult?.captionStatus).toBe('failed');
+    expect(finishObservation(j,ok,run).lastResult).not.toHaveProperty('captionStatus');
+  });
   it('records a pre-LLM gate skip as an intended skip',()=>{
     const j=job();const run=startObservation(j,new Date('2026-09-18T04:00:00Z'));
     const state=finishObservation(j,{...ok,deliveryStatus:'skipped',skipped:true,reasonCode:'gate_skip'},run);
@@ -79,5 +85,13 @@ describe('native cron result observations',()=>{
     const state=finishObservation(j,{...ok,deferred:true},run);
     expect(state.lastResult?.deferred).toBe(true);expect(state.lastResult?.artifactVerified).toBeUndefined();
     expect(state.unresolvedResults).toHaveLength(1);
+  });
+  it('keeps the trigger and reason code of a run in its receipt',()=>{
+    const j=job();const run=startObservation(j,new Date('2026-09-18T04:00:00Z'),'cron');
+    for(const reasonCode of ['wake_delivered','wake_not_delivered','automatic_paused']){
+      expect(finishObservation(j,{...ok,skipped:true,deliveryStatus:'skipped',reasonCode},run).lastResult)
+        .toMatchObject({trigger:'cron',reasonCode,skipped:true});
+    }
+    expect(finishObservation(j,ok,startObservation(j)).lastResult).not.toHaveProperty('reasonCode');
   });
 });

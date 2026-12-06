@@ -2,11 +2,13 @@ import {describe,it,expect,beforeEach,afterEach,vi} from 'vitest';
 import {mkdirSync,mkdtempSync,readFileSync,rmSync,statSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {ContextRolloverHints,carriesRolloverHint,compactionSessionRef,resolveContextCompactionsPath,
+import {ContextRolloverHints,carriesRolloverHint,compactionSessionRef,occupancyHintText,resolveContextCompactionsPath,
   resolveContextRolloverStatePath,rolloverHintText,withRolloverHint,withoutRolloverHint} from '../src/context-rollover-hint.js';
 import {bindHumanMessageProof,collaborationRef,humanMessageProof} from '../src/collaboration-capture.js';
 
 const SESSION='5f4add7e-4eff-4878-9c67-5c09e94f17f2';
+// Committed occupancy past 30 万 tokens: with enough compactions, the rollover hint applies.
+const FULL=400_000;
 const compact={type:'system',subtype:'compact_boundary'} as any;
 // What CC print mode forwards for a declare_session_wi call: its tool_result, never the tool-only call.
 const declared=(wi:string,is_error=false,schema='cc_request_wi/v1')=>({type:'user',message:{role:'user',content:[
@@ -20,36 +22,82 @@ describe('context rollover hint',()=>{
     state=join(dir,'context','context-rollover-sessions-v1.json');});
   afterEach(()=>rmSync(dir,{recursive:true,force:true}));
   const env=(extra:Record<string,string>={})=>({PULSE_CONTEXT_COMPACTIONS_PATH:path,...extra}) as NodeJS.ProcessEnv;
+  /** The hint a freshly started Relay gives the session's next turn, once that turn's occupancy is committed past 30 万. */
+  const restoredHint=(tenant:string,session=SESSION)=>{
+    const hints=new ContextRolloverHints(env());
+    hints.occupy(tenant,FULL,session);
+    return hints.take(tenant,session);
+  };
 
-  it('hints once when CC reports the context nearly full',()=>{
-    const hints=new ContextRolloverHints({} as NodeJS.ProcessEnv);
-    hints.observe('t',{type:'result',context_window:{used_percentage:40,context_window_size:200000}} as any);
+  it('never hints on occupancy alone, however full CC reports the context',()=>{
+    const hints=new ContextRolloverHints({RELAY_ROLLOVER_HINT_RATIO:'0.1'} as NodeJS.ProcessEnv);
+    hints.observe('t',{type:'result',context_window:{used_percentage:95,context_window_size:200000}} as any);
     expect(hints.take('t')).toBeUndefined();
-    hints.observe('t',{type:'result',context_window:{used_percentage:65,context_window_size:200000}} as any);
-    const hint=hints.take('t');
-    expect(hint).toContain('本会话上下文已用约 65%');
-    expect(hint).toContain('request_rollover');
+    hints.observe('t',compact);
+    hints.observe('t',compact);
     expect(hints.take('t')).toBeUndefined();
   });
 
   it('from the third compaction on, hints on every turn with the count and occupancy',()=>{
-    const hints=new ContextRolloverHints({RELAY_ROLLOVER_HINT_RATIO:'0.9'} as NodeJS.ProcessEnv);
+    const hints=new ContextRolloverHints({} as NodeJS.ProcessEnv);
     hints.observe('t',{type:'result',modelUsage:{'claude-opus':{contextWindow:1000}}} as any);
     hints.observe('t',compact);
     hints.observe('t',compact);
+    hints.occupy('t',FULL);
     expect(hints.take('t')).toBeUndefined();
     hints.observe('t',compact);
     hints.observe('t',{type:'assistant',message:{usage:{input_tokens:10,cache_read_input_tokens:300}}} as any);
+    hints.occupy('t',FULL);
     const hint=hints.take('t');
     expect(hint).toBe('[Host 上下文提醒，不是人类决定：本会话已压缩 3 次（上下文约 31%）。若你持有仍有工作的 WI，'
-      +'现在先记 checkpoint（已完成、待办、下一步），再对该 WI 执行 request_rollover 并结束本轮；Host 会在新会话里接续。]');
+      +'现在照 pulse_work_item 说明的“换会话”交接。]');
     expect(hints.take('t')).toBe(hint);
     expect(hints.take('t')).toBe(hint);
+  });
+
+  it('names committed occupancy only past 30 万 tokens, per session, until a compaction clears it',()=>{
+    const hints=new ContextRolloverHints(env());
+    hints.occupy('t',300_000,SESSION);
+    expect(hints.occupancyHint('t',SESSION)).toBeUndefined();
+    hints.occupy('t',318_000,SESSION);
+    expect(hints.occupancyHint('t',SESSION)).toBe('[Relay] 上下文已用 31 万 token（过 30 万）。');
+    expect(hints.occupancyHint('t','another-session')).toBeUndefined();
+    // Occupancy never asks for a handover.
+    expect(hints.take('t',SESSION)).toBeUndefined();
+    hints.observe('t',compact,{sessionId:SESSION});
+    expect(hints.occupancyHint('t',SESSION)).toBeUndefined();
+    // A replay of the persisted turn drops the line an earlier dispatch opened it with.
+    const line=occupancyHintText(318_000);
+    const persisted=JSON.parse(JSON.stringify(withRolloverHint({type:'human',content:'go on'},line)));
+    expect(withoutRolloverHint(persisted).content).toBe('go on');
+    expect(withRolloverHint(persisted,rolloverHintText(undefined,3)).content).toBe(`${rolloverHintText(undefined,3)}\n\ngo on`);
+  });
+
+  it('asks for a rollover only with both the compaction count and committed occupancy past 30 万',()=>{
+    const hints=new ContextRolloverHints(env());
+    // Occupancy past 30 万, compactions short of the threshold: the occupancy line only.
+    hints.observe('t',compact,{sessionId:SESSION});
+    hints.observe('t',compact,{sessionId:SESSION});
+    hints.occupy('t',FULL,SESSION);
+    expect(hints.take('t',SESSION)).toBeUndefined();
+    expect(hints.occupancyHint('t',SESSION)).toBe(occupancyHintText(FULL));
+    // Threshold reached, occupancy unknown: a compaction clears it, so no hint at all.
+    hints.observe('t',compact,{sessionId:SESSION});
+    expect(hints.take('t',SESSION)).toBeUndefined();
+    expect(hints.occupancyHint('t',SESSION)).toBeUndefined();
+    // Threshold reached, occupancy committed but not past 30 万: no hint at all.
+    hints.occupy('t',300_000,SESSION);
+    expect(hints.take('t',SESSION)).toBeUndefined();
+    expect(hints.occupancyHint('t',SESSION)).toBeUndefined();
+    // Both: the rollover hint.
+    hints.occupy('t',FULL,SESSION);
+    expect(hints.take('t',SESSION)).toBe(rolloverHintText(undefined,3));
   });
 
   it('the compaction threshold follows RELAY_ROLLOVER_HINT_COMPACTIONS',()=>{
     const hints=new ContextRolloverHints({RELAY_ROLLOVER_HINT_COMPACTIONS:'1'} as NodeJS.ProcessEnv);
     hints.observe('t',compact);
+    hints.occupy('t',FULL);
     expect(hints.take('t')).toContain('本会话已压缩 1 次');
   });
 
@@ -61,6 +109,7 @@ describe('context rollover hint',()=>{
     first.observe(key,compact,{sessionId:SESSION});
     first.forget('pulse');
     first.observe(key,compact,{sessionId:SESSION});
+    first.occupy(key,FULL,SESSION);
     expect(first.take(key,SESSION)).toContain('本会话已压缩 3 次');
 
     const document=JSON.parse(readFileSync(path,'utf8'));
@@ -78,7 +127,10 @@ describe('context rollover hint',()=>{
     expect(readFileSync(state,'utf8')).not.toContain(SESSION);
     expect(readFileSync(state,'utf8')).not.toContain('pulse"');
 
+    // Occupancy is kept in memory only: the restarted Relay hints once a turn commits it again.
     const restarted=new ContextRolloverHints(env());
+    expect(restarted.take(key,SESSION)).toBeUndefined();
+    restarted.occupy(key,FULL,SESSION);
     expect(restarted.take(key,SESSION)).toContain('本会话已压缩 3 次');
     restarted.observe(key,compact,{sessionId:SESSION,wi:'wi_20261101_001'});
     const [row]=JSON.parse(readFileSync(path,'utf8')).sessions;
@@ -107,14 +159,15 @@ describe('context rollover hint',()=>{
   });
 
   it('restores from whichever file holds the later copy, and logs a write that failed',()=>{
-    const hints=new ContextRolloverHints(env({RELAY_ROLLOVER_HINT_RATIO:'0.99'}));
+    const hints=new ContextRolloverHints(env());
     hints.observe('pulse',compact,{sessionId:SESSION});
     hints.observe('pulse',compact,{sessionId:SESSION});
     const two=readFileSync(state,'utf8');
     hints.observe('pulse',compact,{sessionId:SESSION});
     // The third compaction reached only the Stats record.
     writeFileSync(state,two);
-    const restarted=new ContextRolloverHints(env({RELAY_ROLLOVER_HINT_RATIO:'0.99'}));
+    const restarted=new ContextRolloverHints(env());
+    restarted.occupy('pulse',FULL,SESSION);
     expect(restarted.take('pulse',SESSION)).toContain('本会话已压缩 3 次');
     expect(restarted.take('pulse',SESSION)).toContain('本会话已压缩 3 次');
     restarted.observe('pulse',compact,{sessionId:SESSION});
@@ -126,7 +179,7 @@ describe('context rollover hint',()=>{
     const record=readFileSync(path,'utf8');
     ahead.observe('pulse',compact,{sessionId:SESSION});
     writeFileSync(path,record);
-    expect(new ContextRolloverHints(env()).take('pulse',SESSION)).toContain('本会话已压缩 5 次');
+    expect(restoredHint('pulse')).toContain('本会话已压缩 5 次');
 
     // A write that fails is logged, and the other file and the turn go on (the record holds 4).
     const warn=vi.spyOn(console,'warn').mockImplementation(()=>{});
@@ -135,6 +188,7 @@ describe('context rollover hint',()=>{
       mkdirSync(state);
       const failing=new ContextRolloverHints(env());
       failing.observe('pulse',compact,{sessionId:SESSION});
+      failing.occupy('pulse',FULL,SESSION);
       expect(failing.take('pulse',SESSION)).toContain('本会话已压缩 5 次');
       expect(warn).toHaveBeenCalledWith(expect.objectContaining({level:'warn',msg:'Context compaction rollover state write failed'}));
       expect(JSON.parse(readFileSync(path,'utf8')).sessions[0].compactions).toBe(5);
@@ -149,7 +203,7 @@ describe('context rollover hint',()=>{
       document.sessions[0].by_wi=[{wi:null,compactions:2}];
       writeFileSync(file,JSON.stringify(document));
     }
-    expect(new ContextRolloverHints(env()).take('b',SESSION)).toBeUndefined();
+    expect(restoredHint('b')).toBeUndefined();
   });
 
   it('takes the WI only from a successful declaration acknowledgement',()=>{
@@ -174,10 +228,12 @@ describe('context rollover hint',()=>{
   it('stops once the session is replaced by a rollover',()=>{
     const hints=new ContextRolloverHints(env());
     for (let i=0;i<3;i++) hints.observe('pulse',compact,{sessionId:SESSION});
+    hints.occupy('pulse',FULL,SESSION);
     expect(hints.take('pulse',SESSION)).toBeDefined();
     const successor='0a1b2c3d-1111-2222-3333-444455556666';
     expect(hints.take('pulse',successor)).toBeUndefined();
     hints.observe('pulse',{type:'result',context_window:{used_percentage:5}} as any,{sessionId:successor});
+    hints.occupy('pulse',FULL,successor);
     expect(hints.take('pulse',successor)).toBeUndefined();
   });
 
@@ -194,8 +250,10 @@ describe('context rollover hint',()=>{
 
     // Relay restarts and the same session resumes: it still carries the hint, and keeps counting from 3.
     const restarted=new ContextRolloverHints(env(),()=>new Date('2026-11-18T01:00:00Z'));
+    restarted.occupy('a',FULL,A);
     expect(restarted.take('a',A)).toContain('本会话已压缩 3 次');
     restarted.observe('a',compact,{sessionId:A});
+    restarted.occupy('a',FULL,A);
     expect(restarted.take('a',A)).toContain('本会话已压缩 4 次');
     const back=JSON.parse(readFileSync(path,'utf8'));
     expect(back.sessions.find((s:any)=>s.session_ref===compactionSessionRef(A))?.compactions).toBe(4);
@@ -222,9 +280,9 @@ describe('context rollover hint',()=>{
     const hints=new ContextRolloverHints(env());
     for (let i=0;i<3;i++) hints.observe('b',compact,{sessionId:SESSION});
     writeFileSync(state,'{broken');
-    expect(new ContextRolloverHints(env()).take('b',SESSION)).toContain('本会话已压缩 3 次');
+    expect(restoredHint('b')).toContain('本会话已压缩 3 次');
     writeFileSync(path,'{broken');
-    expect(new ContextRolloverHints(env()).take('b',SESSION)).toBeUndefined();
+    expect(restoredHint('b')).toBeUndefined();
   });
 
   it('resolves the file under RELAY_DATA_DIR unless named explicitly',()=>{
@@ -241,7 +299,7 @@ describe('context rollover hint',()=>{
     expect(carriesRolloverHint({type:'human',content:'<task-notification>x</task-notification>'} as any)).toBe(false);
     expect(carriesRolloverHint({type:'human',content:'SCL_HOST_RECOVERY_RESULT: x'} as any)).toBe(false);
     expect(carriesRolloverHint({type:'human',content:'[Host scheduled wake-up] 早报'} as any)).toBe(true);
-    expect(carriesRolloverHint({type:'human',content:'合同投递\n\n[Host internal delivery reference: '+'a'.repeat(64)+'. Relay delivery, not a human message.]'} as any)).toBe(true);
+    expect(carriesRolloverHint({type:'human',content:'合同投递\n\n[Host internal delivery reference: '+'a'.repeat(64)+'.]'} as any)).toBe(true);
     expect(carriesRolloverHint({type:'human',content:'go on'} as any)).toBe(true);
   });
 
@@ -264,14 +322,27 @@ describe('context rollover hint',()=>{
   });
 
   it('removes an earlier hint and keeps the proof, leaving a message without one unchanged',()=>{
-    const message={type:'human',content:rolloverHintText(undefined,3)+'\n\ngo on'} as any;
+    const message=withRolloverHint({type:'human',content:'go on'} as any,rolloverHintText(undefined,3));
     bindHumanMessageProof(message,{ref:'e'.repeat(64),observedAtMs:1700000000000});
     const bare=withoutRolloverHint(message);
     expect(bare.content).toBe('go on');
     expect(humanMessageProof(bare)?.ref).toBe('e'.repeat(64));
     const plain={type:'human',content:'go on'} as any;
     expect(withoutRolloverHint(plain)).toBe(plain);
-    expect(withoutRolloverHint(withRolloverHint({type:'human',content:[{type:'text',text:'see'}]} as any,rolloverHintText(0.7,0))).content)
+    expect(withoutRolloverHint(withRolloverHint({type:'human',content:[{type:'text',text:'see'}]} as any,rolloverHintText(0.7,3))).content)
       .toEqual([{type:'text',text:'see'}]);
+  });
+
+  it('never removes text the human wrote, even when it reads like a Relay hint',()=>{
+    for(const line of [occupancyHintText(400_000),rolloverHintText(undefined,3)]){
+      const written={type:'human',content:`${line}\n\n请继续`} as any;
+      expect(withoutRolloverHint(written)).toBe(written);
+      expect(withoutRolloverHint({type:'human',content:[{type:'text',text:`${line}\n\n`},{type:'text',text:'see'}]} as any).content)
+        .toEqual([{type:'text',text:`${line}\n\n`},{type:'text',text:'see'}]);
+      // Relay's own hint on top of it comes off; the human's line stays.
+      const hinted=JSON.parse(JSON.stringify(withRolloverHint(written,rolloverHintText(0.5,4))));
+      expect(withoutRolloverHint(hinted).content).toBe(written.content);
+      expect(withRolloverHint(hinted,line).content).toBe(`${line}\n\n${written.content}`);
+    }
   });
 });

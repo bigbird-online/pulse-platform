@@ -19,6 +19,10 @@ from .receipt_sources import REGISTRY_SCHEMA
 from .receipts import ReceiptError, canonical, valid_node_identifier
 
 
+# Team registration uses source host names; meter sources use deployment sites.
+_NODE_BY_HOST = {'tcloud-node2': 'tcloud'}
+
+
 def _normalized_root(value: object) -> str:
     if not isinstance(value, str) or not Path(value).is_absolute():
         raise ReceiptError("native roots must be explicit absolute paths")
@@ -61,8 +65,8 @@ def _principal_instant(value: str) -> datetime:
     return parsed.astimezone(timezone.utc)
 
 
-def _relay_principal_history(config: Path, existing: object) -> list[dict[str, str]]:
-    """Append explicit channel-alias principal changes without rewriting history."""
+def _relay_principal_registration(config: Path, existing: object) -> tuple[list[dict[str, str]], list[str]]:
+    """Read current Relay Agents and append alias changes without rewriting history."""
     if not config.is_absolute():
         raise ReceiptError("Relay config path must be explicit and absolute")
     st = config.lstat()
@@ -125,7 +129,8 @@ def _relay_principal_history(config: Path, existing: object) -> list[dict[str, s
                  "effective_from": effective_text, "config_sha256": config_sha}
         history.append(entry)
         latest[alias] = (effective, entry)
-    return sorted(history, key=lambda row: (row["alias"], row["effective_from"], row["config_sha256"]))
+    history.sort(key=lambda row: (row["alias"], row["effective_from"], row["config_sha256"]))
+    return history, sorted(set(current.values()))
 
 
 def candidate_registry(registry: Mapping[str, Any], native: Mapping[str, list[str]]) -> dict[str, Any]:
@@ -231,8 +236,8 @@ def runtime_candidate_registry(registry: Mapping[str, Any], manifest: Path, *,
         raise ReceiptError("loaded Host receipt root is invalid")
     hosts[0]["path"] = str(receipt_root)
     if relay_config is not None:
-        hosts[0]["principal_alias_history"] = _relay_principal_history(
-            relay_config, hosts[0].get("principal_alias_history"))
+        history, agents = _relay_principal_registration(relay_config, hosts[0].get("principal_alias_history"))
+        hosts[0].update(principal_alias_history=history, relay_agents=agents)
     return candidate
 
 
@@ -358,19 +363,35 @@ def workspace_actor_drift(registry: Mapping[str, Any]) -> list[dict[str, str]]:
         return []
     from .agent_tenants import read_team_registry
     try:
-        _, raw = read_team_registry(registry)
+        document, raw = read_team_registry(registry)
     except (OSError, ReceiptError):
         return [{'reason': 'workspace_registry_unreadable'}]
     findings = []
     adopted = registry.get('workspace_registry_sha256')
     if adopted != sha256(raw).hexdigest():
         findings.append({'reason': 'workspace_registry_changed' if adopted else 'workspace_registry_unadopted'})
+    agents_by_node: dict[str, set[str]] = {}
+    for agent, entry in document['agents'].items():
+        channels = entry.get('channels') if isinstance(entry, Mapping) else None
+        if isinstance(channels, list):
+            for channel in channels:
+                host = channel.get('host') if isinstance(channel, Mapping) else None
+                if isinstance(host, str):
+                    agents_by_node.setdefault(_NODE_BY_HOST.get(host, host), set()).add(agent)
+    for source in registry.get('sources', []):
+        node, agents = source.get('node'), source.get('relay_agents')
+        if source.get('kind') == 'relay_host' and isinstance(node, str) and isinstance(agents, list):
+            agents_by_node.setdefault(_NODE_BY_HOST.get(node, node), set()).update(agent for agent in agents if isinstance(agent, str))
     missing = set()
     for source in sources:
         declared, _ = _declared_workspace_rules(registry, source['node'])
         rules = {(r.get('workspace_root'), r.get('agent')) for r in source.get('workspace_actors', [])}
+        node = source['node']
+        local_agents = agents_by_node.get(_NODE_BY_HOST.get(node, node), set())
         for rule in declared:
             root, agent = rule['workspace_root'], rule['agent']
+            if agent not in local_agents:
+                continue
             if not os.path.isdir(root):
                 missing.add((agent, root))
             elif (root, agent) not in rules:

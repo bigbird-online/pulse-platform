@@ -1,12 +1,14 @@
 {
   "schema": "pulse_stats_automation_groups/v1",
   "unassigned": {"id": "ungrouped", "title": "用途待确认"},
+  "inactive": {"id": "inactive", "title": "未激活"},
   "groups": [
     {
       "id": "content",
       "title": "资讯交付",
       "rows": ["morning-news", "daily-companion"],
-      "jobs": ["aki-podcast-[a-z0-9-]+", "pulse-bot-exchange-captions", "ken-wake-(morning|publish)"]
+      "jobs": ["aki-podcast-[a-z0-9-]+", "pulse-bot-exchange-captions", "ken-wake-(morning|publish)",
+               "marsh-daily-stock", "scherzoo-gaokao-[a-z0-9-]+"]
     },
     {
       "id": "patrol",
@@ -18,13 +20,13 @@
       "id": "metabolism",
       "title": "睡眠与整理",
       "rows": [],
-      "jobs": ["hypnos"]
+      "jobs": ["hypnos", "amanda-675-[a-z0-9-]+"]
     },
     {
       "id": "reports",
       "title": "报告与复盘",
       "rows": ["s1-daily", "s1-weekly", "s2-weekly", "s3-weekly"],
-      "jobs": ["vigil-weekly-health-report", "hestia-heartbeat"]
+      "jobs": ["vigil-weekly-health-report", "hestia-heartbeat", "steward-heartbeat", "pulse-weekly-kr-review"]
     },
     {
       "id": "coordination",

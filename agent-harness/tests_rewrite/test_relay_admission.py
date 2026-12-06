@@ -7,6 +7,33 @@ import pytest
 from harness_rewrite import policy, relay_admission as admission
 
 
+def test_oracle_oikos_admission_preserves_existing_bindings(tmp_path):
+    account = tmp_path / 'pulse'
+    release = account / ('releases/PULSE-' + 'a' * 40)
+    source = account / 'Coevolution/Bigbird/Oikos'
+    common = source / '.git'
+    remote = 'https://github.com/bigbird-online/Oikos.git'
+    before = {'surface': 'surface_v1_cloud_linux_c', 'namespace': 'pulse-production',
+              'repositories': [{'repo_id': 'existing'}],
+              'publication_targets': [{'target_id': 'existing'}]}
+    after = copy.deepcopy(before)
+    after['repositories'].append({'repo_id': 'oikos', 'source': str(source), 'common_dir': str(common),
+        'managed_root': str(account / '.local/share/pulse/tools/scl-core/workspaces/bigbird-online/Oikos'),
+        'remote_url': remote})
+    after['publication_targets'].append({'target_id': 'oikos-main', 'repo_id': 'oikos',
+        'remote_url': remote, 'ref': 'refs/heads/main'})
+    after['source_consumers'] = [{'consumer_id': 'oikos-oracle-node-1-source', 'repo_id': 'oikos',
+        'path': str(source), 'common_dir': str(common), 'remote_url': remote, 'branch': 'main'}]
+    assert admission._oracle_oikos_addition(before, after, release)
+    for key in ('repositories', 'publication_targets', 'source_consumers'):
+        bad = copy.deepcopy(after)
+        bad[key].append({'repo_id': 'extra'})
+        assert not admission._oracle_oikos_addition(before, bad, release)
+    bad = copy.deepcopy(after)
+    bad['repositories'][-1]['remote_url'] = 'https://github.com/other/Oikos.git'
+    assert not admission._oracle_oikos_addition(before, bad, release)
+
+
 def write(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value, sort_keys=True) + "\n")
@@ -432,6 +459,46 @@ def test_managed_cd_preparation_requires_exact_release_and_capacity(scene):
         policy.compatible(before, after, relay_release=new)
 
 
+def test_oracle_oikos_addition_needs_the_exact_managed_preparation(scene):
+    from harness_rewrite.model import digest
+    before, after, new, workspace, *_ = scene
+    account = new.parent.parent
+    source = account / 'Coevolution/Bigbird/Oikos'
+    common = source / '.git'
+    remote = 'https://github.com/bigbird-online/Oikos.git'
+    before.update(surface='surface_v1_cloud_linux_c', namespace='pulse-production',
+                  repositories=[], publication_targets=[], views_root=str(workspace / 'native/views'))
+    after.update(before)
+    after['relay_entry'] = str(new / 'Relay/dist/cli.js')
+    after['repositories'] = [{'repo_id': 'oikos', 'source': str(source), 'common_dir': str(common),
+        'managed_root': str(account / '.local/share/pulse/tools/scl-core/workspaces/bigbird-online/Oikos'),
+        'remote_url': remote}]
+    after['publication_targets'] = [{'target_id': 'oikos-main', 'repo_id': 'oikos',
+        'remote_url': remote, 'ref': 'refs/heads/main'}]
+    after['source_consumers'] = [{'consumer_id': 'oikos-oracle-node-1-source', 'repo_id': 'oikos',
+        'path': str(source), 'common_dir': str(common), 'remote_url': remote, 'branch': 'main'}]
+    capacity = workspace / 'capacity.json'
+    write(capacity, {'admission_allowed': True})
+    manifest = new / '.pulse-release-manifest.json'
+    write(manifest, {'schema': 'pulse_relay_immutable_release/v1', 'build_provenance': 'exact_git_archive',
+        'source_sha': 'b' * 40, 'relay_cli_sha256': admission._sha((new / 'Relay/dist/cli.js').read_bytes()),
+        'capacity_admission_receipt': str(capacity), 'capacity_admission_sha256': admission._sha(capacity.read_bytes())})
+    config = workspace / 'relay-config.json'
+    write(config, {'users': []})
+    proof = workspace / 'native/consumer-admissions' / ('b' * 40 + '.json')
+    with pytest.raises(ValueError, match='missing exact native consumer preparation'):
+        policy.compatible(before, after, relay_release=new)
+    write(proof, {'schema': 'pulse_native_consumer_preparation/v1', 'source_revision': 'b' * 40,
+        'release': str(new), 'previous_policy_sha256': digest(before), 'proposed_policy_sha256': digest(after),
+        'config_path': str(config), 'config_sha256': admission._sha(config.read_bytes()),
+        'manifest_sha256': admission._sha(manifest.read_bytes())})
+    proof.chmod(0o600)
+    assert policy.compatible(before, after, relay_release=new)['execution_authority'] is False
+    write(config, {'users': ['changed']})
+    with pytest.raises(ValueError, match='consumer source changed'):
+        policy.compatible(before, after, relay_release=new)
+
+
 @pytest.mark.parametrize('fault',[None,'redirected','different','replaced'])
 def test_original_kernel_source_first_admission_only(scene,fault):
     before,after,new,workspace,*_=scene
@@ -551,3 +618,36 @@ def test_managed_oracle_adoption_admits_only_the_original_shared_codex_account(s
     else:
         with pytest.raises((ValueError, FileNotFoundError)):
             policy.compatible(before, after, relay_release=new)
+
+
+VERIFIER = {"provider": "openai-codex", "model": "gpt-6.1-sol", "thinking": "medium",
+            "tools": ["read", "bash", "edit", "write"]}
+
+
+def test_adoption_may_retune_the_verifier_model_and_thinking(scene):
+    before, after, new, *_ = scene
+    before = {**before, "verification_compute": VERIFIER}
+    retuned = {**VERIFIER, "model": "gpt-6.2-sol", "thinking": "high"}
+    result = policy.compatible(before, {**after, "verification_compute": retuned}, relay_release=new)
+    assert result["execution_authority"] is False
+    narrowed = {**retuned, "tools": ["read", "bash"]}
+    assert policy.compatible(before, {**after, "verification_compute": narrowed},
+                             relay_release=new)["execution_authority"] is False
+
+
+@pytest.mark.parametrize(
+    "change,message",
+    [
+        ({"tools": ["read", "bash", "edit", "write", "grep"]}, "must not widen the admitted tools"),
+        ({"provider": "anthropic"}, "must keep the admitted provider"),
+        ({"thinking": "extreme"}, "verifier computation is invalid"),
+        ({"tools": []}, "verifier computation is invalid"),
+        ({"extra": 1}, "verifier computation is invalid"),
+    ],
+)
+def test_adoption_rejects_a_verifier_change_beyond_model_and_thinking(scene, change, message):
+    before, after, new, *_ = scene
+    before = {**before, "verification_compute": VERIFIER}
+    proposed = {**after, "verification_compute": {**VERIFIER, "model": "gpt-6.2-sol", **change}}
+    with pytest.raises(ValueError, match=message):
+        policy.compatible(before, proposed, relay_release=new)

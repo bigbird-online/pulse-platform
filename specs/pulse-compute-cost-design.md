@@ -41,7 +41,7 @@ pulse_stats_cost_dashboard/v1 → ownermac 本机固定 exporter → 正式 App/
 Stats 发布器在同一个冻结水位携带成果总表、行内引用及无当期用量的成果行，保留原成本/用量视图与金额；不从多个独立分组作笛卡尔连接。行级用量/归属引用可有界展示，但保留完整查询的报告摘要和总引用数。旧不含扩展的发布物仍能显示原成本，新成果区明确未提供。
 
 `canonical_outcomes.py` 只枚举已登记根下规范的 WI Outcome 文件，校验 `verify-work-outcome/v2` 原身份、状态、时间和声明结构，沿原delivery域保存有界脱敏的名称/结论；原文件摘要留在独立evidence。读取既有结论不是重新验收，附属Markdown、嵌套副本和task级回执不增加WI成果数。
-`kernel_outcomes.py` 读取已登记 `harness_core` 来源，即新内核 `stats-facts` 导出（`harness.stats_facts/v1`）中各 WI 的 `completions`。每项是一次 `WorkCompleted`：内核按完成当时的状态给出完成修订号、时间、执行者、标题，以及被接受记录或候选、产物、验收决定的摘要；路径、正文和会话不出内核。同一导出的 `session_writes` 列出原生会话对该 WI 的每次已提交写命令：执行者、提交时间和会话键 `digest(["stats_session_write", native_session_ref])`。会话键是对内核已有会话摘要再做一次带域单向摘要，只有持有原生会话 ID 的读取端能重算比对；原生 ID、surface、内核主体引用、正文与路径都不导出，交付服务等非会话提交不算写入。同一导出的 `rollovers` 列出该 WI 已完成的会话 rollover（后继接受了预留的交接）：时间、代数，以及由持有者自己 `request_rollover` 发起（`agent`）还是人类 `/wi rollover` 发起（`host`）；只预留未接受的交接不计。Stats `wi` 查询据此给出 rollover 次数。ComputeCost 将其映射为 `accepted` delivery（`harness_core_outcome.v1`），身份取（命名空间、WI、完成修订号），两节点读同一导出得到相同事实；同一 WI 重开后再次完成算另一项成果。覆盖分母是导出中的 WI 数：全部可读且带完成列表才为 complete；旧内核导出没有该列表时为 unknown，不当作确证零。
+`kernel_outcomes.py` 读取已登记 `harness_core` 来源，即新内核 `stats-facts` 导出（`harness.stats_facts/v1`）中各 WI 的 `completions`。每项是一次 `WorkCompleted`：内核按完成当时的状态给出完成修订号、时间、执行者、标题，以及被接受记录或候选、产物、验收决定的摘要；路径、正文和会话不出内核。同一导出的 `session_writes` 列出原生会话对该 WI 的每次已提交写命令：执行者、提交时间、会话键 `digest(["stats_session_write", native_session_ref])`，以及该命令的 `request_id` 与 `submitted_via`（新版导出才有；读取端须兼容没有它们的旧导出）。`submitted_via` 为 `relay_host` 表示命令由已安装的 Relay 自己提交（`/wi` 渠道命令、Relay 代办的 Agent 切换、会话交接），由内核按已认证的 Host 路径记进 journal，不取自请求号文本；会话自己的工具调用为 null。精确重试只在这一项上不同时仍算同一请求。会话键是对内核已有会话摘要再做一次带域单向摘要，只有持有原生会话 ID 的读取端能重算比对；原生 ID、surface、内核主体引用、正文与路径都不导出，交付服务等非会话提交不算写入。同一导出的 `rollovers` 列出该 WI 已完成的会话 rollover（后继接受了预留的交接）：时间、代数，以及由持有者自己 `request_rollover` 发起（`agent`）还是人类 `/wi rollover` 发起（`host`）；只预留未接受的交接不计。Stats `wi` 查询据此给出 rollover 次数。ComputeCost 将其映射为 `accepted` delivery（`harness_core_outcome.v1`），身份取（命名空间、WI、完成修订号），两节点读同一导出得到相同事实；同一 WI 重开后再次完成算另一项成果。覆盖分母是导出中的 WI 数：全部可读且带完成列表才为 complete；旧内核导出没有该列表时为 unknown，不当作确证零。
 `outcome_projection.py` 按原发生/接受时间与稳定对象统计，保留状态和已知范围，并带出 `verification_level`（旧发布物无此字段）；内核 `agent_review`（父 WI 持有会话经 `review_child` 关闭的子 WI）映射为 `self_with_controls`，与 `accepted` 并存，Stats 显示“主会话审核通过（非人类验收）”，不当作人类或独立验收；仅评审unknown占位不计成果。同WI的canonical结论追加替代unknown占位不转移其旧approval；已知Outcome冲突仍须明确修订，历史水位不改写。显示数量不是质量通过率，更不是货币收益。
 现行界面已采用该扩展，安装与验证见[Stats基线](stats-query-dashboard.md#已证基线与边界)。Outcome来源完整性、完整WI质量和ROI仍分别检查，不能把一批可读成果称为所有成果已覆盖。
 
@@ -49,7 +49,9 @@ Stats 发布器在同一个冻结水位携带成果总表、行内引用及无�
 
 内核 `stats-facts` 每个 WI 带 `merged_pull_requests`：该 WI 上登记、合并效果观测为成功（内核自己合并并读回）的 PR，含仓库、号、被审提交、合并提交、GitHub 合并时间、内核读回时间、合并轮审核分数、审核轮数与放行方式（审核或人类确认）；不含会话标识。GitHub 上绕过内核合并的 PR 在内核里是失败观测，不出现在列表中。
 `pull_request_outputs.py` 读同一份内核导出，按 WI 与北京时间期间统计；不进 receipt 账本，发布器在缓存的查询视图之后附加 `pull_request_outputs` 与 `pull_request_only_groups`，所以 PR 记录变化不依赖凭据水位。WI 金额取该视图中同一 WI 各行完整或已计价金额之和，`cost_complete` 标明是否完整。
-`pull_request_audit.py` 经 `Scripts/pulse-gh.py` 的只读 `session` 读三仓库近 7 天：`pulls?state=closed&base=main` 的已合并 PR，以及 `commits?sha=main&since=` 沿 first-parent 的单父提交；跳过 PULSE `SCL:` 账本提交，标题 `(#N)` 或 `commits/{sha}/pulls` 关联到已合并 PR 的提交归回 PR。结果写 `~/.local/state/pulse/stats/pr-audit-v1.json`（私有），`Scripts/pulse-stats-cost-refresh.py` 在采集期间用独立线程读取、最多 3 小时一次、单次总时长不超过 5 分钟（超时的仓库未核验），也可手动 `pr-audit`；发布器用 `--pull-request-audit` 读缓存，与内核合并记录对齐成文档级 `pull_request_anomalies`。没有内核记录的 GitHub 合并按 `--kernel-merge-enforced-since`（刷新配置 `kernel_merge_enforced_since`，默认不设）分开：生效日（北京时间）及以后进 `unrecorded_merges` 算异常；未设或更早的进 `unenforced_merges` 只作参考；时间未知的按已强制处理。生效日格式无效时整体未核验（`enforcement_date_invalid`）。直接提交 main 不受生效日影响。仓库、分页或关联读不到时该部分未核验；缓存超过 12 小时整体未核验；内核合并记录未读全时 (a) 未核验。未核验计数为 null，不是 0。
+`pull_request_audit.py` 经 `Scripts/pulse-gh.py` 的只读 `session` 读三仓库近 7 天：`pulls?state=closed&base=main` 的已合并 PR，以及主分支的单父提交。审计先通过 GitHub 固定 main 的 SHA，经同一认证会话刷新 Stats 状态目录下 `pr-audit-git/` 的私有裸仓库（`tree:0` 部分克隆），再从该 SHA 沿第一父提交回溯。镜像不可用时，改用不带日期条件的 `commits?sha=<固定 SHA>` 分页。回溯必须到达根提交或已核验的基点，之后才按提交时间筛选。仅当同仓库上次提交读取完整、其主分支头已核验、上次覆盖起点不晚于本次窗口起点，且本次第一父链到达该头时，才复用该基点和仍在窗口内的旧结果。链不完整、分页超限或关联读取失败时，提交标为未核验，本轮不保存基点。审计跳过 PULSE `SCL:` 账本提交，标题 `(#N)` 或 `commits/{sha}/pulls` 关联到已合并 PR 的提交归回 PR。
+
+结果写 `~/.local/state/pulse/stats/pr-audit-v1.json`（私有），`Scripts/pulse-stats-cost-refresh.py` 在采集期间用独立线程读取、最多 3 小时一次、单次总时长不超过 5 分钟（超时的仓库未核验），也可手动 `pr-audit`；发布器用 `--pull-request-audit` 读缓存，与内核合并记录对齐成文档级 `pull_request_anomalies`。没有内核记录的 GitHub 合并按 `--kernel-merge-enforced-since`（刷新配置 `kernel_merge_enforced_since`，默认不设）分开：生效日（北京时间）及以后进 `unrecorded_merges` 算异常；未设或更早的进 `unenforced_merges` 只作参考；时间未知的按已强制处理。生效日格式无效时整体未核验（`enforcement_date_invalid`）。直接提交 main 不受生效日影响。仓库、分页或关联读不到时该部分未核验；缓存超过 12 小时整体未核验；内核合并记录未读全时 (a) 未核验。未核验计数为 null，不是 0。
 
 `pull_request_bodies.py` 为 Stats 的 `agent_day` 查询采集 PR 正文：同一 GitHub 线程在审计之后、经同一只读 `session`，最多 3 小时一次，过北京时间 0 点后的首次刷新必读（前一天的 `agent_day` 随之齐全；也可手动 `pr-bodies`），按更新时间倒序读三仓库 `pulls?state=all&base=main`，回到上次读取前 1 小时（首次 120 天，最多 30 页），每个 PR 存编号、状态、开启／更新／关闭／合并时刻、标题（300 字）、正文（8000 字，超出标 `body_truncated`）、作者与分支名，合并进 `~/.local/state/pulse/stats/pr-bodies-v1.json`（私有，`pulse_stats_pull_request_bodies/v1`），历史随读取累积、保留 400 天。每个仓库记 `observed_at` 与 `covered_since`：从后者起到前者，有过任何更新的 PR 都在缓存里；与上次读取衔接时沿用上次的起点，超页数时只覆盖到读到的最早更新。读不到的仓库保留原条目与覆盖范围并标 `unverified`；没有任何仓库读到时不写文件。
 已合并 PR 列表另向前读到本月与本周起点中较早者（缓存 `pulls_since`），每条带分支名 `head_ref`；(a) 仍只取近 7 天。`pull_request_anomalies.unregistered_pull_requests` 按发布期间（today/week/month，北京时间半开区间，带 `from_date`/`to_date`）列出该期间合并、没有任何 WI 内核合并记录的 PR：`count`、按分支前缀 `<agent>/`（须是团队登记表 Agent）提示的 `agents` 计数、`unhinted_count` 与至多 20 条 `items`。缓存过期、任一仓库 PR 列表或内核合并记录未读全、`pulls_since` 晚于期间起点时该期间未核验，计数为 null。它只作提示，不进 `pull_request_outputs`、每 PR 成本或 Agent 归属；GitHub 读取频率不变。
@@ -202,7 +204,7 @@ Actor attribution 和 task attribution 分开投影。`cron`/`none` 是有证据
 
 ### Stats的只读消费边界
 
-现行Stats四栏五行预览与可放大的完整八列明细共享同一发布数据和查询选择，不重计价、不拼独立分组。五卡片的折叠、文字层次和双行菜单由[呈现规范](stats-presentation.md)负责，不改变Receipt或查询结果。
+现行Stats按 Agent 汇总的卡片与可放大的完整八列明细共享同一发布数据和查询选择，不重计价、不拼独立分组。五卡片的折叠、文字层次和双行菜单由[呈现规范](stats-presentation.md)负责，不改变Receipt或查询结果。
 CODEX本周百分比是独立账号额度；Oikos是资源条件；SCL负责人/事项年龄/请求与自动任务暂停也是独立事实，不成为Token、Outcome、执行成功或ROI依据。来源缺口必须点名并说明影响，微额/未知不因呈现美化变零。2026-09-19用户确认新版本基本符合预期，完成本轮呈现与已登记同步路径的体验收尾，不代表原R1–R4、S5/S6或全部历史能力完成。
 
 ### 兼容与未完成范围
@@ -955,7 +957,7 @@ active-canary lease，lease 存在时拒绝无关 apply，直到 promote 或指�
 
 ### 7.1 Stats
 
-现行接线是协作凭据 query → `pulse_stats_cost_dashboard/v1` → 固定 exporter → App；详见[仪表盘设计](stats-query-dashboard.md)。同水位原查询、发布物、App 缓存的数量、金额与联合分组必须一致；客户端不计价、不从独立分组拼表。
+现行接线是协作凭据 query → `pulse_stats_cost_dashboard/v1` → 固定 exporter → App；详见[仪表盘设计](stats-query-dashboard.md)。同水位原查询、发布物、App 缓存的数量、金额与联合分组必须一致；客户端不计价、不从独立分组拼表。meter 发布（现行）没有可在读取端重跑的原查询：部署验收核对发布物与发布者凭据、发布物与 App 缓存一致，计算正确性归 meter 引擎的合同测试（分工见[仪表盘设计](stats-query-dashboard.md#验证与发布门)）。
 
 查询的每个 `cost`（摘要与分组）带 `priced_machine_cash_usd`（已计价合计：本次选择中全部已计价用量行的标准金额之和，不论完整性原因）与 `priced_event_count`（这些行的条数）。二者不改变 `machine_cash_usd`/`partial_machine_cash_usd` 的含义：完整时与 `machine_cash_usd` 相等，存在 partial 时与之相等，`join_conflict` 扣住 partial 时仍给出已计价行之和；没有已计价行时为 null。已计价条数加未计价条数等于该范围用量记录数，exporter 按此校验；缺这两个字段的旧发布物仍可读，因此 Stats 读取端须先于发布器部署。
 
@@ -1091,7 +1093,13 @@ Relay Pi 的 Actor 与 WI/用量终结分开：已验真的输入摘要和同节
 映射不补值。新归属只追加 actor 凭据，原用量、旧水位及任务权限不变。
 
 
-Codex 子调用补充：原生工具 literal `text(await tools.exec_command({...}))` 与单一绝对路径 `cd … &&` 前缀可静态解析；不执行 JS 或 shell，不接受动态表达式、多段命令或数字进程编号。Codex 文本回执仅识别原生启动头中的唯一 session id，并与既有子用量和调用区间核对；提示词或模型正文中的同名文本不是身份。调用链本身仍不继承 Agent/WI，有限历史任务更正独立保存原发起、结果和 SCL 证据，不签发执行权。
+Codex 子调用可静态解析原生 `exec_command` 调用、字面 `text(await tools.exec_command({...}))` 与
+`const r = await tools.exec_command({...}); text(r)`（末尾分号可省），以及命令开头的绝对路径
+`cd` 和[输出可校验的只读 Git 步骤](stats-attribution-identity.md#cc-子代理与压缩后的入口继承)。
+工具结果须与调用、原生封装和输出槽位配对。已退出结果含整数 `exit_code`，运行中结果含整数 `session_id`
+（原生封装为 `Process running with session ID N`）。运行中结果首片可携带完整启动回执。启动回执跨片时，
+只拼接同一转写内、同一进程的已配对 `write_stdin` 空输入读取结果（原生调用或上述字面形式）；其他进程的读取不参与。进程编号用于配对分片，子会话身份取自首条 JSON `thread.started`
+或原生文本启动头的 UUID。用量回执仍与既有子用量和调用区间核对，有限历史任务更正仍独立保存原发起、结果和 SCL 证据。
 
 有限历史 WI 更正针对原始整条用量，其生效时间采用已记录的 interval_start；无区间时保留原 occurred_at。原生产者误用结束时间的同一条声明仅在 WI、主体、目标和原始凭据一致时追加版本修正；不同任务或主体仍保留冲突。重放沿当前修正头幂等，旧水位与用量不变，不生成执行授权。
 
@@ -1133,13 +1141,15 @@ Codex 子回合只有在原始 task_started.root_turn_id、从当前子线程到
 
 #### MCP 会话 WI 登记
 
-工具 `declare_session_wi` 只接受 `wi`，取值为一个 WI 或字面量 `none`。面向 Agent 的完整调用说明是：“登记当前 session 的归属，调用一次即可。要改文件、提 PR 或动生产时登记所属 WI；闲聊、只读查询、解释说明登记 none，不要为此新建 WI。”声明 none 的用量归为非 WI 活动（`policy: non_wi_activity.v1`、`work_kind: none`），不计入“未关联 WI”；先声明 none、后声明 WI 时按 WI 首次声明时间切分：之前的用量归 none，之后归该 WI（CC、Pi 按请求，Codex 按 session）。none 表示未声明 WI，不是反证：同一用量另有持有补充或阶段成员关系指名一个 WI 时归该 WI，指名多个 WI 时为 ambiguous；两个不同 WI 的处理不变（Pi、Codex 为 ambiguous，CC 按声明时间切换）。内核 PR 作者核查不把 none 计入会话声明的 WI。Agent 决定何时已明确，不要求首轮登记、不逐请求分类；Relay 不判断用途。开启 `sessionWiGuard` 的 Agent 另有提醒与写操作拦截（见 `Relay/specs/relay-runtime-pool.md`），它们只读取下述声明记录，不产生登记。支持的运行时为 Codex 与 CC（Relay 驱动的 Claude Code CLI）。
+工具 `declare_session_wi` 只接受 `wi`，取值为一个 WI 或字面量 `none`。面向 Agent 的完整调用说明是：“登记当前 session 的归属，调用一次即可。要改文件、提 PR 或动生产时登记所属 WI；闲聊、只读查询、解释说明登记 none，不要为此新建 WI。”写操作门禁（`sessionWiGuard`）有两条规则：写操作读会话 transcript 主线跨请求最近一次成功的声明，须是一个 WI（声明 `none` 或从未声明即拦）；只有派首行带 `[WI: x]` 标记子代理的那次调用按请求检查，该请求须自带一次成功的 WI 声明。现行 meter 发布的用量归属按会话内的 WI 切换点分段，不依赖逐轮声明（[按会话归属](stats-attribution-identity.md#按会话归属)）；本节其余的切分规则只适用旧账本路径。声明 none 的用量归为非 WI 活动（`policy: non_wi_activity.v1`、`work_kind: none`），不计入“未关联 WI”；先声明 none、后声明 WI 时按 WI 首次声明时间切分：之前的用量归 none，之后归该 WI（CC、Pi 按请求，Codex 按 session）。none 表示未声明 WI，不是反证：同一用量另有持有补充或阶段成员关系指名一个 WI 时归该 WI，指名多个 WI 时为 ambiguous；两个不同 WI 的处理不变（Pi、Codex 为 ambiguous，CC 按声明时间切换）。内核 PR 作者核查不把 none 计入会话声明的 WI。Agent 决定何时已明确，不要求首轮登记、不逐请求分类；Relay 不判断用途。开启 `sessionWiGuard` 的 Agent 另有提醒与写操作拦截（见 `Relay/specs/relay-runtime-pool.md`），它们只读取下述声明记录，不产生登记。支持的运行时为 Codex 与 CC（Relay 驱动的 Claude Code CLI）。
 
 Codex 登记当前原生 session，即当前线程，不是根会话或子任务集合。宿主提供身份，Agent 不填写。Codex 登记可发生在会话中途；同一 session 前期及后续用量关联这一个 WI，新 session 不继承，相反声明保持冲突。持久 CC 会话可承接不同任务，现行 CC 用途按下文逐原始请求限定；旧 session 确认仍保留为原始凭据，不能按最后一个 WI 覆盖整段历史。
 
 工具返回无状态的 `codex_session_wi/v1`，不写账本或生命周期、不读取输入副本或对话原文。collector 核对登记来源中的真实工具完成记录、当前线程、调用时轮次及结果；复用原生归档与祖先校验。只有真实原生 session 相同的用量才匹配，其他 session、祖先复制内容和单独文件不构成登记。
 
 CC 不向 MCP 服务传递 session 身份。服务以 `--host cc` 启动，拒绝 Codex 身份元数据，返回不含 scope 的 `cc_session_wi/v1`。collector 从 CC transcript 读取 `mcp__pulse-request-purpose__declare_session_wi` 的 tool_use 与配对 tool_result：二者 sessionId、isSidechain 与 sourceToolAssistantUUID 一致，结果为非错误且与工具确认逐字匹配；原生 session 是相关范围，现行用途另核对原始请求祖先。新 CC 工具结果为 `cc_request_wi/v1`，旧 `cc_session_wi/v1` 继续只读兼容。只有主 transcript（文件名即 sessionId）中本 session 自己的记录构成登记；其他文件中的复制记录不计，尚无结果的调用不计。子代理 transcript 与父 session 共用 sessionId，其用量随父 session 登记归属；子代理自己的调用不能登记父 session，记为 `native_mcp_sidechain_unbound` 诊断。错误结果表示服务已拒绝该调用（如参数不符），不构成登记，只记 `native_mcp_call_refused` 诊断，不影响同 session 的其他登记，也不把来源降为 partial；结果不符和同一调用的不同版本使该 session 声明失效并记诊断，不猜测。请求祖先回溯时，父记录须在同一 transcript 中排在子记录之前，或其原生时间不晚于子记录；CC 会把子代理的上下文附件追加在以其为父的记录之后。
+
+切换点记录 `pulse_wi_evidence/v1` 在动作发生时写下，不从 transcript 推断。Codex 声明服务每接受一次声明，CC 的 PostToolUse 与 PostToolUseFailure hook（`ComputeCost/runtime/cc-wi-evidence-hook.py`，由 Relay 在其启动的 CC 会话注册，匹配 `declare_session_wi` 与 `pulse_work_item`）每结束一次调用，各写一行到本节点账户主目录下的 `.local/state/pulse/compute-cost/wi-evidence/<UTC 年-月>.jsonl`：写者持文件排他锁，先截掉末尾无换行的残行，再单次 O_APPEND 写入，写不全就截回写前长度，文件里每行都是完整记录。字段为 `schema`、`runtime`（codex、cc）、`session_id`、`agent_id`（主线程为空串）、`call_id`、`tool`（declare、work_item）、`wi`（声明的 WI 或 none；work_item 取桥给出的内核解析出的 `work_item_id`，缺则取参数；都缺则 null）、`started_at`、`ended_at`、`ok`。CC hook 另写 `action`（declare，或 `pulse_work_item` 的动作：execute、inspect 等）与 `request_id`（execute 发给内核的请求号，取自桥；其余调用为 null）；声明服务不写这两项。读取端须兼容有无这两项的记录（旧 hook 的记录没有）。Codex 的 `session_id` 取 `x-codex-turn-metadata.session_id`，即根线程；`thread_id` 与它不同的是 spawn 出的子线程，`agent_id` 记该 `thread_id`，所以子线程的声明不切换根会话；时刻取服务接受调用的时刻。CC 的 `session_id`、`agent_id` 取自 hook 输入（`agent_id` 只在子代理内出现），`started_at` 为 `ended_at` 减 `duration_ms`。`ok` 只读结构化结果，不读简报文本：声明须是声明服务对所声明 WI 的确认；`pulse_work_item` 读 Relay CC 桥附在结果最后一个内容块的本次调用结果 `pulse_call: {"call_status", "kernel_status", "request_status"?, "request_id"?, "work_item_id"?}`，`call_status` 为 ok 才算。只读调用（identity、list、inspect、resume）内核答复了即 ok（状态不是 `unknown`、`pending`、`rejected`；`human_decision_required` 也是答复）；execute 只有 `local_committed` 算 ok，`unknown`、`pending`、`rejected`、`human_decision_required` 都是 failed；读回请求时 `request_status` 单列被读请求的状态，不影响本次调用的 ok。缺这一块、PostToolUseFailure（CC 把 MCP 错误结果交给它）都记 `ok: false`。结果放在内容块里，是因为 CC 交给 hook 的 `tool_response` 只有内容块：`_meta` 不进 hook 输入，`structuredContent` 会取代模型读到的文本。CC 模式的声明服务不写，因为 CC 的 MCP 请求不带线程身份。写入失败不影响业务：服务照常确认，hook 退出 0 且不输出。主线程（`agent_id` 为空）的 ok 声明维护会话指针 `wi-evidence/current/<runtime>/<session_id>.json`（`pulse_wi_current/v1`：`runtime`、`session_id`、`wi`、`call_id`、`declared_at`；`session_id` 须为 UUID 才建文件），子代理的声明不动它。指针按会话一把锁（`current/<runtime>/.<session_id>.lock`），不借月份文件的锁，指针的写与删都只在锁内，拿不到锁就什么都不动、只记日志。锁文件本身原地记会话已见的最新声明顺序（`declared_at`、`call_id`），只增不减，删指针也不丢；不晚于它的写者放弃，所以跨月、乱序落盘或写失败后的旧声明不会写回旧指针；该行写全的声明以临时文件再改名写入，没写进记录或写指针失败的删掉指针；加锁、写入、删除失败都记日志（删不掉的指针可能落后），不影响该行与返回值。声明随会话沿用到下一次声明。指针只供 Relay 决定 CC 请求附不附声明提醒（`Relay/specs/relay-runtime-pool.md`），缺失或落后至多多附或少附一次提醒；CC 写操作拦截读会话 transcript 主线最近一次成功声明，成本按切换点记录归属，都不读指针；collector 每轮对账本节点 CC 声明，不一致条数记进计量轮次状态（`wi_evidence_checked`、`wi_evidence_mismatched`），只记录不阻断：每条已落定（结束超过 10 分钟）的切换点记录按 `call_id` 核 `wi_claims`；每个会话按声明时刻取最新一次已落定的 ok 主线声明，指针须存在、各字段都是字符串（类型坏的只记该会话一条，其余会话照常核），`schema`、`runtime`、`session_id` 都对，且 `call_id`、`wi`、`declared_at` 同属这次声明，或同属其后（宽限期内）任一 ok 主线声明。meter 节点追尾这一目录（从 `sources.json` 读来源登记时自动补上与它同目录的 `wi-evidence/`；旧账本 collector 只认既有来源种类，所以不写进该文件）进 `wi_evidence` 表，随节点批次上送；怎样作切换点见[按会话归属](stats-attribution-identity.md#按会话归属)。旧账本路径不读这些记录。
 
 Pi 用同名工具 `declare_session_wi` 声明请求用途，由 Relay 的 Pi 工作项扩展提供：参数只有 `wi`，结果为 `{"schema":"pi_request_wi/v1","wi":…,"origin":"agent_declaration"}`，不写文件、不授予或核查 WI 权限。来源配置 `session_wi_mcp_since` 后，collector 从 Pi 会话记录读取 toolCall 与按 toolCallId 配对的 toolResult：参数只有合法 WI 或 none，结果非错误且与确认逐字一致，两条记录沿 parentId 回到同一条 user 消息，即为该请求的声明。请求内全部 assistant 用量按声明归属（`pi_native_request_purpose.v1`），同一请求声明多个 WI 记 ambiguous；未声明的请求不产生归属，保留原有证据；被拒调用只记 `pi_declaration_refused` 诊断。回溯遇到压缩或分支摘要即停止，不跨越。执行绑定给出的 WI 与声明不一致时按既有冲突规则保留争议。
 
@@ -1150,6 +1160,26 @@ Pi 用同名工具 `declare_session_wi` 声明请求用途，由 Relay 的 Pi �
 已核验的 session 声明在查询中可补齐同一原生用量的 SCL 无 WI/执行者区间歧义；保留原歧义凭据及旧水位，声明撤回后恢复原判断。独立明确归属、相反声明和凭据自身冲突不被覆盖。原生 codex_exec/exec 入口识别为 CLI，不据此猜测执行者。
 
 验证必须覆盖：前期未登记→中途一次登记→后续多轮仍归属；未知不补 none；重复调用与采集幂等；并发 session 隔离；相反声明与原生身份冲突；数量、价格与旧水位守恒。模型是否只根据工具说明适时调用，单独做真实运行时测试，不用固定调用脚本假冒 Agent 行为。
+
+#### 子会话的父会话记录
+
+Agent 在自己的会话里起的子会话（CC 的 Bash 或 Codex 的 shell 里跑 `codex exec`，如 Marsh 生图）是另一个原生会话，往往不声明 WI，cwd 也认不出 Agent。notify 路径把父会话号写进子进程环境，由子会话自己记下。环境传递的每一跳都在真实运行时上核过（2026-12-04，Oracle：Relay 起的 CC 2.1.285、codex-cli 0.170；ownermac 的 Relay 进程环境同样核过）：
+
+1. CC 给它的 Bash 工具设 `CLAUDE_CODE_SESSION_ID`，值是原生会话号（即 transcript 文件名；子代理的 Bash 也是主会话号）；Codex 给它的 shell 工具设 `CODEX_THREAD_ID`（本线程号）。Relay 服务进程里两个都没有。
+2. `codex exec` 继承这两个变量。Codex 不把它们传给 MCP 服务（stdio MCP 只拿到白名单环境，`initialize` 里也没有会话号），声明服务要等到工具调用才知道会话号，子会话不调用就什么都没有，所以不用 MCP 记。Codex hook（SessionStart、UserPromptSubmit）拿得到会话号与环境，但每条 hook 须在本机逐条信任，改命令即失效，也不用。
+3. Codex 每轮结束调用 config.toml 的 `notify` 程序：进程继承 Codex 的完整环境，参数末项是本轮 JSON，其中 `thread-id` 是本会话号（`codex exec` 打印的 session id）。Codex 不给 notify 进程设它自己的 `CODEX_THREAD_ID`：父会话是 Codex 时，子会话 notify 看到的 `CODEX_THREAD_ID` 是父线程号（嵌套实测）。
+
+notify 入口每轮调 `session_parent.record_turn` 写一行 `pulse_session_parent/v1` 到 `wi-evidence/<UTC 年-月>.jsonl`（与切换点记录同一文件、同一把锁、同一个追尾来源，按 `schema` 区分）：`runtime`（codex）、`session_id`（`thread-id`）、`parents`（环境里每个合格的父会话号一项：`{"runtime": "cc"|"codex", "session_id": …}`；不是 UUID 的、等于本会话号的不算）、`observed_at`。没有父会话号（Relay 直接起的会话）不写。原有 notify 程序接在 `--then` 之后，用同一个 JSON 照常运行（`os.execvp`），记录缺失或失败不影响它。meter 抽取（抽取器版本 3，旧版跳过的记录升版重读补上）每个父会话一行进 `session_parents`（`node`、`runtime`、`session_ref`、`parent_ref`、`parent_runtime`），同一子会话每轮重写同一行；字段不合的整条不收，记 `session_parent_field_invalid`。表随节点批次上送，不改批格式：旧接收端按未知表整批拒收、游标不动，所以先升汇总端（Oracle）再升节点。怎样沿用见[按会话归属](stats-attribution-identity.md#按会话归属)。
+
+meter 也从已登记的 CC（含子代理）和 Codex 原生转写追尾配对的调用与结果，结果须明示 `codex exec` 的子会话 UUID。证据写入 `session_tool_parents`（节点、子运行时、子会话引用、父会话引用、调用时刻、父运行时），随常规批次上送。工具结果与 notify 证据分表保留，允许同一对会话有两类依据，也允许各自按来源重读和撤销。工具父链登记存在 `tool_parent_file_rows`，撤销由 `tool_parent_retractions` 使用独立游标上送，回滚后的旧采集端照常重读和上送它认识的表；重新升级后继续发送待确认的工具父链撤销。部署先升级 Oracle 汇总接收端，再升级采集端，回滚顺序相反。CC 与 Codex 抽取器升版使两节点的常规采集从头重读已有游标且仍在采集范围内的转写，然后按正常批次补送并发布。
+
+入口装在发布目录之外的固定文件 `~/.local/share/pulse/codex-notify.py`（源文件 `ComputeCost/runtime/codex-notify.py`，只用标准库）。运行中的 Codex 启动时已读定 notify 的参数，之后改 config.toml 管不到它，所以入口不能随 Stats 换版或回退消失；记录器从同目录下 `stats/current/ComputeCost` 读，回退到没有记录器的版本、记录器缺失或出错、选择器不在，都只是这一轮不记，原有程序照常收到 JSON。
+
+安装：`Stats/request_purpose.py` 的 `install_notify(home, runtime, python, revision, expected_config_sha256=…)` 须是已选为 current 的发布、ComputeCost 文件与清单一致；先把该发布的入口源文件写成固定文件并读回，再只改 `~/.codex/config.toml` 顶层的 `notify` 一项，值为 `[<标准 Python>, "-I", "-B", ~/.local/share/pulse/codex-notify.py]`，换版、回退都不用重装；原有 notify（ownermac 上是 Computer Use 的 `turn-ended`）接在 `--then` 之后。原值须是单行的程序列表，其余写法拒绝、不改。Computer Use 重写 notify 时把原值整串作 JSON 数组放进自己的 `--previous-notify`、每轮转交给它：里面以记录器开头即算已装上，不再包一层；里面记录器之后接的正是外层 Computer Use 时，它每轮跑两次，安装去掉里面那一次（外层照常转交记录器）。回滚用 `uninstall_notify` 恢复原值（包在里面的，换回记录器之后的原程序，或去掉这对参数）；固定文件留着，卸载前启动的 Codex 还在调用它。只覆盖用该账户 `~/.codex` 的 Codex；另设 `CODEX_HOME` 的不在内。
+
+为什么改用户的 config.toml：Codex 读的配置层里，能带 `notify` 又不用改这份文件的只有系统层与托管层。Linux 上是 `/etc/codex/config.toml`、`/etc/codex/managed_config.toml`，`$CODEX_HOME/managed_config.toml` 不读（codex-cli 0.170 实测）；macOS 只认 MDM 强制下发的偏好（`CFPreferencesAppValueIsForced`），用户自己写的 `com.openai.codex` 偏好不算（0.173 实测 `$CODEX_HOME/managed_config.toml` 同样不读）。这些都要管理员权限，托管层还会压过本机所有账户的 notify；`-c notify=…` 要每个启动方都带上，Agent 自己跑的 `codex exec` 管不到。所以只能改这份文件。
+
+改这份文件（安装与卸载）只在 Codex 不在跑时、只写一次，写入本身由文件系统仲裁：Codex 自己会整份重写 config.toml（`model`、项目信任、功能开关），不用任何我们能共用的锁，所以不和它抢，也不靠进程快照封住时间窗。步骤：① 解析出的 `notify` 值已是想要的（安装时已指向固定入口、原程序接在后面）就什么都不做，原字节不动（空白、行内注释照留），不看审核摘要、不查进程。② 读入的须与审过的摘要相同；本账户有 Codex 进程（`pgrep -u <uid> -x codex`：CLI、`codex exec`、app-server，桌面 App 也带一个）在跑就拒绝，请调用方在 Codex 空闲时重试（ownermac 要先退出 Codex App）。③ 认领：`os.rename` 把 config.toml 改名为 `config.toml.pulse-install-<pid>`，认领到的正是那一刻在位的字节，之前的写入一个不丢。④ 认领到的字节若与审过的不同（别的写者在读与认领之间写过），`notify` 的值须与审过的相同，其余设置照留；只改 `notify`，写进同目录临时文件并 fsync。⑤ 发布：`os.link(临时文件, config.toml)`，认领期间若有写者新建了 config.toml 就失败（EEXIST）：它的文件留着，删掉临时文件与认领副本，报失败请重试。成功则删掉两者。③到⑤之间出任何错（如 `notify` 与审过的不同）都用同样不覆盖的 link 放回认领副本；config.toml 已被别人新建时留着它的，认领副本留在认领路径，错误里写明路径。任何一步都不覆盖别人的文件。⑥ 写完再查一次 Codex 进程，只作报告（`codex_started_during_install`），不修补。
 
 #### 切换前的历史回放与尚未迁移来源
 
@@ -1251,7 +1281,7 @@ Relay 是会话执行者、入口与输入的声明方。运行时自行发起�
 
 单个 Host JSONL 无效只使该来源保持 partial 并记 `host_stream_invalid`／文件数；不能阻止其它独立文件的正常读取，无效文件不能提供原始入口锚点。恢复漏读可能显露之前缺失的用量或冲突，必须独立对账，不能宣称降低入口未知就等于费用完整。
 
-同一原生 CC 请求及其已证明原始 prompt 的子代理共用该请求的 WI 声明，新的独立输入不继承；保留逐调用用量，不把父汇总与子明细重复相加。例外是子 WI（父 WI 下派生、由子代理完成的 WI）：子代理 transcript 首条记录是派发 prompt（`parentUuid` 为空），其首行匹配 `^\[WI: (wi_\d{8}_\d{3})\]`，且内核 `stats-facts` 中该 WI 的 `parent` 等于本请求当时声明的 WI，或当时声明的是同一父 WI 下的另一个子 WI（同一请求可派多个带标记子代理并行推进多个子 WI，声明兄弟子 WI 不拿走本子代理的用量），用量发生时该 WI 已建立且未结束（状态为 active，或已结束但 `closed_at` 晚于用量），则该子代理用量归该子 WI，仍记 `cc_native_request_purpose.v1`，凭据增加 `cc_child_work_item`；请求声明 `none`、未声明或歧义，标记指向非子 WI、已结束子 WI，以及导出缺 `parent` 字段或不可读时，一律继承声明。Codex 子线程的派发内容在 rollout 中加密，读不到标记，始终继承。用户明确确认该原会话的入口后，在现有 `reviewed-activity.json` 保存一条 `scope=cc_session_ingress`、原始用量锚点、native scope、生效边界与用户证据；正常采集为同一 scope 的 CC 消息生成既有 route-only actor 凭据，后续子代理不重复申报。渠道证据标记为 reviewed，不伪造 Host input，不改变 WI、Agent 或 execution；其它 session（即使 WI 相同）、runtime、汇总、边界前用量及原生 scope 相反证据不借此继承，独立相反渠道仍显示冲突。
+同一原生 CC 请求及其已证明原始 prompt 的子代理共用该请求的 WI 声明；本段旧引擎（`cc_request_purpose`）不让新的独立输入继承，现行 `pulse_meter` 按会话切换点归属，声明随会话沿用到下一个切换点（见[按会话归属](stats-attribution-identity.md#按会话归属)）；保留逐调用用量，不把父汇总与子明细重复相加。例外是子 WI（父 WI 下派生、由子代理完成的 WI）：子代理 transcript 首条记录是派发 prompt（`parentUuid` 为空），其首行匹配 `^\[WI: (wi_\d{8}_\d{3})\]`，且内核 `stats-facts` 中该 WI 的 `parent` 等于本请求当时声明的 WI，或当时声明的是同一父 WI 下的另一个子 WI（同一请求可派多个带标记子代理并行推进多个子 WI，声明兄弟子 WI 不拿走本子代理的用量），用量发生时该 WI 已建立且未结束（状态为 active，或已结束但 `closed_at` 晚于用量），则该子代理用量归该子 WI，仍记 `cc_native_request_purpose.v1`，凭据增加 `cc_child_work_item`；请求声明 `none`、未声明或歧义，标记指向非子 WI、已结束子 WI，以及导出缺 `parent` 字段或不可读时，一律继承声明。Codex 子线程的派发内容在 rollout 中加密，读不到标记，始终继承。用户明确确认该原会话的入口后，在现有 `reviewed-activity.json` 保存一条 `scope=cc_session_ingress`、原始用量锚点、native scope、生效边界与用户证据；正常采集为同一 scope 的 CC 消息生成既有 route-only actor 凭据，后续子代理不重复申报。渠道证据标记为 reviewed，不伪造 Host input，不改变 WI、Agent 或 execution；其它 session（即使 WI 相同）、runtime、汇总、边界前用量及原生 scope 相反证据不借此继承，独立相反渠道仍显示冲突。
 
 ### 冲突诊断使用本分组的依赖范围（WI300，2026-10-04）
 
@@ -1352,7 +1382,7 @@ Ledger 收到 fact_ref 相同、evidence 更多的事实时追加证据修订，
 
 | 环节 | 数据与约束 |
 | --- | --- |
-| 内核 `stats-facts` | 每个 WI 的 `session_writes`（执行者、提交时间、会话键），见上文 Outcome 段。 |
+| 内核 `stats-facts` | 每个 WI 的 `session_writes`（执行者、提交时间、会话键，新版导出另有 `request_id`、`submitted_via`），见上文 Outcome 段。 |
 | 发布器 | 每轮先写 `wi-facts-v1.json`，再采集。 |
 | 采集器（`holder_supplement.py`） | 登记表 `core_session_writes` 给出导出路径与本节点内核 `surface`，且 `required_receipt_features` 含 `holder_supplement.v1` 才启用；两者由 `Stats/deploy.py enroll-holder-supplement --surface <surface>` 在发布器锁内一次写入，选中的读取端须支持该特性。对 CC/Codex/Pi 来源的原生会话，以导出中出现过的执行者逐一重算会话键；只读写过 WI 的会话的请求边界。没有主张的用量得到以用量（CC/Pi）或会话范围（Codex）为目标的补充事实，之后随新写入修订。导出不可读时来源诊断记 `holder_supplement_unavailable`，采集照常完成。 |
 | 探索（`holder_exploration.v1`） | 同一会话里既未申报、也未写入任何 WI 的请求，视作探索：其后第一条“申报或写入”的请求若新建了 WI（该 WI 创建时间落在那条请求内），这些探索请求归该 WI；若没有新建 WI，只有会话开头（任何申报或写入之前）的探索归为非 WI 工作 `none`，会话中途的未申报请求保持未关联；其后尚无这样的请求时保持未关联，已判定后不再成立的结论以 `unassigned` 撤回。同一请求的 Host 与原生双份观测按实体合并参与判断。只补无主张的用量，优先级低于持有补充，Stats 归属来源显示“探索”。仅覆盖内核记录过写入的会话。 |

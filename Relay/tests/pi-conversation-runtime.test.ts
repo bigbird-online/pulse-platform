@@ -15,7 +15,7 @@ import {
   createPiConversationRuntime,
   type PiRuntimeManifest,
 } from '../src/pi-conversation-runtime.js';
-import type { ConversationSpawnConfig } from '../src/conversation-runtime.js';
+import { createConversationRuntimeManager, type ConversationSpawnConfig } from '../src/conversation-runtime.js';
 import { buildPiDialogueCommand, validateConfiguredPiProfiles } from '../src/pi-runtime-config.js';
 import {safeTenantDirectory} from '../src/pi-runtime-config.js';
 import {verifyRetainedPiConversations} from '../src/pi-runtime-preflight.js';
@@ -2091,7 +2091,7 @@ describe('operator-selected native WorkItem entrypoint',()=>{
     writeFileSync(transcript,JSON.stringify({type:'session',id:sessionId})+'\n');
     const configPath=join(f.root,'relay.json'),statePath=join(f.root,'state.json');
     writeFileSync(configPath,JSON.stringify({users:[{userId:'person',defaultAgent:'pulse',agents:[{
-      id:'pulse',workspace:f.workspace,runtime:'pi',sessionId:'other-channel',
+      id:'pulse',workspace:f.workspace,runtime:'pi',sessionId:'other-channel',botToken:'unused',
       conversationRuntime:f.config.conversationRuntime,allowedTools:['read','write','bash']}]}]}));
     const saved=JSON.stringify({sessions:{[poolKey]:{poolKey,agentId:'pulse',runtime:'pi',sessionId,
       activeWorkItemRuntimeBinding:{schema:'pulse_active_work_item_runtime_binding/v1',
@@ -2109,6 +2109,48 @@ describe('operator-selected native WorkItem entrypoint',()=>{
     writeFileSync(statePath,JSON.stringify({sessions:{[poolKey]:{poolKey,agentId:'pulse',
       runtime:'pi',sessionId,turnCount:0}}}));
     expect(check()).toEqual({verified:1});
+  });
+  it('preflights a Feishu-only Agent\'s unscoped key on its Feishu route, not the Telegram one',()=>{
+    const f=fixture(), profile=f.manifest.profiles.canary!;
+    Object.assign(profile,{kind:'host-native',launcher:undefined,piBinary:join(f.root,'pi'),
+      toolchainPaths:[f.root],nodeResourceRoots:[f.root],contextFiles:[],
+      workItemCoreHost:{extension:f.extensionPath,python:join(f.root,'pi'),entrypoint:f.skillPath}});
+    const sessionId=f.config.sessionId;
+    // Top-level (Telegram) route is cc on the same profile; the Feishu channel is pi.
+    const ccRoute={...f.config.conversationRuntime!,runtime:'cc'};
+    const feishu={appId:'cli_app',appSecret:'unused',runtime:'pi',conversationRuntimePreference:['pi'],
+      conversationRuntime:f.config.conversationRuntime};
+    const agent={id:'pulse',workspace:f.workspace,runtime:'cc',conversationRuntime:ccRoute,feishu,
+      allowedTools:['read','write','bash']};
+    const configPath=join(f.root,'relay.json'),statePath=join(f.root,'state.json');
+    const check=()=>verifyRetainedPiConversations(configPath,statePath,f.manifest,{PULSE_SCL_SURFACE_ID:'surface_v1_muse'});
+    const fresh=(poolKey:string)=>({poolKey,agentId:'pulse',runtime:'pi',sessionId,turnCount:0});
+    writeFileSync(configPath,JSON.stringify({users:[{userId:'person',defaultAgent:'pulse',agents:[agent]}]}));
+    writeFileSync(statePath,JSON.stringify({sessions:{'person:pulse':fresh('person:pulse')}}));
+    expect(check()).toEqual({verified:1});
+    // Beside it, the retired `:feishu` record has history turns but its transcript is gone.
+    const retired={...fresh('person:pulse:feishu'),turnCount:5};
+    const both=(old:Record<string,unknown>)=>writeFileSync(statePath,JSON.stringify({sessions:{
+      'person:pulse':fresh('person:pulse'),'person:pulse:feishu':old}}));
+    both(retired);
+    expect(check()).toEqual({verified:1});
+    // Unsettled work keeps the retired record under the existing checks.
+    both({...retired,wasBusyAtShutdown:true});
+    expect(check).toThrow('Retained Pi conversation transcript is unavailable');
+    both({...retired,pendingMaintenanceTurns:[{queuedAt:1,message:{type:'human',content:'x'}}]});
+    expect(check).toThrow('Retained Pi conversation transcript is unavailable');
+    both({...retired,activeWorkItemRuntimeBinding:{schema:'pulse_active_work_item_runtime_binding/v1',
+      workItemId:'wi_20260822_730',sessionId,sessionRef:runtimeAuthorityRef(sessionId),runtime:'pi',workspace:f.workspace}});
+    expect(check).toThrow('Retained Pi conversation transcript is unavailable');
+    // With a Telegram bot the unscoped key is Telegram's cc route, unchanged; the suffixed key is Feishu's.
+    writeFileSync(configPath,JSON.stringify({users:[{userId:'person',defaultAgent:'pulse',
+      agents:[{...agent,botToken:'unused'}]}]}));
+    writeFileSync(statePath,JSON.stringify({sessions:{'person:pulse:feishu':fresh('person:pulse:feishu')}}));
+    expect(check()).toEqual({verified:1});
+    writeFileSync(statePath,JSON.stringify({sessions:{'person:pulse:feishu':retired}}));
+    expect(check).toThrow('Retained Pi conversation transcript is unavailable');
+    writeFileSync(statePath,JSON.stringify({sessions:{'person:pulse':fresh('person:pulse')}}));
+    expect(check).toThrow('Pi runtime requires a structured conversationRuntime route');
   });
   it('loads the native extension and pinned paths instead of the legacy intent tool',()=>{
     const f=fixture();
@@ -2203,4 +2245,81 @@ it('dispatches with the Host allowlist while a baseline control request is unres
     await runtime.kill(f.config.tenantId);
     await pending;
   } finally {runtime.dispose();}
+});
+
+
+describe('Pi idle custody compatibility', () => {
+  it('proves a used resident session empty before maintenance, control kill and shutdown', async () => {
+    const f = fixture(), commands: RpcRecord[] = [];
+    const proc = fakeProcess(f.config.sessionId!, commands, () => ({input:0,output:0,cacheRead:0,cacheWrite:0}));
+    let currentProc = proc;
+    const runtime = createPiConversationRuntime({manifest:f.manifest,launcher:()=>currentProc as never,requestTimeoutMs:100});
+    const manager = createConversationRuntimeManager(); manager.register(runtime);
+    const key = f.config.tenantId, config = {...f.config,runtime:'pi' as const,computeCostBinding:undefined};
+    try {
+      await manager.spawn(config); await manager.send(key,{type:'human',content:'completed head'});
+      emitRecord(proc,{type:'agent_settled'}); await tick(); expect(runtime.get(key)?.state).toBe('idle');
+      manager.prepareMaintenance(); expect(manager.maintenanceUnsecured()).toBe(0);
+      const commandCount = commands.length;
+      await expect(runtime.getNativeState(key)).rejects.toThrow('runtime_custody_frozen');
+      await expect(runtime.compact!(key)).rejects.toThrow('runtime_custody_frozen');
+      expect(commands).toHaveLength(commandCount); expect(runtime.custodyKeys!()).toEqual([]);
+      await expect(runtime.send(key,{type:'human',content:'blocked during hold'})).rejects.toThrow('runtime_custody_frozen');
+      manager.releaseMaintenance();
+      const control = manager.beginRecoveryControl(key); await manager.kill(key); await control.finish('ready');
+      expect(runtime.get(key)).toBeUndefined();
+      // A new actual session does not inherit the retired instance's empty-view fence.
+      const fresh = fakeProcess(f.config.sessionId!,[],()=>({input:0,output:0,cacheRead:0,cacheWrite:0}));
+      currentProc = fresh; await manager.spawn(config); manager.prepareShutdown();
+      expect(manager.maintenanceUnsecured()).toBe(0);
+    } finally { manager.dispose(); runtime.dispose(); }
+  });
+
+  it('rejects active turns and pending RPCs without changing their original owners', async () => {
+    const f = fixture(), commands: RpcRecord[] = []; let stallState = false;
+    const proc = fakeProcess(f.config.sessionId!,commands,()=>({input:0,output:0,cacheRead:0,cacheWrite:0}),{},command=>command.type==='get_state'&&stallState?false:undefined);
+    const runtime = createPiConversationRuntime({manifest:f.manifest,launcher:()=>proc as never,requestTimeoutMs:1000});
+    const manager = createConversationRuntimeManager();manager.register(runtime);const key=f.config.tenantId;
+    try {
+      await manager.spawn({...f.config,runtime:'pi',computeCostBinding:undefined});
+      await manager.send(key,{type:'human',content:'active head'});
+      const original = runtime.get(key) as import('../src/pi-runtime-config.js').PiSession, turn = original.activeTurn;
+      expect(()=>manager.beginRecoveryControl(key)).toThrow('runtime_custody_unsupported');
+      expect(()=>manager.prepareMaintenance()).toThrow('runtime_custody_unsupported');
+      expect(runtime.get(key)).toBe(original); expect(original.activeTurn).toBe(turn); expect(manager.maintenanceUnsecured()).toBe(1);
+      manager.releaseMaintenance(); emitRecord(proc,{type:'agent_settled'}); await tick();
+      stallState=true; const rpc=runtime.getNativeState(key); const pending=commands.at(-1)!;
+      expect(original.state).toBe('idle'); expect(original.pending.size).toBe(1);
+      expect(()=>manager.beginRecoveryControl(key)).toThrow('runtime_custody_unsupported');
+      expect(original.pending.size).toBe(1); expect(runtime.get(key)).toBe(original);
+      emitRecord(proc,{type:'response',id:pending.id,success:true,data:{}}); await rpc;
+      manager.prepareMaintenance(); expect(manager.maintenanceUnsecured()).toBe(0);manager.releaseMaintenance();
+    } finally { manager.dispose(); }
+  });
+});
+
+
+it.each(['error','rate-limited'] as const)('forwards %s when an actual active Pi source refuses fallback handoff', async event => {
+  const f=fixture(),proc=fakeProcess(f.config.sessionId!,[],()=>({input:0,output:0,cacheRead:0,cacheWrite:0}));
+  const source=createPiConversationRuntime({manifest:f.manifest,launcher:()=>proc as never,requestTimeoutMs:100});
+  const launch=vi.spyOn(source,'spawn');
+  const handlers=new Map<string, (...args:any[])=>void>(),on=source.on.bind(source);
+  source.on=((kind:string,handler:(...args:any[])=>void)=>{handlers.set(kind,handler);on(kind as never,handler as never);}) as typeof source.on;
+  const replacement={id:'cc',spawn:vi.fn(),get:()=>undefined,getAll:()=>[],getStatus:()=>[],on:()=>{},dispose:()=>{},emitShutdown:()=>new Set(),prepareCustody:()=>[],custodyKeys:()=>[],releaseCustody:()=>{}} as unknown as import('../src/conversation-runtime.js').ConversationRuntimeAdapter;
+  const manager=createConversationRuntimeManager(),errors:Error[]=[],ends:import('../src/types.js').SessionEndReason[]=[];
+  manager.register(source);manager.register(replacement);manager.on('error',(_key,error)=>errors.push(error));manager.on('session-end',(_key,reason)=>ends.push(reason));
+  try {
+    const key=f.config.tenantId;await manager.spawn({...f.config,runtime:'pi',computeCostBinding:undefined,conversationRuntimePreference:['pi','cc']});
+    await manager.send(key,{type:'human',content:'source still owns active head'});
+    const epoch=launch.mock.calls[0]![0].adoptionFence!;
+    const original=source.get(key) as import('../src/pi-runtime-config.js').PiSession,turn=original.activeTurn,killCount=proc.kill.mock.calls.length;
+    const originalError=new Error('source provider unavailable'),reason={type:'rate-limited' as const,retryCount:2};
+    // Inject only the source event; all turn, RPC and custody state is the actual adapter's.
+    handlers.get(event==='error'?'error':'session-end')!(key,event==='error'?originalError:reason);
+    await tick();await tick();
+    expect(replacement.spawn).not.toHaveBeenCalled();expect(source.get(key)).toBe(original);expect(original.activeTurn).toBe(turn);
+    expect(original.intentionalExit).toBe(false);expect(proc.kill).toHaveBeenCalledTimes(killCount);expect(manager.maintenanceUnsecured()).toBe(1);expect(epoch.isCurrent()).toBe(true);expect(epoch.signal.aborted).toBe(false);
+    if(event==='error')expect(errors).toEqual([originalError]);else expect(ends).toContainEqual(reason);
+    emitRecord(proc,{type:'agent_settled'});await tick();manager.prepareMaintenance();expect(manager.maintenanceUnsecured()).toBe(0);manager.releaseMaintenance();
+  } finally { manager.dispose(); }
 });

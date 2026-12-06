@@ -1,3 +1,4 @@
+import { leadingSubscriptionLimit } from './subscription-limit.js';
 import type { StreamJsonMessage } from './types.js';
 
 const RUNTIME_NAMES: Record<string, string> = {
@@ -19,6 +20,12 @@ const NO_ERROR_DETAIL = '运行时未提供错误原因';
 
 /** Preserve native failure text, removing credentials before bounding output. */
 export function redactRuntimeDiagnostic(raw: string): string {
+  const text = redactRuntimeText(raw);
+  return text.length > DIAGNOSTIC_LIMIT ? `${text.slice(0, DIAGNOSTIC_LIMIT)}…` : text;
+}
+
+/** Native text with credentials, auth links and private paths removed, unbounded: bound it only afterwards. */
+export function redactRuntimeText(raw: string): string {
   // Terminal colors can split secret patterns or their word boundaries.
   let text = raw.replace(/\x1b\[[0-?]*[ -/]*[@-~]|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g, '');
   for (const [name, value] of Object.entries(process.env)) {
@@ -44,7 +51,7 @@ export function redactRuntimeDiagnostic(raw: string): string {
     .replace(/\/(?:Users|home|private|tmp|var|etc|Volumes|srv|root|opt)\/[^\s"'<>;,)}\]]+/g, '[REDACTED_PATH]')
     .replace(/\b[A-Za-z]:\\[^\s"'<>;,)}\]]+/g, '[REDACTED_PATH]')
     .trim();
-  return text.length > DIAGNOSTIC_LIMIT ? `${text.slice(0, DIAGNOSTIC_LIMIT)}…` : text;
+  return text;
 }
 
 function publicErrorCode(value: unknown): string | undefined {
@@ -53,7 +60,7 @@ function publicErrorCode(value: unknown): string | undefined {
   return redactRuntimeDiagnostic(value) === value ? value : undefined;
 }
 
-function nativeErrorText(value: unknown, depth = 0): string | undefined {
+export function nativeErrorText(value: unknown, depth = 0): string | undefined {
   if (typeof value === 'string') return value;
   if (!value || typeof value !== 'object' || depth > 2) return undefined;
   const fields = value as Record<string, unknown>;
@@ -73,8 +80,10 @@ function classifiedErrorDetail(message: string): string | undefined {
   if (networkCode) return `网络错误 ${networkCode}`;
   if (/^(?:TypeError:\s*)?fetch failed(?:\b|:)/i.test(message)) return 'fetch failed（模型请求传输失败）';
   if (/^WebSocket error(?:\b|:)/i.test(message)) return 'WebSocket error（模型流连接异常）';
-  if (/^You(?:'|’)ve hit your (?:session|weekly) limit\b/i.test(message)) {
-    return 'Claude 订阅用量已达上限，等待额度重置后重试';
+  const limit = leadingSubscriptionLimit(message);
+  if (limit) {
+    // Codex words its plan limit "usage limit"; every other window is Claude's.
+    return /\busage limit$/i.test(limit) ? '模型订阅用量已达上限，等待额度重置后重试' : 'Claude 订阅用量已达上限，等待额度重置后重试';
   }
   if (/^(?:Codex error:\s*)?The usage limit has been reached$/i.test(message)) return '模型订阅用量已达上限';
   if (/^Pi RPC [a-z_]+ request timed out$/i.test(message)) return 'Pi RPC 请求超时';

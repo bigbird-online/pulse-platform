@@ -57,6 +57,8 @@ export interface CollabTurnNotice {
   answeredBy?: string[];
   /** `owner/name#number` of a pull request result (`submitter`). */
   pullRequest?: string;
+  /** The kernel's next intent for a pull request result; `withdraw_pull_request` closes it. */
+  nextIntent?: string;
   /** The scheduled job of a `wake` delivery. */
   jobId?: string;
 }
@@ -222,12 +224,16 @@ const ANSWER_LABEL: Record<string, string> = { completed: '已完成', returned:
 const PR_LABEL: Record<string, string> = {
   merged: '已由内核合并，继续后续步骤', changes_requested: '审核未通过，开始修改',
   checks_failed: '检查失败，开始处理', merge_failed: '合并失败，开始处理',
-  merge_blocked: '合并受阻，开始处理', human_confirmation_required: '需要你确认合并',
+  merged_outside_kernel: '已在内核外合并，无需动作',
+  merge_blocked: '合并受阻，开始处理', human_confirmation_required: '待确认合并或关闭，开始处理',
 };
 
 export function collabTurnHeadline(n: CollabTurnNotice): string {
   if (n.role === 'wake') return `⏰ 定时唤醒 ${n.jobId ?? ''}（${n.targetWorkItemId ?? n.workItemId}），开始处理。`;
-  if (n.role === 'submitter') return `🔀 ${n.pullRequest ?? 'PR'} ${PR_LABEL[n.status] ?? n.status}（${n.workItemId}）。`;
+  if (n.role === 'submitter') {
+    const label = n.nextIntent === 'withdraw_pull_request' ? '审核低于 60 分，关闭并撤回登记' : PR_LABEL[n.status] ?? n.status;
+    return `🔀 ${n.pullRequest ?? 'PR'} ${label}（${n.workItemId}）。`;
+  }
   if (n.role === 'requester') {
     const by = n.answeredBy?.length ? n.answeredBy.join('、') : '对方';
     return `📨 ${by} 已答复你在 ${n.workItemId} 的协作合同（${ANSWER_LABEL[n.status] ?? n.status}），开始验收。`;

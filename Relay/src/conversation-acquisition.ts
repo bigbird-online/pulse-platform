@@ -7,7 +7,7 @@ import { conversationLaunch } from './conversation-launch.js';
 import { assertAdoptedConversationRuntime } from './runtime-usage-binding.js';
 import { CC_OAUTH_ENV_FILE, ccConsoleSettings, readCcAuthMode, readCcSubscriptionToken } from './cc-subscription-auth.js';
 
-type Runtime = Pick<CommandRuntime, 'get' | 'spawn' | 'kill'>;
+type Runtime = Pick<CommandRuntime,'get'|'spawn'|'kill'|'waitForRecovery'>;
 type Process = Awaited<ReturnType<Runtime['spawn']>>;
 type Acquisition = Omit<Parameters<typeof conversationLaunch>[0], 'session'> & {
   runtime: Runtime;
@@ -15,7 +15,10 @@ type Acquisition = Omit<Parameters<typeof conversationLaunch>[0], 'session'> & {
   /** The ingress boundary that requested this acquisition. A later human
    * input invalidates it before a process is adopted. */
   recovery?: {
+    poolKey?:string;
     boundaryToken?: string;
+    signal?: AbortSignal;
+    canSubmit?():boolean;
     isCurrent(): boolean;
   };
 };
@@ -84,12 +87,23 @@ function ccAuthRefresh(live: Process | undefined) {
   return mode === live.ccAuthMode ? undefined : { mode, oauthFile };
 }
 
+function submissionTicket(input:Acquisition):import('./types.js').RecoveryTicket|undefined{
+  const recovery=input.recovery;
+  if(!recovery?.poolKey||!recovery.signal||!recovery.canSubmit)return;
+  return {poolKey:recovery.poolKey,signal:recovery.signal,isCurrent:recovery.isCurrent,canSubmit:recovery.canSubmit};
+}
+
 /** Acquire one admitted conversation through the shared address queue. */
 export async function acquireConversation(input: Acquisition): Promise<Process> {
+  await input.runtime.waitForRecovery?.(input.poolKey,submissionTicket(input));
+  if(input.recovery && (!input.recovery.isCurrent()||input.recovery.canSubmit?.()===false||input.recovery.signal?.aborted))
+    throw new ConversationAcquisitionError('canonical_attachment_interrupted');
   if(input.stateManager?.getSession(input.poolKey)?.pendingNativeRollover){
     const runtime=input.runtime as CommandRuntime;
     if(!runtime.sendIdempotent)throw new ConversationAcquisitionError('native_rollover_transport_unavailable');
     const result=await rolloverNativeSession({...input,runtime,stateManager:input.stateManager});
+    if(input.recovery && (!input.recovery.isCurrent()||input.recovery.canSubmit?.()===false||input.recovery.signal?.aborted))
+      throw new ConversationAcquisitionError('canonical_attachment_interrupted');
     if(!result.session_handover?.accepted&&input.stateManager.getSession(input.poolKey)?.pendingNativeRollover)
       throw new ConversationAcquisitionError(
       result.error?.code??'native_rollover_pending');
@@ -99,11 +113,12 @@ export async function acquireConversation(input: Acquisition): Promise<Process> 
 }
 
 async function acquireExclusive(input: Acquisition): Promise<Process> {
+  await input.runtime.waitForRecovery?.(input.poolKey,submissionTicket(input));
   const { runtime, stateManager, poolKey, recovery } = input;
   const session = () => stateManager?.getSession(poolKey);
   const projection = () => conversationConsumerProjection(session());
   const requireCurrent = () => {
-    if (recovery && !recovery.isCurrent()) {
+    if (recovery && (!recovery.isCurrent()||recovery.canSubmit?.()===false)) {
       throw new ConversationAcquisitionError('canonical_attachment_interrupted');
     }
   };
@@ -127,8 +142,12 @@ async function acquireExclusive(input: Acquisition): Promise<Process> {
     const initialized = conversationConsumerProjection({
       ...session(), poolKey, agentId: input.agent.id, runtime: launch.runtime, sessionId: launch.sessionId,
     } as PersistedSession);
-    const proc = await runtime.spawn(launch);
-    requireCurrent();
+    const proc = await runtime.spawn({...launch,recoveryTicket:submissionTicket(input)});
+    try {requireCurrent();} catch(error) {
+      const current=runtime.get(poolKey);
+      if(recovery?.signal?.aborted&&current&&(current===proc||proc.process&&current.process===proc.process))await runtime.kill(poolKey);
+      throw error;
+    }
     if (projection() !== expected && projection() !== initialized) {
       throw new ConversationAcquisitionError('recovery_session_changed');
     }

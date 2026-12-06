@@ -2,19 +2,26 @@
 // relay-jobs — CLI for managing Relay scheduled jobs.
 // CRUD remains JSON-backed. `run` asks the resident Relay to run the job
 // (POST /internal/jobs/run), so it delivers like cron and Telegram /job_run;
-// `run --local` reuses scheduler.runJob() in this process without delivery.
+// `run --local` reuses scheduler.runJob() in this process without delivery; it
+// reads the run state and never writes it (the resident Relay is its only writer).
 
 import { readFileSync, existsSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import type { Bot } from 'grammy';
-import { createScheduler } from './scheduler.js';
+import { createScheduler, scheduleProblem, scheduleText, scheduleZoneProblem, type SchedulerOptions } from './scheduler.js';
+import type { Scheduler } from './types.js';
 import { mergeCronJobsState, resolveCronJobsStatePath } from './job-store.js';
 import { resolveConfigPath, resolveCronJobsPath } from './config-paths.js';
 import { createRouter } from './router.js';
 import { ownerIsolationFromRouter, type OwnerIsolation } from './agent-isolation.js';
+import { ccPromptFromRouter } from './types.js';
+import type { CcPromptOptions } from './cc-session-settings.js';
 import { resolvePulseRuntimePriority } from './codex-defaults.js';
 import { writeCronJobsConfig } from './runtime-artifact-receipt.js';
 import { resolveRelayHttpHost, resolveRelayHttpPort } from './http-server.js';
+
+/** A job's top-level `wi`: its runs' usage is booked to that WorkItem (no execution permission). */
+const WI_ID = /^wi_\d{8}_\d{3}$/;
 
 const NOOP_BOT = {
   api: {
@@ -54,6 +61,16 @@ function notifyRelay(): void {
   console.warn(ADOPTION_NOTICE);
 }
 
+/** Whether `--<key>` is the last flag and has no value; parseArgs would drop it silently. */
+function flagWithoutValue(argv: string[], key: string): boolean {
+  for (let i = 0; i < argv.length; i++) {
+    if (!argv[i].startsWith('--')) continue;
+    if (i + 1 >= argv.length) return argv[i] === `--${key}`;
+    i++;
+  }
+  return false;
+}
+
 function parseArgs(argv: string[]): Record<string, string> {
   const result: Record<string, string> = {};
   for (let i = 0; i < argv.length; i++) {
@@ -69,7 +86,7 @@ function parseArgs(argv: string[]): Record<string, string> {
 function usage(): number {
   console.log(`用法:
   relay-jobs list [--owner <agentId>]
-  relay-jobs add --cron "<expr>" --prompt "<text>" [--name <name>] [--timeout <sec>] [--owner <agentId>] [--workspace <path>] [--inject <file>] [--delivery announce --to <chatId>]
+  relay-jobs add --cron "<expr>" --prompt "<text>" [--tz <IANA zone>] [--name <name>] [--timeout <sec>] [--owner <agentId>] [--workspace <path>] [--inject <file>] [--delivery announce --to <chatId>] [--wi <wi_YYYYMMDD_NNN|none>]
   relay-jobs del <id> --owner <agentId>
   relay-jobs run <id> [--local]
 `);
@@ -94,7 +111,10 @@ function cmdList(opts: Record<string, string>): number {
       + (delivery ? ` 投递: ${delivery}` : '')
       + (job._state?.currentRun ? ` | 运行中，始于 ${job._state.currentRun.startedAt}` : '');
     console.log(`${status} ${job.id} ${owner} — ${job.name}`);
-    console.log(`   cron: ${job.schedule.expr} (${job.schedule.tz})${lastStatus}`);
+    console.log(`   cron: ${scheduleText(job.schedule)} (${job.schedule.tz})${lastStatus}`);
+    if (job.wi) {
+      console.log(`   wi: ${job.wi}`);
+    }
     if (job.agent.inject_file) {
       console.log(`   inject: ${job.agent.inject_file}`);
     }
@@ -108,15 +128,28 @@ function cmdAdd(opts: Record<string, string>): number {
     return 1;
   }
 
+  // `none` adds the job without a WI, as if --wi were not given.
+  if (opts.wi !== undefined && opts.wi !== 'none' && !WI_ID.test(opts.wi)) {
+    console.error(`错误: --wi 须为 wi_YYYYMMDD_NNN 或 none，收到 "${opts.wi}"。`);
+    return 1;
+  }
+
   const owner = opts.owner ?? 'system';
   const id = `${owner}-${Date.now().toString(16)}`;
   const tz = opts.tz ?? 'Asia/Shanghai';
+  // A new definition takes the write rule of schedule.tz, and loading's rules for the rest.
+  const problem = scheduleZoneProblem(tz) ?? scheduleProblem({ expr: opts.cron, tz });
+  if (problem) {
+    console.error(`错误: 任务计划不合格（${problem}）。`);
+    return 1;
+  }
 
   const newJob = {
     id,
     name: opts.name ?? opts.prompt.slice(0, 20),
     enabled: true,
     owner,
+    ...(opts.wi !== undefined && opts.wi !== 'none' ? { wi: opts.wi } : {}),
     schedule: { expr: opts.cron, tz },
     agent: {
       workspace: opts.workspace ?? process.cwd(),
@@ -214,20 +247,35 @@ async function cmdRunResident(id: string): Promise<number> {
   return 1;
 }
 
+/**
+ * The scheduler of `run --local`: no cron tasks, no delivery, and no run-state
+ * writes. The resident Relay may claim a one-time moment or a retry while this
+ * trial runs; written back, this process's older snapshot would erase those
+ * claims and let a restart start the run again. So the trial's own result stays
+ * in its output and the state file keeps a single writer.
+ */
+export function localRunScheduler(configPath: string, options: SchedulerOptions = {}): Scheduler {
+  return createScheduler(NOOP_BOT, configPath, {
+    ...options, registerCronTasks: false, deliveryEnabled: false, ownsRunState: false,
+  });
+}
+
 async function cmdRun(args: string[]): Promise<number> {
   const local = args.includes('--local');
   const id = args.find(arg => !arg.startsWith('--'));
   if (!id) { console.error('错误: 请指定任务 ID。'); return 1; }
   if (!local) return cmdRunResident(id);
 
-  // The same owner isolation as the resident Relay; without a readable Relay configuration it is unknown.
+  // The same owner isolation and ccPrompt as the resident Relay; without a readable Relay
+  // configuration isolation is unknown and ccPrompt stays CC's default.
   let ownerIsolationFor: (owner: string) => OwnerIsolation = () => 'unknown';
-  try { ownerIsolationFor = ownerIsolationFromRouter(createRouter(resolveConfigPath())); } catch { /* stays unknown */ }
-  const scheduler = createScheduler(NOOP_BOT, CRON_JOBS_PATH, {
-    registerCronTasks: false,
-    deliveryEnabled: false,
-    ownerIsolationFor,
-  });
+  let ccPromptFor: (owner: string) => CcPromptOptions | undefined = () => undefined;
+  try {
+    const router = createRouter(resolveConfigPath());
+    ownerIsolationFor = ownerIsolationFromRouter(router);
+    ccPromptFor = ccPromptFromRouter(router);
+  } catch { /* stays unknown / default */ }
+  const scheduler = localRunScheduler(CRON_JOBS_PATH, { ownerIsolationFor, ccPromptFor });
   scheduler.start();
 
   const job = scheduler.listJobs().find((j: any) => j.id === id);
@@ -239,7 +287,7 @@ async function cmdRun(args: string[]): Promise<number> {
     }
 
     const preference = job.agent.runtimePreference ?? resolvePulseRuntimePriority();
-    console.log(`本地运行，不投递: ${job.name} (${job.id}), runtime 优先: [${preference.join(', ')}]`);
+    console.log(`本地运行，不投递、不写运行状态: ${job.name} (${job.id}), runtime 优先: [${preference.join(', ')}]`);
 
     const result = await scheduler.runJob(id);
     if (result.output.trim()) {
@@ -262,6 +310,10 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     case 'list':
       return cmdList(parseArgs(argv.slice(1)));
     case 'add':
+      if (flagWithoutValue(argv.slice(1), 'wi')) {
+        console.error('错误: --wi 缺少取值（wi_YYYYMMDD_NNN 或 none）。');
+        return 1;
+      }
       return cmdAdd(parseArgs(argv.slice(1)));
     case 'del':
       return cmdDel(argv[1], parseArgs(argv.slice(2)));

@@ -32,6 +32,8 @@ describe('first-paid-call integration',()=>{
         events.emit('response',tenantId,{type:'result',subtype:'success',session_id:sid,usage,
           native_model_usage:{schema:'pulse_native_model_usage/v1',runtime:'pi',models:[{model:'openai/test',provider:'openai',usage}]}});
       },
+      // send writes its synthetic result synchronously; no queued or preparing payload is retained.
+      prepareCustody:()=>[],custodyKeys:()=>[],releaseCustody:()=>{},
       async kill(){process=undefined;},async killAll(){process=undefined;},
       get(){return process;},getAll(){return process?[process]:[];},getStatus(){return [];},
       on(event,handler){events.on(event,handler);},dispose(){},emitShutdown(){return new Set<string>();}};

@@ -170,7 +170,7 @@ export async function runJournaled(journal: ChannelIntakeJournal, record: Channe
  * arrived before them). Live updates of the same lane queue behind.
  */
 export function replayIntakeJournal(
-  lanes: ChatLanes, journal: ChannelIntakeJournal, ready: Promise<void>,
+  lanes: ChatLanes, journal: ChannelIntakeJournal, ready: Promise<void> | ((record: ChannelIntakeRecord) => Promise<void>),
   handle: (record: ChannelIntakeRecord) => Promise<unknown>,
 ): number {
   const run = (record: ChannelIntakeRecord): void =>
@@ -182,7 +182,7 @@ export function replayIntakeJournal(
   for (const record of recovered) {
     if (!gated.has(record.lane)) {
       gated.add(record.lane);
-      lanes.run(record.lane, () => ready);
+      lanes.run(record.lane, () => typeof ready === 'function' ? ready(record) : ready);
     }
     run(record);
   }

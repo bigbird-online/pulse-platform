@@ -108,7 +108,9 @@ const relay = await startRelay({ stateManager });
 // Graceful shutdown
 //
 // Ordering matters — see memo 2026-06-24 (relay-busy-cc-sigterm-loses-jsonl-tail):
-//   1. Write restart marker (loop protection)
+//   1. Quiesce intake and synchronously confirm strict durable turn custody.
+//      A failed confirmation keeps Relay quiesced for a later signal retry.
+//      Then write restart marker (loop protection).
 //   2. Drain busy CC sessions (up to 30s) — let in-flight turns flush jsonl
 //      before we SIGTERM the subprocess. Without this, a "busy CC at SIGTERM"
 //      loses its tail (streaming card text + outbox cache survive, but jsonl
@@ -124,8 +126,14 @@ const relay = await startRelay({ stateManager });
 // systemd TimeoutStopSec defaults to 90s, which covers the 30s drain + the
 // rest of the shutdown sequence comfortably.
 const SHUTDOWN_DRAIN_TIMEOUT_MS = 30_000;
+const FATAL_CUSTODY_RETRY_MS = 1000;
+const FATAL_CUSTODY_RETRY_WINDOW_MS = 30_000;
+let fatalShutdownAt: number | undefined;
+let fatalRetryTimer: ReturnType<typeof setTimeout> | undefined;
+let fatalEscalated = false;
+let shutdownNoticeAttempted = false;
 
-async function shutdown(signal?: string): Promise<void> {
+async function shutdown(signal?: string): Promise<boolean> {
   console.log({ ts: new Date().toISOString(), level: 'info', msg: 'Shutting down...', signal: signal ?? 'unknown' });
   // Audit: process-level stop log — captures the signal that triggered shutdown
   // (the systemd ExecStopPost line on vultr is complementary, this one works
@@ -133,11 +141,19 @@ async function shutdown(signal?: string): Promise<void> {
   writeAuditLine('STOP', { signal: signal ?? 'unknown' });
 
   // 1. Write restart marker for loop detection
-  writeRestartMarker(RESTART_MARKER);
+  try { writeRestartMarker(RESTART_MARKER); }
+  catch (error) {
+    // No final confirmation or destructive cleanup has happened yet. Keep
+    // custody quiesced and let the same signal/fatal retry try this step again.
+    console.error({ ts: new Date().toISOString(), level: 'error', code: 'shutdown_intent_unavailable',
+      msg: 'Shutdown marker failed before cleanup; Relay remains quiesced and shutdown can be retried',
+      signal, error: String(error).slice(0, 200) });
+    return false;
+  }
 
   // 2. Drain busy CC sessions — give in-flight turns a chance to write the
   //    `result` line (which flushes jsonl) before we kill the subprocess.
-  if (relay.drainBusySessions) {
+  if (fatalShutdownAt === undefined && relay.drainBusySessions) {
     try {
       const stillBusy = await relay.drainBusySessions(SHUTDOWN_DRAIN_TIMEOUT_MS);
       if (stillBusy.size > 0) {
@@ -162,7 +178,8 @@ async function shutdown(signal?: string): Promise<void> {
   //    onShutdownInterrupt (writes wasBusyAtShutdown=true to state) AND writes
   //    an unfinished-turn marker to jsonl. Must run BEFORE stateManager.flush()
   //    so the next-restart notifyResumed path sees the wake signal.
-  if (relay.notifyShutdown) {
+  if (relay.notifyShutdown && !shutdownNoticeAttempted) {
+    shutdownNoticeAttempted = true;
     try {
       await Promise.race([
         relay.notifyShutdown(),
@@ -173,23 +190,78 @@ async function shutdown(signal?: string): Promise<void> {
     }
   }
 
-  // 4. Now flush state — captures wasBusyAtShutdown writes from step 3
-  //    (updateSession schedules a debounced save; flush forces synchronous write).
-  stateManager.flush();
-  flushFeishuOutboundCache();
-
-  // 5. Stop all services (this propagates SIGTERM to CC subprocesses)
-  relay.stop();
-  // Intake is closed now; save anything recorded since the flush above.
-  stateManager.flush();
-  stateManager.dispose();
-  removePidFile();
-
-  setTimeout(() => process.exit(0), 1000);
+  // notifyShutdown also prepares custody, and its failure may be a strict
+  // write refusal rather than a channel error. Retry the real frozen owners
+  // immediately before destructive cleanup; a best-effort race proves nothing.
+  if (!confirmShutdownCustody(signal)) return false;
+  let cleanupFailed = true;
+  try {
+    stateManager.flush();
+    flushFeishuOutboundCache();
+    relay.stop();
+    stateManager.flush();
+    stateManager.dispose();
+    removePidFile();
+    cleanupFailed = false;
+    return true;
+  } finally {
+    // Only a successful final strict confirmation permits this exit fallback.
+    // A partial stop/flush/dispose failure cannot strand a half-stopped process
+    // or be reported as a clean exit; a prior fatal event always stays fatal.
+    setTimeout(() => process.exit(cleanupFailed || fatalShutdownAt !== undefined ? 1 : 0), 1000);
+  }
 }
 
-process.on('SIGTERM', () => { shutdown('SIGTERM').catch(() => process.exit(0)); });
-process.on('SIGINT', () => { shutdown('SIGINT').catch(() => process.exit(0)); });
+let isShuttingDown = false;
+function confirmShutdownCustody(signal?: string): boolean {
+  try { relay.prepareShutdown(); }
+  catch (error) {
+    console.error({ ts: new Date().toISOString(), level: 'error',
+      msg: 'Shutdown refused; Relay remains quiesced until custody can be confirmed',
+      signal, error: String(error).slice(0, 200) });
+    return false;
+  }
+  return true;
+}
+
+function retryFatalCustody(): void {
+  if (fatalShutdownAt === undefined || fatalRetryTimer || isShuttingDown) return;
+  const remaining = fatalShutdownAt + FATAL_CUSTODY_RETRY_WINDOW_MS - Date.now();
+  if (remaining <= 0) {
+    if (!fatalEscalated) {
+      fatalEscalated = true;
+      console.error({ ts: new Date().toISOString(), level: 'fatal', code: 'fatal_shutdown_requires_operator',
+        msg: 'Fatal shutdown custody remains unconfirmed; automatic retries stopped. Relay stays quiesced; repair storage and signal shutdown again.',
+        retryWindowMs: FATAL_CUSTODY_RETRY_WINDOW_MS });
+    }
+    return;
+  }
+  fatalRetryTimer = setTimeout(() => {
+    fatalRetryTimer = undefined;
+    requestShutdown('fatal-custody-retry');
+  }, Math.min(FATAL_CUSTODY_RETRY_MS, remaining));
+}
+
+function requestShutdown(signal: string): void {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
+  if (fatalRetryTimer) { clearTimeout(fatalRetryTimer); fatalRetryTimer = undefined; }
+  // Mandatory, synchronous and outside every best-effort notification race.
+  if (!confirmShutdownCustody(signal)) {
+    isShuttingDown = false;
+    retryFatalCustody();
+    return;
+  }
+  void shutdown(signal).then(stopped => {
+    if (!stopped) { isShuttingDown = false; retryFatalCustody(); }
+  }).catch(error => {
+    console.error({ ts: new Date().toISOString(), level: 'error',
+      msg: 'Shutdown cleanup failed after custody confirmation; exiting nonzero',
+      signal, error: String(error).slice(0, 200) });
+  });
+}
+process.on('SIGTERM', () => { requestShutdown('SIGTERM'); });
+process.on('SIGINT', () => { requestShutdown('SIGINT'); });
 process.on('SIGHUP', () => {
   console.log({ ts: new Date().toISOString(), level: 'info', msg: 'SIGHUP received, reloading scheduler' });
   try {
@@ -220,10 +292,6 @@ process.on('unhandledRejection', (reason) => {
 
 process.on('uncaughtException', (err) => {
   console.error(formatFatalErrorLog(err));
-  stateManager.flush();
-  flushFeishuOutboundCache();
-  relay.stop();
-  stateManager.dispose();
-  removePidFile();
-  setTimeout(() => process.exit(1), 2000);
+  fatalShutdownAt ??= Date.now();
+  requestShutdown('uncaughtException');
 });

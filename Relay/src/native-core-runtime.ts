@@ -7,7 +7,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
 import {managedRelayPath} from './managed-paths.js';
 import {nodeWorkItemCore} from './native-work-item-command.js';
-import {parseConversationPoolKey} from './conversation-address.js';
+import {conversationEntry} from './conversation-address.js';
 import {issueAgentJobsKey} from './agent-jobs-auth.js';
 
 export function nativeCoreRuntime(tenant: string, handoverRef?:string) {
@@ -127,9 +127,8 @@ const conversationProofs=new Map<number,{path:string;sessionId:string;process:st
 /** The original runtime's stdout names its thread; process birth prevents PID reuse. */
 export function observeNativeSession(pid:number,sessionId:string,tenant:string,runtime:'codex'|'cc'|'pi'|'agy',allocationId=sessionId) {
   if(!nativeCoreRuntime(tenant)) return;
-  // The entry is read from Relay's own pool key; the core never parses it.
-  const address=parseConversationPoolKey(tenant);
-  const entry=address?(address.channelScope==='feishu'?'feishu':'telegram'):'relay';
+  // The entry is Relay's own (conversationEntry); the core never parses the pool key.
+  const entry=conversationEntry(tenant);
   const written=writeProof(pid,sessionId,{runtime,allocation_id:allocationId,tenant,entry});
   conversationProofs.set(pid,{...written,sessionId});
 }
@@ -145,8 +144,7 @@ export function observeNativeSession(pid:number,sessionId:string,tenant:string,r
 export function retainNativeConversation(conversationId:string,tenant:string,allocationId:string):string|undefined {
   if(!nodeWorkItemCore()||!managedRelayPath('dataDir')) return undefined;
   if(!/^[A-Za-z0-9-]{1,128}$/.test(conversationId)) throw new Error('Invalid native session source');
-  const address=parseConversationPoolKey(tenant);
-  const entry=address?(address.channelScope==='feishu'?'feishu':'telegram'):'relay';
+  const entry=conversationEntry(tenant);
   const name='retained-'+createHash('sha256').update('agy\0'+conversationId).digest('hex').slice(0,32)+'.json';
   const target=join(privateProofRoot(),name);
   const temporary=target+'.'+randomUUID();

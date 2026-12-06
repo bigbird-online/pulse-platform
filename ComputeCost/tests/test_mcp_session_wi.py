@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 import test_scl_session_attribution as f
@@ -324,17 +325,34 @@ class SessionWiTests(unittest.TestCase):
         data = "".join(
             json.dumps(c) + "\n" for c in [call(), call(meta=metadata(turn=TURN3))]
         )
-        result = subprocess.run(
-            [sys.executable, str(script)],
-            input=data,
-            text=True,
-            capture_output=True,
-            check=True,
-            timeout=15,
-        )
+        # The script as served, with its switch-point records kept out of the real account.
+        with tempfile.TemporaryDirectory() as folder:
+            runner = (
+                "import runpy, sys; from pathlib import Path; "
+                "sys.path.insert(0, sys.argv[1]); from pulse_compute_cost import wi_evidence; "
+                "wi_evidence.default_root = lambda root=Path(sys.argv[2]): root; "
+                "sys.argv = [sys.argv[3]]; runpy.run_path(sys.argv[0], run_name='__main__')"
+            )
+            result = subprocess.run(
+                [sys.executable, "-c", runner, str(script.parents[1]), folder, str(script)],
+                input=data,
+                text=True,
+                capture_output=True,
+                timeout=15,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            evidence = [
+                json.loads(line)
+                for path in Path(folder).glob("*.jsonl")
+                for line in path.read_text().splitlines()
+            ]
         rows = [json.loads(line)["result"] for line in result.stdout.splitlines()]
         self.assertFalse(rows[0]["isError"])
         self.assertEqual(rows[0], rows[1])
+        self.assertEqual(
+            [(r["session_id"], r["agent_id"], r["wi"]) for r in evidence],
+            [(f.THREAD, "", f.WI)] * 2,
+        )
 
     def test_transport_host_conflict_is_rejected(self):
         bad = metadata()

@@ -3,7 +3,7 @@ import { mkdtempSync,rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { recordHumanInput, readHumanInput, restoreHumanInputBoundary,
-  latestHumanInput, invalidateHumanInput } from '../src/scl-human-decision.js';
+  latestHumanInput, invalidateHumanInput, isCcCompact, verifiedHumanInputProof } from '../src/scl-human-decision.js';
 
 it('records and reads an authenticated human input from Host storage', () => {
   const root=mkdtempSync(join(tmpdir(),'scl-input-test-'));
@@ -67,7 +67,7 @@ it('closes a media message with the person\'s words and their provenance', async
     const photo=annotatedMediaMessage({type:'human',content:[image]},'这个要改',source,'human:ken',env);
     const blocks=photo.content as Array<{type:string;text?:string}>;
     expect(blocks[0]).toEqual(image);
-    expect(blocks[1].text).toMatch(/^这个要改\n\n\[Host human input reference: [a-f0-9]{64}\. /);
+    expect(blocks[1].text).toMatch(/^这个要改\n\n\[Host human input reference: [a-f0-9]{64}\.\]$/);
     const ref=blocks[1].text!.match(/[a-f0-9]{64}/)![0];
     expect(readHumanInput(ref,'human:ken','telegram','human',env).message).toBe('这个要改');
     const file=annotatedMediaMessage({type:'human',content:[{type:'text',text:'[文件: a.txt]\nx'}]},'[文件: a.txt]',
@@ -97,10 +97,33 @@ it('preserves raw media provenance when display text expands a hidden link, incl
 it('states message provenance and nothing more', async () => {
   const { humanInputContext } = await import('../src/scl-human-decision.js');
   const ref='a'.repeat(64);
-  expect(humanInputContext(ref)).toBe(`\n\n[Host human input reference: ${ref}. This records message provenance.]`);
+  expect(humanInputContext(ref)).toBe(`\n\n[Host human input reference: ${ref}.]`);
   expect(humanInputContext(ref)).not.toMatch(/authori[sz]/i);
   // Readers match the prefix, so earlier annotations stay readable.
   const prefix=new RegExp(`\\[Host human input reference: ${ref}\\.`);
   expect(humanInputContext(ref)).toMatch(prefix);
   expect(`[Host human input reference: ${ref}. This records message provenance, not blanket authorization.]`).toMatch(prefix);
+});
+
+it('takes only a CC runtime\'s human /compact as its own command, judged on the human\'s text',()=>{
+  for(const runtime of ['cc','cc-sdk'] as const){
+    expect(isCcCompact(runtime,'/compact')).toBe(true);
+    expect(isCcCompact(runtime,'/compact 只留结论\n- PR')).toBe(true);
+    for(const text of ['/compactly','请 /compact',' /compact','/context','用户正在回复上一条消息。\n/compact'])expect(isCcCompact(runtime,text)).toBe(false);
+  }
+  for(const runtime of ['codex','pi','agy',undefined] as const)expect(isCcCompact(runtime,'/compact')).toBe(false);
+});
+
+it('restores a proof only from Host custody of the same conversation and the same observation',()=>{
+  const root=mkdtempSync(join(tmpdir(),'scl-proof-test-'));
+  try{
+    const env={SCL_HUMAN_DECISION_KEY_FILE:join(root,'key')};
+    const ref=recordHumanInput({channel:'feishu',eventId:'event-9',humanRef:'human',message:'/compact 留结论'},'human:pulse',env);
+    const observedAtMs=readHumanInput(ref,'human:pulse','feishu','human',env).observedAtMs!;
+    expect(verifiedHumanInputProof({ref,observedAtMs},'human:pulse',env)).toEqual({ref,observedAtMs});
+    expect(verifiedHumanInputProof({ref,observedAtMs},'human:other',env)).toBeUndefined();
+    expect(verifiedHumanInputProof({ref,observedAtMs:observedAtMs+1},'human:pulse',env)).toBeUndefined();
+    expect(verifiedHumanInputProof({ref:'0'.repeat(64),observedAtMs},'human:pulse',env)).toBeUndefined();
+    expect(verifiedHumanInputProof({ref:'../x',observedAtMs},'human:pulse',env)).toBeUndefined();
+  }finally{rmSync(root,{recursive:true,force:true});}
 });

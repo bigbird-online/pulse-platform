@@ -1,0 +1,154 @@
+{
+ "schema_version": "pulse.monitoring.snapshot.v2",
+ "generated_at": "2026-07-22T08:00:00+00:00",
+ "expires_at": "2026-07-22T08:45:00+00:00",
+ "baseline_version": "0.2.2",
+ "overall": {
+  "coverage": "unknown",
+  "headline": "0 open incidents",
+  "open_incident_count": 0,
+  "runtime_health": "ok"
+ },
+ "capabilities": [
+  {
+   "aggregation_role": "coverage_only",
+   "evidence": [
+    "source:escalation-events"
+   ],
+   "freshness": {
+    "max_age_seconds": 97200,
+    "observed_at": "2026-07-22T08:00:00+00:00",
+    "state": "fresh"
+   },
+   "health": "ok",
+   "id": "notify.action_package",
+   "implementation_status": "active_partial",
+   "reason": "2 件事（1 条原始事件收敛） · 要你出手 2 · 我在盯 0 · 已过去 0",
+   "scope": "fixed production source"
+  }
+ ],
+ "incidents": [],
+ "metrics": [
+  {
+   "capability_id": "s2.ledger_invariants",
+   "id": "work.board",
+   "observed_at": "2026-07-22T08:00:00+00:00",
+   "quality": "validated",
+   "reason": null,
+   "sample_count": 5,
+   "scope": "in-flight native work items and collaboration contracts, grouped by who moves next",
+   "status": "available",
+   "unit": "list",
+   "value": [
+    {
+     "contract_total": 0,
+     "contracts_available": true,
+     "facts_at": "2026-07-22T07:55:00+00:00",
+     "id": "board",
+     "kind": "board",
+     "main_total": 1,
+     "wi_total": 2
+    },
+    {
+     "agent": "amanda",
+     "contract_count": 0,
+     "id": "agent:amanda",
+     "kind": "agent",
+     "last_at": "2026-07-22T06:00:00+00:00",
+     "name": "Amanda",
+     "stuck_count": 0,
+     "summary": "最近 2 时前",
+     "wi_count": 1
+    },
+    {
+     "agent": "amanda",
+     "created_at": "2026-07-22T06:00:00+00:00",
+     "holder": "",
+     "id": "wi_20260720_002",
+     "kind": "wi",
+     "last_at": "2026-07-22T06:00:00+00:00",
+     "line": "需大鸟拍板的 WI",
+     "main_only": true,
+     "nested": false,
+     "owner": "amanda",
+     "parent": null,
+     "state": "active",
+     "status": "2 时前",
+     "stuck": false,
+     "updated_at": "2026-07-22T06:00:00+00:00",
+     "work_item_id": "wi_20260720_002",
+     "work_item_title": "需大鸟拍板的 WI"
+    },
+    {
+     "agent": "pulse",
+     "contract_count": 0,
+     "id": "agent:pulse",
+     "kind": "agent",
+     "last_at": "2026-07-22T05:00:00+00:00",
+     "name": "Pulse",
+     "stuck_count": 0,
+     "summary": "最近 3 时前",
+     "wi_count": 1
+    },
+    {
+     "agent": "pulse",
+     "created_at": "2026-07-22T05:00:00+00:00",
+     "holder": "",
+     "id": "wi_20260720_001",
+     "kind": "wi",
+     "last_at": "2026-07-22T05:00:00+00:00",
+     "line": "普通在办 WI",
+     "main_only": false,
+     "nested": false,
+     "owner": "pulse",
+     "parent": null,
+     "state": "active",
+     "status": "3 时前",
+     "stuck": false,
+     "updated_at": "2026-07-22T05:00:00+00:00",
+     "work_item_id": "wi_20260720_001",
+     "work_item_title": "普通在办 WI"
+    }
+   ],
+   "window": "current"
+  }
+ ],
+ "alerts": [
+  {
+   "capability_id": "notify.action_package",
+   "detail": "wi_20260720_001 的发布方式需要大鸟拍板\nA：今晚原生部署；B：等周末整批部署\n经过：两种部署方式都已验证。\n建议：倾向 A。",
+   "event_id": "alert-9180ba10eeb5e0761992",
+   "occurred_at": "2026-07-22T07:00:00+00:00",
+   "projection_status": "event_only",
+   "reason": "07-22 15:00(UTC+8) 起 · wi_20260720_001｜wi_20260720_001 的发布方式需要大鸟拍板",
+   "severity": "critical",
+   "tier": "act",
+   "title": "Monitoring red line was raised",
+   "work_item_id": "wi_20260720_001"
+  },
+  {
+   "capability_id": "notify.action_package",
+   "event_id": "mainonly-3b34bba3a29c075e9d81",
+   "occurred_at": "2026-07-22T08:00:00+00:00",
+   "projection_status": "event_only",
+   "reason": "amanda 名下 · 挂 0 天 · wi_20260720_002｜/wi wi_20260720_002",
+   "severity": "warning",
+   "tier": "act",
+   "title": "需大鸟拍板的 WI",
+   "work_item_id": "wi_20260720_002"
+  }
+ ],
+ "alert_tiers": {
+  "act": 2,
+  "done": 0,
+  "watch": 0
+ },
+ "provenance": {
+  "producer": {
+   "name": "pulse-stats-snapshot",
+   "version": "0.1.0"
+  },
+  "source_revisions": {},
+  "sources": []
+ }
+}

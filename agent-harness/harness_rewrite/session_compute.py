@@ -62,11 +62,15 @@ operator, subshell, variable, substitution or comment), with `--no-verify` or
 `-n` (no pre-commit or commit-msg hook) and without `-q`/`--quiet`; the result
 says `Command exited with code 0.`, the step is not an error, and the first
 output line is git's own summary `[<branch> <sha>] <subject>` (kept as
-`agy_commit`). The workspace HEAD log must then hold exactly one commit-type move
+`agy_commit`). agy cuts a long result (over about 10 KB, as `git commit` without
+`-q` prints for many files) to its own notice and a preview whose middle is
+dropped (`AGY_TRUNCATED`); the preview repeats the time lines and keeps the
+result's head, so its command result line and first output line still read as
+above and the cut tail is never needed. The workspace HEAD log must then hold exactly one commit-type move
 inside the call's window, to `head`, named by that sha (`claimed`): a second
 commit in the window (another call or session in the same workspace) leaves the
 author unknown. Any other shape claims nothing. A step with several commands, a result without `Completed At`,
-a truncated or unrecognised result, a failure or a missing result claims
+a cut result without agy's own preview, an unrecognised result, a failure or a missing result claims
 nothing, and a record whose step indexes repeat or go back claims no commit at
 all: the author stays unknown. agy has no `declare_session_wi`: its
 declared WIs are empty.
@@ -138,6 +142,12 @@ RUNTIMES = frozenset({"cc", "codex", "pi", "agy"})
 AGY_COMMAND = "run_command"
 AGY_TIER = re.compile(r"-(minimal|low|medium|high|xhigh|max)\Z")
 AGY_TIMES = re.compile(r"(Created|Completed) At: (\S+)")
+# agy's notice on a result it cut, before its preview (the result's head and tail,
+# its time lines included).
+AGY_TRUNCATED = re.compile(
+    r"The tool's output was truncated due to being too long\. You can find the full output in "
+    r"a file at file:///\S+/output\.txt\.\n\nHere is a preview with the middle of the output "
+    r"truncated:\n")
 # The start of agy's own result of a command call (after the time lines).
 AGY_COMMAND_RESULT = re.compile(
     r"Command exited with code -?\d+\.|Command failed to run:|Encountered error in step "
@@ -478,14 +488,13 @@ class Reader:
             text = content if isinstance(content, str) else ""
             # A result begins with its own `Created At:`/`Completed At:` lines (local
             # time with offset); the row's `created_at` is only when the tool started.
-            lines = text.split("\n")
-            completed: str | None = None
-            index = 0
-            while index < len(lines) and (found := AGY_TIMES.fullmatch(lines[index])):
-                if found.group(1) == "Completed":
-                    completed = found.group(2)
-                index += 1
-            body = "\n".join(lines[index:])
+            completed, body = _agy_times(text)
+            cut = AGY_TRUNCATED.match(body)
+            if cut is not None:
+                # A cut result: its preview repeats the time lines, then the head.
+                again, body = _agy_times(body[cut.end():])
+                if completed is None or again != completed:
+                    return  # Not the one result agy cut: never read.
             if AGY_COMMAND_RESULT.match(body) is None:
                 return  # Another tool's result, or a truncated one naming no command.
             success = (AGY_SUCCESS.match(body) is not None and row.get("status") == "DONE"
@@ -593,6 +602,19 @@ class Reader:
                 and _acknowledged(_output(item["result"].get("content")), item["arguments"]["wi"])
             ):
                 self.declared.add(item["arguments"]["wi"])
+
+
+def _agy_times(text: str) -> tuple[str | None, str]:
+    """A result's leading `Created At:`/`Completed At:` lines: the completion time
+    they give, and the text after them."""
+    lines = text.split("\n")
+    completed: str | None = None
+    index = 0
+    while index < len(lines) and (found := AGY_TIMES.fullmatch(lines[index])):
+        if found.group(1) == "Completed":
+            completed = found.group(2)
+        index += 1
+    return completed, "\n".join(lines[index:])
 
 
 def agy_commit_shape(command: str) -> str | None:

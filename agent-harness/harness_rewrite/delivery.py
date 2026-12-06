@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from typing import Any, cast
 from datetime import datetime, timedelta
+import json
 
 from .model import (
     Decision,
     HostContext,
     Json,
     Rejected,
+    encoded,
     fields,
     human_decision,
     identity,
@@ -70,13 +72,188 @@ def fixed_artifacts(state: Json, candidate_id: Any) -> list[Json]:
     ]
 
 
+def post_approval_deliveries(state: Json, gates: Json, terminal: bool) -> list[Json]:
+    """The deliveries a candidate frozen now owes after its approval.
+
+    A terminal candidate owes every delivery node not yet finished or skipped; a
+    gate candidate owes its delivery gate. Each declared output is bound to the
+    one frozen artifact an upstream node produced under that name (`artifact`
+    null when no upstream node, or several with different bytes, produced it:
+    any frozen artifact may then serve). A node without declared outputs owes one
+    unnamed output (`name` null). The graph names no destination: each output is
+    bound to the one target its declaration gives."""
+    graph = state["graph"]
+    nodes = {n["node_id"]: n for n in graph["nodes"]}
+    status = workflow.stages(state)
+    owed = [
+        node_id for node_id in workflow.topological(graph)
+        if nodes[node_id]["kind"] == "delivery" and (
+            gates.get("delivery") == node_id
+            or terminal and status[node_id] not in {"finished", "skipped"})
+    ]
+    found = []
+    for node_id in owed:
+        upstream, frontier = set(), [node_id]
+        while frontier:
+            current = frontier.pop()
+            for edge in graph["edges"]:
+                if edge["to"] == current and edge["from"] not in upstream:
+                    upstream.add(edge["from"])
+                    frontier.append(edge["from"])
+        # Per output name, the first frozen reference of each distinct content.
+        produced: dict[str, dict[str, Json]] = {}
+        for source in (n for n in workflow.topological(graph) if n in upstream):
+            pointer = state["node_results"].get(source)
+            if pointer is not None:
+                for name, ref in state["attempts"][pointer]["result"]["outputs"].items():
+                    produced.setdefault(name, {}).setdefault(ref["sha256"], ref)
+        declared = nodes[node_id]["output_contract"]["artifacts"]
+        found.append({
+            "node_id": node_id,
+            "required": nodes[node_id]["required"],
+            "outputs": [
+                {"name": name,
+                 "artifact": next(iter(produced[name].values()))
+                 if len(produced.get(name, {})) == 1 else None}
+                for name in declared
+            ] or [{"name": None, "artifact": None}],
+        })
+    return found
+
+
+def frozen_obligations(state: Json, candidate_id: Any) -> list[Json] | None:
+    """The candidate's frozen post-approval deliveries; None for a candidate
+    frozen before they were recorded, or for lightweight work."""
+    if state["profile"] != "standard" or candidate_id not in state["candidates"]:
+        return None
+    value = state["candidates"][candidate_id]["content"].get("post_approval_deliveries")
+    return None if value is None else cast(list[Json], value)
+
+
+def obligation_row(obligations: list[Json], row: Json, known: list[Json]) -> None:
+    """A graph-node delivery row names one frozen obligation exactly: its node,
+    output name and bound artifact."""
+    node = next((o for o in obligations if o["node_id"] == row["node_id"]), None)
+    if node is None:
+        raise Rejected(
+            "domain_conflict",
+            f"Delivery node {row['node_id']} is not a post-approval delivery frozen with "
+            "this candidate: " + (", ".join(o["node_id"] for o in obligations) or "none"),
+        )
+    output = next((o for o in node["outputs"] if o["name"] == row.get("output")), None)
+    if output is None:
+        raise Rejected("invalid_input", "Delivery output must match the node artifact contract")
+    expected = output["artifact"]
+    if (expected is not None and row["artifact"]["sha256"] != expected["sha256"]
+            or row["artifact"] not in known):
+        raise Rejected(
+            "source_invalid",
+            f"Delivery {row['node_id']} output {output['name']} must deliver the artifact "
+            "frozen for it in post_approval_deliveries",
+        )
+
+
+def obligations_unmet(state: Json, candidate_id: Any) -> list[str]:
+    """Required frozen outputs without a delivery of their artifact read back as
+    successful: `node_id` or `node_id/output` each."""
+    obligations = frozen_obligations(state, candidate_id) or []
+    # Only the branch actually taken is owed: a delivery node the verification
+    # or review outcome skipped needs nothing.
+    stages = workflow.stages(state) if obligations else {}
+    unmet = []
+    for node in obligations:
+        if not node["required"] or stages.get(node["node_id"]) == "skipped":
+            continue
+        for output in node["outputs"]:
+            if not any(
+                e["effect_kind"] == "deliver_artifact"
+                and e["candidate_id"] == candidate_id
+                and e["node_id"] == node["node_id"]
+                and e.get("output") == output["name"]
+                and (output["artifact"] is None
+                     or e["artifact"]["sha256"] == output["artifact"]["sha256"])
+                and e["status"] == "observed_success"
+                for e in state["effects"].values()
+            ):
+                unmet.append(node["node_id"] + ("/" + output["name"] if output["name"] else ""))
+    return unmet
+
+
+# Effect statuses from which begin_effect starts a new attempt. `retry_requested`
+# is a failed delivery the owner reopened with retry_effect.
+NEW_ATTEMPT = frozenset({"requested", "observed_absence", "retry_requested"})
+
+
+def current_refusal(state: Json, effect: Json) -> str | None:
+    """Why an effect of a candidate may no longer send: begin_effect's check for
+    effects bound to a candidate and execution generation. Sends happen on an
+    active WI, or after completion for a delivery without a graph node, and only
+    for the current candidate and generation."""
+    terminal_delivery = (
+        state["status"] == "completed"
+        and effect["effect_kind"] == "deliver_artifact"
+        and effect["node_id"] is None
+    )
+    if (
+        state["status"] != "active" and not terminal_delivery
+        or effect["candidate_id"] != state["active_candidate"]
+        or effect["generation"] != state["generation"]
+    ):
+        return "Obsolete/terminal work cannot send a new effect"
+    return None
+
+
+def approval_refusal(state: Json, effect: Json) -> str | None:
+    """Why a delivery may not send before approval: standard work needs its
+    candidate verified and approved."""
+    if state["profile"] == "standard" and effect["effect_kind"] == "deliver_artifact":
+        from .review import verified
+
+        item = state["candidates"][effect["candidate_id"]]
+        if not verified(item) or item["review"] is None or item["review"]["decision"] != "approve":
+            return "Delivery cannot precede human approval"
+    return None
+
+
+def ready_refusal(state: Json, effect: Json) -> str | None:
+    """Why a delivery may not send yet: it needs approval (approval_refusal),
+    and a graph node needs its dependencies ready."""
+    refusal = approval_refusal(state, effect)
+    if refusal is not None:
+        return refusal
+    if effect.get("node_id") is not None and workflow.stages(state)[effect["node_id"]] != "ready":
+        return "Delivery node dependencies are not ready"
+    return None
+
+
+def reopen_refusal(state: Json, effect: Json) -> str | None:
+    """Why a failed delivery may not be reopened: exactly what begin_effect
+    would refuse for its next attempt, so a reopened effect is always sendable."""
+    return current_refusal(state, effect) or ready_refusal(state, effect)
+
+
+def stale_reopened(state: Json, effect: Json) -> bool:
+    """A reopened delivery begin_effect now refuses for good: its candidate or
+    execution generation was replaced, or the WI ended other than as completed
+    work owing a delivery without a graph node. It never sends again; the
+    owner's human-approved cancel_effect settles it."""
+    return (effect["effect_kind"] == "deliver_artifact"
+            and effect["status"] == "retry_requested"
+            and current_refusal(state, effect) is not None)
+
+
 def retry_refusal(effect: Json) -> str:
     """retry_effect opens a new budget only for a send proven absent; say what to do instead."""
     status, kind = effect['status'], effect.get('effect_kind')
-    head = f"Effect {effect.get('effect_id')} ({kind}) is {status}; retry_effect only restarts an effect read back as observed_absence. "
+    head = (f"Effect {effect.get('effect_id')} ({kind}) is {status}; retry_effect only restarts "
+            "an effect read back as observed_absence, or a failed delivery still governed by "
+            "its verified and approved candidate. ")
     if status in {'observed_success', 'cancelled'}:
         return head + 'It is settled; nothing is retried'
     if status == 'observed_failure':
+        if kind == 'deliver_artifact':
+            return head + ('Its candidate is no longer the current verified and approved one, or '
+                           'its execution generation changed: deliver under a new candidate')
         if kind == 'verification_dispatch':
             return head + ('The holder session resumes the WI (action resume): resume continues '
                            'the original verifier session without a new assignment')
@@ -86,6 +263,9 @@ def retry_refusal(effect: Json) -> str:
                            'as a new request (a new request_id; the passed review is reused), '
                            'or ask the human for confirm_pull_request_merge')
         return head + 'A failed attempt settles that effect; read its observation with inspect view=effects'
+    if status == 'retry_requested':
+        return head + ('It is already reopened and waits for its new attempt: the producer sends '
+                       'it in its automatic drain or when the holder resumes the WI (action resume)')
     return head + ('Read it back first: the holder resumes the WI (action resume) or the effect '
                    'service drains it; retry only after it reads back as observed_absence')
 
@@ -100,6 +280,15 @@ def decide(
         if (context.actor != state['definition']['owner'] or context.generation != state['generation']
                 or (state['status'] == 'active' and state['holder'] != context.principal())):
             raise Rejected('authority_denied', 'Current responsible owner must request repair retry')
+        if effect['effect_kind'] == 'deliver_artifact' and effect['status'] == 'observed_failure':
+            refusal = reopen_refusal(state, effect)
+            if refusal is not None:
+                raise Rejected('domain_conflict', retry_refusal(effect) + ' (' + refusal + ')')
+            # The failed attempt stays in the record; a later readback of it is
+            # evidence only (observe_effect), and the worker starts a new one.
+            return Decision([event('EffectRetryRequested', effect_id=data['effect_id'],
+                                   attempt_offset=len(effect['attempts']), reason=data['reason'],
+                                   at=at, reopened='observed_failure')])
         if effect['status'] != 'observed_absence':
             raise Rejected('domain_conflict', retry_refusal(effect))
         return Decision([event('EffectRetryRequested', effect_id=data['effect_id'],
@@ -118,11 +307,14 @@ def decide(
         else:
             owner(state, context)
         known = fixed_artifacts(state, data["candidate_id"])
+        obligations = frozen_obligations(state, data["candidate_id"])
         rows = data["deliveries"]
         if not isinstance(rows, list) or not rows or len(rows) > 64:
             raise Rejected("invalid_input", "Expected bounded delivery requirements")
         events = []
         targets = set()
+        # (node_id, output) of the rows already validated in this request.
+        claimed: set[tuple[str, Any]] = set()
         for index, row in enumerate(rows):
             fields(row, {"artifact", "target", "required", "node_id"}, {"output"})
             workflow.artifact_ref(row["artifact"])
@@ -162,6 +354,23 @@ def decide(
                         "invalid_input",
                         "Delivery output must match the node artifact contract",
                     )
+                if obligations is not None:
+                    obligation_row(obligations, row, known)
+                    # One target per frozen output: a second row for the same
+                    # node and output, in this request or earlier, is refused.
+                    named = row.get("output")
+                    if (row["node_id"], named) in claimed or any(
+                        e["node_id"] == row["node_id"] and e.get("output") == named
+                        and e["candidate_id"] == data["candidate_id"]
+                        and e["status"] != "cancelled"
+                        for e in state["effects"].values()
+                    ):
+                        raise Rejected(
+                            "domain_conflict",
+                            f"Delivery {row['node_id']} output {named} already has an "
+                            "original obligation",
+                        )
+                    claimed.add((row["node_id"], named))
             elif row.get("output") is not None:
                 raise Rejected(
                     "invalid_input", "Named delivery output requires its graph node"
@@ -213,10 +422,12 @@ def decide(
                 "domain_conflict",
                 "An original retirement settles only by physical readback",
             )
-        if effect["required"] or effect["status"] not in {
+        # A stale reopened delivery never sends again, required or not; its
+        # failed attempts and observations stay on the effect.
+        if not stale_reopened(state, effect) and (effect["required"] or effect["status"] not in {
             "requested",
             "observed_absence",
-        }:
+        }):
             raise Rejected(
                 "domain_conflict",
                 "Cannot cancel required or possibly executed delivery",
@@ -240,6 +451,7 @@ def decide(
         {"effect_id"}
         if intent in {"begin_effect", "continue_effect"}
         else {"effect_id", "attempt_id", "outcome", "evidence", "details"},
+        {"launch"} if intent == "begin_effect" else None,
     )
     effect = get(state, data["effect_id"])
     from .migration import effect_admitted
@@ -259,8 +471,7 @@ def decide(
             | publication.EFFECT_KINDS
             | {notifications.EFFECT_KIND}
             or not effect["attempts"]
-            or effect["status"]
-            in {"requested", "observed_absence", "cancelled", "observed_success"}
+            or effect["status"] in NEW_ATTEMPT | {"cancelled", "observed_success"}
             # A failed retirement is settled: never read back into a new round.
             or effect["status"] == "observed_failure" and effect["effect_kind"] == "workspace_retire"
             or effect["attempts"][-1]["executor"] != context.actor
@@ -282,7 +493,7 @@ def decide(
             raise Rejected(OBSOLETE, "Obsolete resource intention is read back, never resumed")
         return Decision([], {"attempt_id": effect["attempts"][-1]["id"]})
     if intent == "begin_effect":
-        if effect["status"] not in {"requested", "observed_absence"}:
+        if effect["status"] not in NEW_ATTEMPT:
             raise Rejected(
                 "domain_conflict",
                 "Original uncertain attempt must be read back before another send",
@@ -334,48 +545,26 @@ def decide(
             workspaces.can_begin(state, effect)
         if source_effect:
             publication.can_begin(state, effect)
-        terminal_delivery = (
-            state["status"] == "completed"
-            and effect["effect_kind"] == "deliver_artifact"
-            and effect["node_id"] is None
-        )
-        if (
-            not resource_effect
-            and not source_effect
-            and not notice_effect
-            and not merge_effect
-            and (
-                state["status"] != "active"
-                and not terminal_delivery
-                or effect["candidate_id"] != state["active_candidate"]
-                or effect["generation"] != state["generation"]
+        if not resource_effect and not source_effect and not notice_effect and not merge_effect:
+            refusal = current_refusal(state, effect)
+            if refusal is not None:
+                raise Rejected("domain_conflict", refusal)
+        refusal = approval_refusal(state, effect)
+        if refusal is not None:
+            raise Rejected("domain_conflict", refusal)
+        if effect["status"] == "requested" and branch_not_taken(state, effect):
+            # Its node is on a branch the verdict skipped and it never began:
+            # nothing was or will be sent, so it is settled without a send.
+            return Decision(
+                [event("EffectCancelled", effect_id=data["effect_id"],
+                       reason="delivery_branch_not_taken")],
+                {"suppressed": True},
             )
-        ):
-            raise Rejected(
-                "domain_conflict", "Obsolete/terminal work cannot send a new effect"
-            )
-        if (
-            state["profile"] == "standard"
-            and effect["effect_kind"] == "deliver_artifact"
-        ):
-            from .review import verified
-
-            item = state["candidates"][effect["candidate_id"]]
-            if (
-                not verified(item)
-                or item["review"] is None
-                or item["review"]["decision"] != "approve"
-            ):
-                raise Rejected(
-                    "domain_conflict", "Delivery cannot precede human approval"
-                )
-        if (
-            effect["node_id"] is not None
-            and workflow.stages(state)[effect["node_id"]] != "ready"
-        ):
-            raise Rejected(
-                "domain_conflict", "Delivery node dependencies are not ready"
-            )
+        refusal = ready_refusal(state, effect)
+        if refusal is not None:
+            raise Rejected("domain_conflict", refusal)
+        if "launch" in data:
+            launch_manifest(effect, data["launch"], context)
         return Decision(
             [
                 event(
@@ -384,6 +573,9 @@ def decide(
                     attempt_id=operation,
                     executor=context.actor,
                     at=at,
+                    # The first recorded manifest governs every later attempt.
+                    **({"launch": data["launch"]}
+                       if "launch" in data and "launch" not in effect else {}),
                 )
             ],
             {"attempt_id": operation},
@@ -433,6 +625,12 @@ def decide(
         return Decision([event("EffectLateObserved", effect_id=data["effect_id"],
                                observation={**data, "id": operation})],
                         {"effect_id": data["effect_id"], "status": "observed_failure"})
+    if effect["status"] == "retry_requested":
+        # The owner reopened this failed delivery: a readback of the failed
+        # attempt is kept as evidence and never decides the new attempt.
+        return Decision([event("EffectLateObserved", effect_id=data["effect_id"],
+                               observation={**data, "id": operation})],
+                        {"effect_id": data["effect_id"], "status": "retry_requested"})
     if effect["status"] == "observed_success":
         if data["outcome"] != "success":
             raise Rejected(
@@ -451,7 +649,33 @@ def decide(
         # Readback proved the obsolete attempt did nothing; it can never resume.
         return Decision([observed, event("EffectCancelled", effect_id=data["effect_id"],
                                          reason=OBSOLETE), *workspaces.withdrawal(state, effect)])
+    if data["outcome"] == "failure" and data["details"].get("git_unchanged") is True:
+        # The adapter failed before any Git change (e.g. a misspelled sparse path):
+        # the same settlement withdraws the request, so a corrected one can follow.
+        return Decision([observed, *workspaces.withdrawal(state, effect)])
     return Decision([observed])
+
+
+def launch_manifest(effect: Json, launch: Any, context: HostContext) -> None:
+    """A verifier launch manifest: launch-config.json and instructions.txt,
+    captured with this request and naming exactly this assignment."""
+    if effect["effect_kind"] != "verification_dispatch":
+        raise Rejected("invalid_input", "Only a verifier dispatch records a launch manifest")
+    fields(launch, {"config", "instructions"})
+    captured = {encoded(a.reference()): a.content for a in context.artifacts}
+    for ref in launch.values():
+        workflow.artifact_ref(ref)
+        if encoded(ref) not in captured:
+            raise Rejected("source_invalid", "Launch manifest bytes are unavailable")
+    try:
+        config = json.loads(captured[encoded(launch["config"])])
+    except ValueError:
+        config = None
+    if not isinstance(config, dict) or any(
+        config.get(key) != effect.get(key)
+        for key in ("effect_id", "candidate_id", "native_session_id", "assignment_id")
+    ):
+        raise Rejected("invalid_input", "Launch manifest must name this verifier assignment")
 
 
 def get(state: Json, value: Any) -> Json:
@@ -461,11 +685,27 @@ def get(state: Json, value: Any) -> Json:
     return cast(Json, state["effects"][value])
 
 
+def branch_not_taken(state: Json, effect: Json) -> bool:
+    """A delivery of a graph node the actual verification or review outcome
+    skipped, never begun: it is owed by nobody, and a requested one is cancelled
+    unsent."""
+    return bool(
+        effect["effect_kind"] == "deliver_artifact"
+        and effect.get("node_id") is not None
+        and not effect["attempts"]
+        and state.get("graph") is not None
+        and workflow.stages(state).get(effect["node_id"]) == "skipped"
+    )
+
+
 def pending(state: Json, candidate_id: str | None) -> bool:
+    """A required effect of the candidate not yet read back as successful; a
+    delivery on a branch not taken is not owed."""
     return any(
         e["required"]
         and e["candidate_id"] == candidate_id
         and e["status"] != "observed_success"
+        and not branch_not_taken(state, e)
         for e in state["effects"].values()
     )
 
@@ -480,7 +720,9 @@ def public_obligations(state: Json) -> Json:
     return {
         "source": "journal",
         "required_pending": sum(
-            e["required"] and e["status"] != "observed_success" for e in effects
+            e["required"] and e["status"] != "observed_success"
+            and not branch_not_taken(state, e)
+            for e in effects
         ),
         "unsettled": sum(
             e["status"] not in {"observed_success", "cancelled"} for e in effects
@@ -518,6 +760,8 @@ def apply_event(state: Json, kind: str, data: Json) -> bool:
     elif kind == "EffectAttemptStarted":
         item = state["effects"][data["effect_id"]]
         item["status"] = "attempt_started"
+        if "launch" in data:
+            item.setdefault("launch", data["launch"])
         item["attempts"].append(
             {"id": data["attempt_id"], "executor": data["executor"],
              **({'at': data['at']} if 'at' in data else {})}
@@ -531,13 +775,23 @@ def apply_event(state: Json, kind: str, data: Json) -> bool:
         )
         item["observations"].append(data["observation"])
     elif kind == "EffectRetryRequested":
-        state['effects'][data['effect_id']]['retry_request'] = dict(data)
+        item = state['effects'][data['effect_id']]
+        item['retry_request'] = dict(data)
+        if data.get('reopened') == 'observed_failure':
+            item['status'] = 'retry_requested'
     elif kind == "EffectCancelled":
         state["effects"][data["effect_id"]]["status"] = "cancelled"
     elif kind == "EffectLateObserved":
         item = state["effects"][data["effect_id"]]
         item.setdefault("late_observations", []).append(data["observation"])
-        if data["observation"]["outcome"] != "absence" and item["status"] == "cancelled":
+        observation = data["observation"]
+        # A workspace failure proven to leave Git unchanged agrees with the
+        # cancellation (nothing was done either way): evidence, no human check.
+        unchanged = (observation["outcome"] == "failure"
+                     and (observation.get("details") or {}).get("git_unchanged") is True
+                     and item.get("effect_kind") in {
+                         "workspace_allocate", "workspace_revise"})
+        if observation["outcome"] != "absence" and item["status"] == "cancelled" and not unchanged:
             item["attention"] = "late_result_after_cancel"
     else:
         return False

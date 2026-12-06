@@ -1,3 +1,4 @@
+import type { CustodyBatch } from './turn-custody.js';
 /**
  * agy（Antigravity CLI）会话运行时：每轮拉起一次 `agy -p … --output-format stream-json`，
  * 续会话用 `--conversation <id>`。接口依据见 wi_20261120_666 N01（agy 1.5.13 实测）。
@@ -39,7 +40,7 @@ import { recordQueuedAtShutdown } from './shutdown-interrupts.js';
 import { nextTurnSeq } from './maintenance-barrier.js';
 import { runtimeUsageBindingEnvironment, type RuntimeUsageBinding } from './runtime-usage-binding.js';
 import { resolveRelayDataDir, sharedAccessPromptLines, standingAccessPromptLine } from './config-paths.js';
-import { ccBashAccess, ccPolicyPaths, ccWriteDenials, ccWriteRoots } from './cc-write-boundary.js';
+import { ccBashAccess, ccPolicyPaths, ccWriteDenials, ccWriteGitData, ccWriteRoots } from './cc-write-boundary.js';
 import { standingAccessFor } from './standing-access.js';
 import { nodeWorkItemCore, readRetainedSessionAccess } from './native-work-item-command.js';
 import { AGY_MODELS, AGY_MODEL_PROVIDER, DEFAULT_AGY_MODEL, isAgyModel } from './agy-models.js';
@@ -182,7 +183,7 @@ export function agyAccess(config: Pick<ConversationSpawnConfig, 'workspace' | 's
   return {
     writeRoots: [...new Set([...sessionRoots, ...bash.write])].filter((root) => !workspace.has(root)),
     deniedWrites: [...new Set([...ccWriteDenials(config.allocatedWorkspaces), ...bash.deny,
-      ...ccPolicyPaths(sessionRoots)])],
+      ...ccPolicyPaths(sessionRoots, [], ccWriteGitData(config.allocatedWorkspaces))])],
     domains: bash.allowedDomains,
   };
 }
@@ -417,6 +418,14 @@ export function createAgyConversationRuntime(options: AgyConversationRuntimeOpti
   const killGraceMs = options.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
   const exitDrainMs = options.exitDrainMs ?? DEFAULT_EXIT_DRAIN_MS;
   let shuttingDown = false;
+  let custodyFrozen = false;
+  let frozenIdleProcesses = new WeakSet<AgyProcess>();
+
+  // Include the readback/startup interval: state is busy before a child exists.
+  function custodyEmpty(proc: AgyProcess): boolean {
+    return (proc.state === 'idle' || proc.state === 'ready') && proc.queue.length === 0
+      && !proc.currentItem && !proc.currentChild && !proc.stopTurn;
+  }
 
   function logDirectory(): string {
     return options.logDirectory ?? join(resolveRelayDataDir(), 'agy-logs');
@@ -481,7 +490,7 @@ export function createAgyConversationRuntime(options: AgyConversationRuntimeOpti
 
   function processNext(tenantId: string): void {
     const proc = processes.get(tenantId);
-    if (shuttingDown || !proc || proc.state === 'dead' || proc.state === 'busy') return;
+    if (shuttingDown || custodyFrozen || !proc || frozenIdleProcesses.has(proc) || proc.state === 'dead' || proc.state === 'busy') return;
     const item = proc.queue.shift();
     if (!item) return;
     if (!proc.restricted || !proc.agyConversationId || !nodeWorkItemCore()) {
@@ -866,12 +875,15 @@ export function createAgyConversationRuntime(options: AgyConversationRuntimeOpti
     admitsTurns: true,
     fencesInternalTurns: true,
     async spawn(config: ConversationSpawnConfig): Promise<ConversationProcess> {
+      const check=()=>{if(custodyFrozen)throw new Error('runtime_custody_frozen');if((config.adoptionFence&&!config.adoptionFence.isCurrent())||(config.recoveryTicket&&(!config.recoveryTicket.isCurrent()||!config.recoveryTicket.canSubmit())))throw new Error('recovery_cancelled');};
+      check();
       const existing = processes.get(config.tenantId);
       if (existing && existing.state !== 'dead') throw new Error(`Process already exists for tenant ${config.tenantId}`);
       const refused = agyIsolationRefusal(config.linuxUser);
       if (refused) throw new Error(refused);
       if (!isAgyInstalled(options.agyBin)) throw new Error(`agy launcher not found: ${resolveAgyBin(options.agyBin)}`);
       const standing = await standingAccessFor(config.harnessAgentId);
+      check();
       if (config.codexYoloDefault === true) yoloDefaultByTenant.set(config.tenantId, true);
       else yoloDefaultByTenant.delete(config.tenantId);
       const saved = persistedConversation(options.stateManager?.getSession(config.tenantId), config.sessionId);
@@ -915,6 +927,7 @@ export function createAgyConversationRuntime(options: AgyConversationRuntimeOpti
       const proc = processes.get(tenantId);
       if (!proc || proc.state === 'dead') throw new Error(`No active agy conversation process for tenant ${tenantId}`);
       if (shuttingDown) throw new Error('Relay is shutting down');
+      if (custodyFrozen || frozenIdleProcesses.has(proc)) throw new Error('runtime_custody_frozen');
       const item: QueueItem = { message, queuedAt: Date.now(), seq: turn?.arrival?.seq ?? nextTurnSeq(),
         prompt: agyMessageToPrompt(message), turn };
       proc.queue.push(item);
@@ -965,6 +978,17 @@ export function createAgyConversationRuntime(options: AgyConversationRuntimeOpti
     async listThinkingLevels(tenantId: string): Promise<ConversationReasoningLevel[]> {
       return agyModelLevels(processes.get(tenantId)?.ccModel);
     },
+    prepareCustody(tenantId): CustodyBatch[] {
+      if (tenantId === undefined) custodyFrozen = true;
+      const selected = [...processes.values()].filter(proc => tenantId === undefined || proc.tenantId === tenantId);
+      if (selected.some(proc => !custodyEmpty(proc))) throw new Error('runtime_custody_unsupported');
+      return selected.map(proc => {
+        frozenIdleProcesses.add(proc);
+        return { tenantId: proc.tenantId, runtime: 'agy', turns: [], commit() {} };
+      });
+    },
+    custodyKeys() { return [...processes.values()].filter(proc => !custodyEmpty(proc)).map(proc => proc.tenantId); },
+    releaseCustody() { custodyFrozen = false; frozenIdleProcesses = new WeakSet(); for (const key of processes.keys()) processNext(key); },
     async kill(tenantId: string): Promise<void> {
       const proc = processes.get(tenantId);
       if (!proc) return;

@@ -558,18 +558,35 @@ def test_one_corrupt_work_item_does_not_stop_the_next_service_observation(tmp_pa
 def test_a_failed_effect_no_longer_holds_a_terminal_wi_s_workspaces():
     from harness_rewrite.workspaces import unsettled
 
-    def state(*statuses):
-        return {"effects": {str(i): {"status": s, "effect_kind": "verification_dispatch"}
+    def state(*statuses, kind="workspace_revise"):
+        return {"effects": {str(i): {"status": s, "effect_kind": kind}
                             for i, s in enumerate(statuses)}}
 
     assert not unsettled(state("observed_success", "cancelled", "observed_failure"))
     for open_status in ("requested", "attempt_started", "unknown", "observed_absence"):
         assert unsettled(state("observed_failure", open_status)), open_status
+        assert unsettled(state(open_status, kind="publish_source")), open_status
+        assert unsettled(state(open_status, kind="deliver_artifact")), open_status
+        # A verifier dispatch writes only its dispatch directory: never a workspace.
+        assert not unsettled(state(open_status, kind="verification_dispatch")), open_status
     assert not unsettled({"effects": {"r": {"status": "unknown", "effect_kind": "workspace_retire"}}})
 
 
+def test_a_reclaim_deferred_only_by_a_verifier_dispatch_is_asked_again():
+    def effects(status):
+        return [{"effect_id": "v", "status": status, "effect_kind": "verification_dispatch"}]
+
+    # The deferral an earlier installation committed under the verifier's status
+    # is not replayed: the effect no longer names the decision.
+    for status in ("unknown", "observed_absence"):
+        assert reclaim_request("wi", ["w1"], effects(status)) == reclaim_request("wi", ["w1"], [])
+    from harness_rewrite.model import digest
+    earlier = "reclaim." + digest({"wi": "wi", "resources": ["w1"], "waiting": [["v", "unknown"]]})
+    assert reclaim_request("wi", ["w1"], effects("unknown")) != earlier
+
+
 def test_a_deferred_reclaim_is_asked_again_once_its_effects_settle():
-    def effects(status, kind="verification_dispatch"):
+    def effects(status, kind="workspace_revise"):
         return [{"effect_id": "e", "status": status, "effect_kind": kind},
                 {"effect_id": "retire", "status": "unknown", "effect_kind": "workspace_retire"}]
 
@@ -648,6 +665,9 @@ class Ledger:
 
     def refresh(self):
         return "revision"
+
+    def schedule_maintenance(self, root, launch):
+        return {"status": "skipped"}
 
     def tree(self, revision):
         return {f".harness/core/journals/{wi}/{n:012d}.json": "blob"

@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import subprocess
 from typing import Callable, Iterator, cast
+import unicodedata
 
 from .repository_identity import remote_identity, repository_values
 from .model import Json, encoded
@@ -49,6 +50,12 @@ class GitWorkspaces:
                     "core.hooksPath=/dev/null",
                     "-c",
                     "submodule.recurse=false",
+                    # File names exactly as stored: Git on macOS otherwise reads a
+                    # decomposed (NFD) name from disk as composed and reports a
+                    # checked-out file as untracked. Set per call, never in the
+                    # shared source repository's configuration.
+                    "-c",
+                    "core.precomposeUnicode=false",
                     "-C",
                     str(path),
                     *args,
@@ -144,6 +151,34 @@ class GitWorkspaces:
     @staticmethod
     def withdrawn_marker(directory: Path, effect: Json) -> Path:
         return directory / (str(effect["effect_id"]) + ".withdrawn.json")
+
+    @staticmethod
+    def recorded_failure(withdrawn: Path, effect: Json) -> Json | None:
+        """The unchanged failure a withdrawal marker records for this effect, or
+        None for a probe's marker. A marker naming another effect, or a failure
+        not marked unchanged, is refused (OSError: the outcome stays unknown)."""
+        if withdrawn.is_symlink():
+            raise OSError("Resource evidence redirected")
+        try:
+            marker = json.loads(withdrawn.read_bytes())
+        except ValueError as error:
+            raise OSError("Withdrawal marker unreadable") from error
+        if not isinstance(marker, dict) or marker.get("effect_id") != effect["effect_id"]:
+            raise OSError("Withdrawal marker names another effect")
+        failure = marker.get("failure")
+        if failure is None:
+            return None
+        if not isinstance(failure, dict) or failure.get("git_unchanged") is not True:
+            raise OSError("Withdrawal marker failure is not an unchanged failure")
+        return failure
+
+    def unchanged(self, withdrawn: Path, effect: Json, details: Json) -> tuple[str, Json]:
+        """A failure before any Git change, which the kernel settles by withdrawing
+        the request. The withdrawal marker and the failure evidence are written
+        first, under the root's writer lock, so an earlier attempt of the same
+        effect resuming later reads the marker and never acts."""
+        self.fixed(withdrawn, {"effect_id": effect["effect_id"], "failure": details})
+        return "failure", details
 
     @staticmethod
     def fixed(path: Path, data: Json) -> None:
@@ -323,7 +358,7 @@ class GitWorkspaces:
                 "set",
                 "--no-cone",
                 "--stdin",
-                stdin="".join("/" + p + "\n" for p in sparse).encode(),
+                stdin="".join(pattern(p) + "\n" for p in sparse).encode(),
             )
         else:
             self.git(target, "sparse-checkout", "disable")
@@ -337,8 +372,20 @@ class GitWorkspaces:
                 .lower()
             )
             return "core.sparsecheckout true" not in result
-        actual = self.git(target, "sparse-checkout", "list").decode().splitlines()
-        return actual == ["/" + path for path in sparse]
+        # The rules exactly as `configure` writes them: an unanchored or
+        # otherwise different rule selects other paths even when it names the
+        # same text.
+        listed = self.git(target, "sparse-checkout", "list")
+        return [line for line in listed.split(b"\n") if line] == [
+            pattern(p).encode() for p in sparse]
+
+    def spelling(self, repository: Path, commit: str, sparse: list[str]) -> Json | None:
+        """Why the requested sparse paths do not name the candidate tree as spelled,
+        or None. Read before any Git change; see `misspelled`."""
+        if not sparse:
+            return None
+        names = self.git(repository, "ls-tree", "-r", "-t", "-z", "--name-only", commit, "--")
+        return misspelled(set(names.split(b"\0")) - {b""}, sparse)
 
     def apply(self, effect: Json, content: bytes) -> tuple[str, Json]:
         if content != encoded(effect["snapshot"]):
@@ -376,6 +423,13 @@ class GitWorkspaces:
                 withdrawn = self.withdrawn_marker(directory, effect)
                 if any(p.is_symlink() for p in (directory, marker, action, withdrawn)):
                     raise OSError("Resource evidence redirected")
+                if kind != "workspace_retire" and withdrawn.exists():
+                    # Already withdrawn (an unchanged failure or an earlier probe),
+                    # verified as a readback does: a marker for another effect, or
+                    # one recording a failure not proven unchanged, raises and the
+                    # outcome stays unknown.
+                    self.recorded_failure(withdrawn, effect)
+                    return "absence", {**reason, "reason": "withdrawn_intention_fenced"}
                 physical = self.physical(source, target, resource)
                 trace = physical["exists"] or physical["branches"] or physical["registrations"]
                 if kind == "workspace_retire":
@@ -437,7 +491,13 @@ class GitWorkspaces:
         marker, directory = self.markers(root, resource)
         withdrawn = self.withdrawn_marker(directory, effect)
         if withdrawn.is_symlink() or withdrawn.exists():
-            # A fenced probe proved this obsolete attempt had not acted; it never may.
+            # Either a fenced probe proved this obsolete attempt had not acted, or
+            # an attempt failed before any Git change and recorded that failure
+            # (`unchanged`). Neither ever acts; the recorded failure is replayed,
+            # so the request is still withdrawn when its observation was lost.
+            failure = self.recorded_failure(withdrawn, effect)
+            if failure is not None:
+                return "failure", failure
             return "absence", {"reason": "withdrawn_intention_fenced"}
         physical = self.physical(source, target, resource)
         kind = effect["effect_kind"]
@@ -449,7 +509,11 @@ class GitWorkspaces:
                 if not initiate:
                     return "absence", {"reason": "no_original_physical_intention"}
                 if self.git(source, "cat-file", "-t", resource["base_commit"]).strip() != b"commit":
-                    return "failure", {"reason": "base_is_not_commit"}
+                    return self.unchanged(withdrawn, effect,
+                                          {"reason": "base_is_not_commit", "git_unchanged": True})
+                misspelt = self.spelling(source, resource["base_commit"], resource["sparse"])
+                if misspelt is not None:
+                    return self.unchanged(withdrawn, effect, misspelt)
                 self.resource_marker(marker, resource)
             self.resource_marker(marker, resource)
             if (
@@ -498,6 +562,10 @@ class GitWorkspaces:
             self.owned(source, root, target, resource)
             if not action_marker.exists() and not initiate:
                 return "absence", {"reason": "no_original_revision_intention"}
+            if not action_marker.exists():
+                misspelt = self.spelling(target, "HEAD", resource["sparse"])
+                if misspelt is not None:
+                    return self.unchanged(withdrawn, effect, misspelt)
             self.clean(target)
             self.fault("before_action_marker")
             self.fixed(
@@ -629,3 +697,57 @@ class GitWorkspaces:
             "sparse": resource["sparse"],
             **({"git_dir": admin} if admin else {}),
         }
+
+
+def pattern(path: str) -> str:
+    """The non-cone sparse pattern naming exactly `path`. Git drops trailing
+    spaces of a pattern line unless each is escaped with a backslash; paths hold
+    no other pattern character (`sparse_paths`)."""
+    body = path.rstrip(" ")
+    return "/" + body + "\\ " * (len(path) - len(body))
+
+
+def misspelled(names: set[bytes], sparse: list[str]) -> Json | None:
+    """Sparse paths spelled otherwise in the tree (`ls-tree -r -t` names).
+
+    Each path is compared by its raw UTF-8 bytes, prefix by prefix. A prefix
+    present byte for byte is used as written. A prefix absent as written but
+    equal after NFC normalization to one or more tree names fails: Git would
+    match nothing. A prefix that names nothing at all is allowed, as before (a
+    directory still to be created), and so is the rest of that path."""
+    found: list[Json] = []
+    spellings: dict[str, set[bytes]] | None = None
+    for path in sparse:
+        parts = path.split("/")
+        for depth in range(1, len(parts) + 1):
+            prefix = "/".join(parts[:depth]).encode()
+            if prefix in names:
+                continue
+            if spellings is None:
+                spellings = {}
+                for name in names:
+                    key = unicodedata.normalize("NFC", name.decode("utf-8", "surrogateescape"))
+                    spellings.setdefault(key, set()).add(name)
+            options = sorted(spellings.get(unicodedata.normalize("NFC", prefix.decode()), set()))
+            if options:
+                found.append({"path": path, "prefix": prefix.decode(),
+                              "repository": [o.decode("utf-8", "replace") for o in options]})
+            break
+    if not found:
+        return None
+    lines = [
+        f"sparse path {shown(item['path'])} is spelled {shown(item['repository'][0])} "
+        "in the repository"
+        if len(item["repository"]) == 1
+        else f"sparse path {shown(item['path'])} is ambiguous in the repository: "
+        + ", ".join(shown(o) for o in item["repository"])
+        for item in found
+    ]
+    return {"reason": "sparse_path_spelling", "git_unchanged": True, "paths": found,
+            "message": "; ".join(lines)}
+
+
+def shown(path: str) -> str:
+    """A path quoted with its combining marks escaped, so spellings that only
+    differ in Unicode composition read differently."""
+    return '"' + "".join(f"\\u{ord(c):04x}" if unicodedata.combining(c) else c for c in path) + '"'

@@ -261,6 +261,10 @@ Python 全用 snake_case，Swift 全用 camelCase，靠 `SnapshotDecoder.makeDec
 `occurred_at` `reason` `tier`
 
 - 由 `_alert_dict()` 从 `AlertProjection` 单点构造，8 键恒在场。
+- 两个可选键，不计入上面 8 键，缺失即无：`work_item_id` 是来源显式点名的 WI（main_only WI 请求取
+  WI 本身；结构化升级取记录的 `work_item_id` 字段，或 `ref_ids` 里唯一的 WI，不从正文猜）；`detail`
+  只给 act 档结构化升级，是保留换行的有界原文（`message` 加经过/影响/建议，上限
+  `ALERT_DETAIL_CHARS`，超出截断并写明原长）。`reason` 仍是首行摘要，语义不变。
 - `projection_status` 恒为字面量 `"event_only"`——`AlertProjection` 的类型
   标注就是 `Literal["event_only"]`，无第二种取值。Swift 侧却把它解成裸 `String`
   而非枚举，见 §5.3。

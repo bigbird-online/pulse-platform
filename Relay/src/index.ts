@@ -1,9 +1,10 @@
+import {createKeyedRecoveryDispatch} from './keyed-recovery-dispatch.js';
 import {nodeWorkItemCore} from './native-work-item-command.js';
 import {sweepNativeSessionProofs} from './native-core-runtime.js';
 import {warmStandingAccess} from './standing-access.js';
 import {rolloverNativeSession,nativeRolloverActiveCount} from './native-session-rollover.js';
-import {adoptAgentRolloverRequests,agentRolloverRequestDir} from './agent-rollover-request.js';
-import {adoptAgentSwitchRequests,agentSwitchRequestDir} from './agent-switch-request.js';
+import {adoptAgentRolloverRequests,agentRolloverRequestDir,readAgentRolloverRequests} from './agent-rollover-request.js';
+import {adoptAgentSwitchRequests,agentSwitchRequestDir,readAgentSwitchRequests} from './agent-switch-request.js';
 import {runAgentSwitch,settleWiSwitch} from './native-work-item-command.js';
 import {switchInProgress} from './native-wi-switch.js';
 import {acquireConversation} from './conversation-acquisition.js';
@@ -11,10 +12,10 @@ import {channelConversationAgent} from './channel-conversation.js';
 import { managedRelayPath } from './managed-paths.js';
 // Relay Gateway — entry point
 
-import type { RelayConfig, Scheduler, StreamJsonMessage, StateManager } from './types.js';
+import type { RelayConfig, Scheduler, StreamJsonMessage, StateManager, RecoveryTicket, RecoveryTaskRunner } from './types.js';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { agentRepoAccess, harnessPrincipalForAgent, validateConfig } from './types.js';
+import { agentRepoAccess, ccPromptFromRouter, harnessPrincipalForAgent, validateConfig } from './types.js';
 import { agentDisplayName, createCollabDelivery, nativeIds, sessionRef } from './collab-delivery.js';
 import { AgentJobError, applyAgentJobs, type AgentJobRequest } from './agent-jobs.js';
 import { createAgentJobsVerifier } from './agent-jobs-auth.js';
@@ -26,7 +27,7 @@ import { resolveConfigPath, resolveCronJobsPath, resolveMeteringDir, resolveRela
 import { resolvePulseRuntimePriority } from './codex-defaults.js';
 import { buildRelayInteractiveLineage } from './relay-interactive-lineage.js';
 import { loadPlacementRuntimeContext, type PlacementRuntimePaths } from './node-placement.js';
-import { parseConversationPoolKey } from './conversation-address.js';
+import { conversationAddressChannel, conversationAddressInUse, parseConversationPoolKey } from './conversation-address.js';
 import { captureReportedSessionId } from './reported-session-capture.js';
 import { ownerIsolationFromRouter } from './agent-isolation.js';
 import { platformSettings, startPlatformBot } from './platform-bot.js';
@@ -95,6 +96,49 @@ export function shouldStartScheduler(
  * Start Relay gateway.
  * Reads relay.json config, validates config, launches TG bots and Feishu WS clients.
  */
+/** Put each persisted channel Session back on the router's channel field.
+ * A `:feishu` record the Agent no longer routes (it lost its Telegram bot, so
+ * Feishu now uses the unscoped key) is kept but not restored: its Session
+ * would otherwise become the new key's identity and be resumed under it. */
+export function restorePersistedSessions(router: Pick<import('./router.js').Router, 'getAgents' | 'overrideSessionId'>, stateManager: StateManager): void {
+  const sessions = stateManager.getAllSessions();
+  for (const [poolKey, session] of Object.entries(sessions)) {
+    if (!session.sessionId) continue;
+    const address = parseConversationPoolKey(poolKey);
+    if (!address) {
+      console.warn({ ts: new Date().toISOString(), level: 'warn', msg: 'Skipped malformed persisted pool key', poolKey });
+      continue;
+    }
+    const { userId, agentId, channelScope } = address;
+    const configured = router.getAgents(userId).find(agent => agent.id === agentId);
+    if (!configured) {
+      stateManager.removeSession(poolKey);
+      console.warn({ ts: new Date().toISOString(), level: 'warn', msg: 'Removed stale session for missing agent', poolKey });
+      continue;
+    }
+    if (!conversationAddressInUse(address, configured)) {
+      console.warn({ ts: new Date().toISOString(), level: 'warn', msg: 'Skipped session the Agent no longer routes', poolKey,
+        sessionId: session.sessionId.slice(0, 8) });
+      continue;
+    }
+    if (channelScope) {
+      // Scope the restore to that channel so e.g. a feishu pool key never
+      // writes the TG session field (and vice versa). Without this, a
+      // dual-channel agent's stale TG session could clobber its fresh
+      // feishu session depending on iteration order (memo 2026-06-26).
+      router.overrideSessionId(userId, agentId, session.sessionId, channelScope);
+      console.log({ ts: new Date().toISOString(), level: 'info', msg: 'Restored scoped session from state', poolKey, scope: channelScope, sessionId: session.sessionId.slice(0, 8) });
+      continue;
+    }
+    // Unscoped pool key = TG (or single-channel) session. Legacy field
+    // selection (TG vs feishu-only) is preserved by passing no scope; the
+    // router no longer mirrors a TG restore onto a dual-channel agent's
+    // feishu field (memo 2026-06-26).
+    router.overrideSessionId(userId, agentId, session.sessionId);
+    console.log({ ts: new Date().toISOString(), level: 'info', msg: 'Restored sessionId from state', poolKey, sessionId: session.sessionId.slice(0, 8) });
+  }
+}
+
 export async function startRelay(options?: {
   configPath?: string;
   meteringDir?: string;
@@ -102,7 +146,7 @@ export async function startRelay(options?: {
   cronJobsPath?: string;
   modelCatalogPath?: string;
   nodePlacement?: Partial<PlacementRuntimePaths>;
-}): Promise<{ stop: () => void; notifyShutdown?: () => Promise<void>; drainBusySessions?: (timeoutMs: number) => Promise<Set<string>>; reloadScheduler?: () => void }> {
+}): Promise<{ stop: () => void; prepareShutdown:()=>void; notifyShutdown?: () => Promise<void>; drainBusySessions?: (timeoutMs: number) => Promise<Set<string>>; reloadScheduler?: () => void }> {
   // 路径推导唯一真源在 config-paths.ts——三入口（本文件 / provision-agent / relay-jobs）
   // 曾各写一份默认值，裸跑发散。改默认值只改那一处。
   const configPath = resolveConfigPath(options?.configPath);
@@ -205,7 +249,10 @@ export async function startRelay(options?: {
       if (payload.messageText) patch.interruptedUserMessage = payload.messageText;
       options?.stateManager?.updateSession(tenantId, patch);
     },
-    onShutdownQueued: (tenantId, turns) => recordQueuedAtShutdown(options?.stateManager, tenantId, 'cc', turns),
+    onShutdownQueued:(tenantId,turns)=>{
+      const state=options?.stateManager;if(!state||!state.getSession(tenantId))throw new Error('CC custody session unavailable');
+      recordQueuedAtShutdown(state,tenantId,'cc',turns);state.flushStrict();
+    },
     modelCatalog,
     isPendingInteractive: isPoolKeyPendingInteractive,
   });
@@ -213,7 +260,10 @@ export async function startRelay(options?: {
   const { createSwitchBarrierStore } = await import('./switch-barrier.js');
   // Read before any channel, scheduler, resume or HTTP intake starts: a switch
   // barrier left by the previous process keeps this one from taking new work.
+  let runtimeCustody:Pick<import('./conversation-runtime.js').ConversationRuntimeManager,'prepareMaintenance'|'maintenanceUnsecured'|'releaseMaintenance'>|undefined;
   const maintenanceBarrier = createMaintenanceBarrier(Date.now, {
+    ...(options?.stateManager?{custody:{prepare(){if(!runtimeCustody)throw new Error('runtime_custody_unavailable');runtimeCustody.prepareMaintenance();},
+      unsecured:()=>runtimeCustody?.maintenanceUnsecured()??1,release:()=>runtimeCustody?.releaseMaintenance()}}:{}),
     switchBarrier: createSwitchBarrierStore(switchBarrierPath(resolveRelayDataDir())),
     recordTurn: turn => {
       const state = options?.stateManager;
@@ -224,7 +274,7 @@ export async function startRelay(options?: {
   });
   // Before any intake starts: until the channel resume pass below settles,
   // only its turns pass, even if the switch barrier is released first.
-  const startStartupResume = maintenanceBarrier.startupResume();
+  const startStartupResume = maintenanceBarrier.startupResumeByKey();
   {
     const found = maintenanceBarrier.status().switch;
     console.log({ ts: new Date().toISOString(), level: found?.blocking ? 'warn' : 'info', module: 'switch-barrier',
@@ -233,6 +283,9 @@ export async function startRelay(options?: {
   }
   const runtimeManager = createConversationRuntimeManager({
     barrier: maintenanceBarrier,
+    stateManager:options?.stateManager,
+    nativeRecoveryPending:poolKey=>readAgentRolloverRequests(agentRolloverRequestDir()).some(request=>request.tenant===poolKey)
+      ||readAgentSwitchRequests(agentSwitchRequestDir()).some(request=>request.tenant===poolKey),
     resolveMeteringAgent(poolKey) {
       // Validate against the actual Host router, never a prompt or workspace path.
       // Channel aliases stay unchanged; metering uses the operator-provisioned
@@ -240,6 +293,7 @@ export async function startRelay(options?: {
       return resolveMeteringPrincipal(router, poolKey);
     },
   });
+  runtimeCustody=runtimeManager;
   const { createCcUsageMeasurement } = await import('./cc-usage-measurement.js');
   runtimeManager.register(createPoolConversationAdapter(pool, {
     usageMeasurement: createCcUsageMeasurement({ host: ccUsageHost }),
@@ -248,7 +302,7 @@ export async function startRelay(options?: {
   // cc-sdk: new SDK-driven runtime, parallel to legacy cc. No agent selects it
   // by default (opt-in via relay.json `runtime: "cc-sdk"`), so registering it is
   // inert for the current 11 bots — pure new path.
-  runtimeManager.register(createCcSdkConversationRuntime({ stateManager: options?.stateManager }));
+  runtimeManager.register(createCcSdkConversationRuntime({ stateManager: options?.stateManager, sessionWiMcp: ccSessionWiMcp }));
   runtimeManager.register(createPiConversationRuntime({
     manifest: piManifest,
   }));
@@ -376,40 +430,7 @@ export async function startRelay(options?: {
   validateConfig(rawConfig);
 
   // Restore sessionIds from state.json (survives /new across Relay restarts)
-  if (options?.stateManager) {
-    const sessions = options.stateManager.getAllSessions();
-    for (const [poolKey, session] of Object.entries(sessions)) {
-      if (session.sessionId) {
-        const address = parseConversationPoolKey(poolKey);
-        if (!address) {
-          console.warn({ ts: new Date().toISOString(), level: 'warn', msg: 'Skipped malformed persisted pool key', poolKey });
-          continue;
-        }
-        const { userId, agentId, channelScope } = address;
-        const agentExists = router.getAgents(userId).some(agent => agent.id === agentId);
-        if (!agentExists) {
-          options.stateManager.removeSession(poolKey);
-          console.warn({ ts: new Date().toISOString(), level: 'warn', msg: 'Removed stale session for missing agent', poolKey });
-          continue;
-        }
-        if (channelScope) {
-          // Scope the restore to that channel so e.g. a feishu pool key never
-          // writes the TG session field (and vice versa). Without this, a
-          // dual-channel agent's stale TG session could clobber its fresh
-          // feishu session depending on iteration order (memo 2026-06-26).
-          router.overrideSessionId(userId, agentId, session.sessionId, channelScope);
-          console.log({ ts: new Date().toISOString(), level: 'info', msg: 'Restored scoped session from state', poolKey, scope: channelScope, sessionId: session.sessionId.slice(0, 8) });
-          continue;
-        }
-        // Unscoped pool key = TG (or single-channel) session. Legacy field
-        // selection (TG vs feishu-only) is preserved by passing no scope; the
-        // router no longer mirrors a TG restore onto a dual-channel agent's
-        // feishu field (memo 2026-06-26).
-        router.overrideSessionId(userId, agentId, session.sessionId);
-        console.log({ ts: new Date().toISOString(), level: 'info', msg: 'Restored sessionId from state', poolKey, sessionId: session.sessionId.slice(0, 8) });
-      }
-    }
-  }
+  if (options?.stateManager) restorePersistedSessions(router, options.stateManager);
 
   // Scheduler is created after bots — use a shared deps object so we can assign scheduler later
   const botDeps: import('./channels/telegram.js').TelegramBotDeps = { runtime: runtimeManager, router, stateManager: options?.stateManager, meteringDir, metering, modelCatalog };
@@ -541,19 +562,17 @@ export async function startRelay(options?: {
       msg: `All ${feishuBotsList.length} Feishu bots started (WebSocket)`,
     });
   }
+  let recoverNativeSession=async(_poolKey:string,_ticket:RecoveryTicket):Promise<void>=>{};
   let nativeSessionRecoveryTimer:ReturnType<typeof setInterval>|undefined;
   if(nodeWorkItemCore() && options?.stateManager){
-    let recovering=false;
-    const recover=async()=>{
-      if(recovering)return;
-      // A switch barrier defers session handovers until it is released.
-      if(maintenanceBarrier.switchBlocking())return;
-      recovering=true;
+    recoverNativeSession=async(poolKey,ticket)=>{
+      const check=()=>{if(!ticket.canSubmit())throw new Error('native_recovery_cancelled');};
+      check();
       const conversation=(poolKey:string)=>{
         const address=parseConversationPoolKey(poolKey);
         const configured=address&&router.getAgents(address.userId).find(a=>a.id===address.agentId);
         if(!address||!configured)return undefined;
-        const channel:'feishu'|'telegram'=address.channelScope==='feishu'||(!address.channelScope&&!configured.botToken)?'feishu':'telegram';
+        const channel=conversationAddressChannel(address,configured);
         return {channel,agent:channelConversationAgent(configured,channel==='feishu'?'feishu':'tg'),
           user:router.getAllUsers().find(u=>u.userId===address.userId),configured};
       };
@@ -570,57 +589,79 @@ export async function startRelay(options?: {
           await feishuBots.sendText(target.configured.id,openId,text);
         }
       };
-      try {
+      {
         // An Agent's own committed request starts like /wi rollover, once its turn has ended.
-        await adoptAgentRolloverRequests({dir:agentRolloverRequestDir(),stateManager:options.stateManager!,
+        await adoptAgentRolloverRequests({tenant:poolKey,dir:agentRolloverRequestDir(),stateManager:options.stateManager!,
           runtime:runtimeManager,start:async(request)=>{
             const target=conversation(request.tenant);
             if(!target)throw new Error('agent_rollover_conversation_unavailable');
             return rolloverNativeSession({poolKey:request.tenant,...target,runtime:runtimeManager,
               stateManager:options.stateManager!,ref:request.ref,origin:'agent',
-              sourceNativeId:request.sourceNativeId});
-          }}).catch(error=>console.error({msg:'Agent rollover requests unreadable',
-            code:error instanceof Error?error.message:'agent_rollover_unknown'}));
+              sourceNativeId:request.sourceNativeId,recovery:ticket});
+          }}).catch(error=>{console.error({msg:'Agent rollover requests unreadable',
+            code:error instanceof Error?error.message:'agent_rollover_unknown'});throw error;});
         const acquireFor=(poolKey:string,target:NonNullable<ReturnType<typeof conversation>>)=>async()=>{
           await acquireConversation({poolKey,agent:target.agent,runtime:runtimeManager,
-            stateManager:options.stateManager,channel:target.channel,intent:'inbound'});
+            stateManager:options.stateManager,channel:target.channel,intent:'inbound',recovery:ticket});
+          check();
           return poolKey;
         };
         // A /wi switch a restart or an unknown enter left unsettled is read back before anything else.
-        for(const [poolKey,session] of Object.entries(options.stateManager!.getAllSessions())){
-          if(!session.pendingWiSwitch)continue;
+        for(const [key,session] of Object.entries(options.stateManager!.getAllSessions())){
+          if(poolKey!==key||!session.pendingWiSwitch)continue;
           const target=conversation(poolKey);
           if(!target)continue;
           await settleWiSwitch({poolKey,runtime:runtimeManager,stateManager:options.stateManager!,
-            acquire:acquireFor(poolKey,target),reply:text=>notify(poolKey,text),agent:target.agent})
-            .catch(error=>console.error({msg:'Interrupted WI switch retained',poolKey,
-              code:error instanceof Error?error.message:'wi_switch_unknown'}));
+            acquire:acquireFor(poolKey,target),reply:text=>notify(poolKey,text),agent:target.agent,recovery:ticket})
+            .catch(error=>{console.error({msg:'Interrupted WI switch retained',poolKey,
+              code:error instanceof Error?error.message:'wi_switch_unknown'});throw error;});
         }
         // An Agent's own committed request_switch runs like /wi switch, once its turn has ended.
-        await adoptAgentSwitchRequests({dir:agentSwitchRequestDir(),stateManager:options.stateManager!,
+        await adoptAgentSwitchRequests({tenant:poolKey,dir:agentSwitchRequestDir(),stateManager:options.stateManager!,
           runtime:runtimeManager,start:async(request)=>{
             const target=conversation(request.tenant);
             if(!target)throw new Error('agent_switch_conversation_unavailable');
             const poolKey=request.tenant;
             return runAgentSwitch({ref:request.ref,target:request.target,poolKey,runtime:runtimeManager,
               stateManager:options.stateManager!,reply:text=>notify(poolKey,text),acquire:acquireFor(poolKey,target),
-              agent:target.agent});
-          }}).catch(error=>console.error({msg:'Agent switch requests unreadable',
-            code:error instanceof Error?error.message:'agent_switch_unknown'}));
-        for(const [poolKey,session] of Object.entries(options.stateManager!.getAllSessions())){
-          if(!session.pendingNativeRollover||session.pendingWiSwitch||switchInProgress(poolKey))continue;
+              agent:target.agent,recovery:ticket});
+          }}).catch(error=>{console.error({msg:'Agent switch requests unreadable',
+            code:error instanceof Error?error.message:'agent_switch_unknown'});throw error;});
+        for(const [key,session] of Object.entries(options.stateManager!.getAllSessions())){
+          if(key!==poolKey||!session.pendingNativeRollover||session.pendingWiSwitch||switchInProgress(poolKey))continue;
           const live=runtimeManager.get(poolKey);
           if(live && ['busy','starting'].includes(live.state))continue;
           const target=conversation(poolKey);
           if(!target)continue;
           try {
-            await rolloverNativeSession({poolKey,...target,runtime:runtimeManager,stateManager:options.stateManager!});
+            await rolloverNativeSession({poolKey,...target,runtime:runtimeManager,stateManager:options.stateManager!,recovery:ticket});
           } catch(error) {
             console.error({msg:'Native session handover retained for original-request recovery',poolKey,
               code:error instanceof Error?error.message:'native_rollover_unknown'});
           }
         }
-      } finally {recovering=false;}
+      }
+      check();
+      const current=options.stateManager!.getSession(poolKey);
+      if(current?.pendingNativeRollover||current?.pendingWiSwitch
+        ||readAgentRolloverRequests(agentRolloverRequestDir()).some(request=>request.tenant===poolKey)
+        ||readAgentSwitchRequests(agentSwitchRequestDir()).some(request=>request.tenant===poolKey))
+        throw new Error('native_recovery_pending');
+    };
+    const dispatchRecovery=createKeyedRecoveryDispatch(poolKey=>maintenanceBarrier.runRecovery(poolKey),
+      (poolKey,error)=>console.error({msg:'Native conversation recovery retained',poolKey,
+      code:error instanceof Error?error.message:'native_recovery_unknown'}));
+    const recover=()=>{
+      if(maintenanceBarrier.switchBlocking())return;
+      try {
+        const keys=new Set([
+          ...readAgentRolloverRequests(agentRolloverRequestDir()).map(r=>r.tenant),
+          ...readAgentSwitchRequests(agentSwitchRequestDir()).map(r=>r.tenant),
+          ...Object.entries(options.stateManager!.getAllSessions())
+            .filter(([,s])=>s.pendingNativeRollover||s.pendingWiSwitch).map(([key])=>key),
+        ]);
+        dispatchRecovery.start(keys);
+      }catch(error){console.error({msg:'Native recovery scan unavailable',code:String(error)});}
     };
     nativeSessionRecoveryTimer=setInterval(()=>{void recover();},30_000);
     // A turn that ended may have committed a request_switch or request_rollover: look soon after.
@@ -668,6 +709,8 @@ export async function startRelay(options?: {
       terminalRegistry: jobTerminalRegistry,
       admitScheduledRun: () => !maintenanceBarrier.isHeld(),
       agentDisplayName: displayAgentName,
+      // Created below with the HTTP endpoint the wake gate posts to.
+      wakeOutcome: (runId, waitMs) => collabDelivery.wakeOutcome(runId, waitMs),
       ccWriteBoundaryFor: (owner: string) => router.getAllUsers().flatMap(user => router.getAgents(user.userId))
         .some(agent => agent.ccWriteBoundary === true && harnessPrincipalForAgent(agent) === owner),
       // Channel aliases of one principal must agree; differing lists open none.
@@ -677,6 +720,8 @@ export async function startRelay(options?: {
           .map(agent => JSON.stringify(agentRepoAccess(agent) ?? null)))];
         return lists.length === 1 ? JSON.parse(lists[0]!) ?? undefined : undefined;
       },
+      // Like ccRepoAccessFor: aliases of one principal must agree, else CC's default prompt.
+      ccPromptFor: ccPromptFromRouter(router),
       ownerIsolationFor: ownerIsolationFromRouter(router),
       ccSessionWiMcp,
     });
@@ -712,9 +757,9 @@ export async function startRelay(options?: {
     live: poolKey => runtimeManager.get(poolKey),
     principalFor: poolKey => resolveMeteringPrincipal(router, poolKey),
     channelFor: () => ({
-      deliverInternalTurn: async (poolKey, prompt, ids, notice, ref) =>
-        await bots.deliverInternalTurn(poolKey, prompt, ids, notice, ref)
-        || (feishuBots ? await feishuBots.deliverInternalTurn(poolKey, prompt, ids, notice, ref) : false),
+      deliverInternalTurn: async (poolKey, prompt, ids, notice, ref, namedWi) =>
+        await bots.deliverInternalTurn(poolKey, prompt, ids, notice, ref, namedWi)
+        || (feishuBots ? await feishuBots.deliverInternalTurn(poolKey, prompt, ids, notice, ref, namedWi) : false),
     }),
     displayName: displayAgentName,
     ledgerPath: join(resolveRelayDataDir(), 'collab-delivery-ledger.json'),
@@ -809,12 +854,41 @@ export async function startRelay(options?: {
   // it) waits until the barrier is released; turns that waited here go out
   // after it, so the earlier process's pending turns keep their place.
   setTimeout(() => {
-    const when = startStartupResume(() => Promise.allSettled([bots.notifyResumed(), feishuBots?.notifyResumed()]));
+    const when = startStartupResume(register => {
+      let discovering=true;
+      const processOwner={isCurrent:()=>true};
+      const registerConversation:RecoveryTaskRunner=(poolKey,channelRecovery,owner)=>{
+        const recover=async(ticket:RecoveryTicket)=>{
+          await recoverNativeSession(poolKey,ticket);
+          if(!ticket.canSubmit())throw new Error('recovery_cancelled');
+          await channelRecovery(ticket);
+        };
+        if(discovering)return register(poolKey,recover,owner);
+        maintenanceBarrier.registerRecovery(poolKey,recover,owner??processOwner);
+        return maintenanceBarrier.runRecovery(poolKey);
+      };
+      // One registry's routing failure must not prevent the other channel's registration.
+      try{
+        try{bots.registerResumed(registerConversation);}catch(error){console.error({ts:new Date().toISOString(),level:'error',module:'recovery',channel:'telegram',msg:'recovery registration failed',error:String(error)});}
+        try{feishuBots?.registerResumed(registerConversation);}catch(error){console.error({ts:new Date().toISOString(),level:'error',module:'recovery',channel:'feishu',msg:'recovery registration failed',error:String(error)});}
+      }
+      finally{discovering=false;}
+    });
     if (when === 'deferred') console.warn({ ts: new Date().toISOString(), level: 'warn', module: 'switch-barrier',
       msg: 'channel resume deferred until the maintenance barrier is released' });
   }, 3000);
 
+  function prepareShutdown():void{
+    const state=options?.stateManager;
+    maintenanceBarrier.close(turn=>{
+      if(!state||!state.getSession(turn.tenantId))throw new Error('shutdown_custody_session_unavailable');
+      persistQueuedTurns(state,[turn],Date.now());state.flushStrict();
+    });
+    runtimeManager.prepareShutdown();
+  }
+
   return {
+    prepareShutdown,
     stop() {
       botDeps.scheduler?.stop();
       if(nativeSessionRecoveryTimer)clearInterval(nativeSessionRecoveryTimer);
@@ -834,13 +908,7 @@ export async function startRelay(options?: {
       // Close intake first: turns waiting at the barrier, and every turn that
       // still arrives until the process exits, are written to state as the
       // interrupted message of their session at arrival; none is dispatched.
-      maintenanceBarrier.close(turn => {
-        if (!state || persistQueuedTurns(state, [turn], Date.now()).length === 0) {
-          console.warn({ ts: new Date().toISOString(), level: 'warn', msg: 'turn arrived during shutdown for an unknown session; not recorded', tenantId: turn.tenantId });
-          return;
-        }
-        state.flush();
-      });
+      prepareShutdown();
       const earlier = state ? busyAtShutdown(state) : new Set<string>();
       const notifiedByPool = runtimeManager.emitShutdown();
       // Resume windows measure from this interruption, not from lastActivity.
@@ -873,6 +941,7 @@ if (isMainModule) {
 
     const shutdown = async (signal: string) => {
       console.log({ ts: new Date().toISOString(), level: 'info', msg: `Received ${signal}, shutting down...` });
+      relay.prepareShutdown();
       await relay.notifyShutdown?.();
       relay.stop();
       process.exit(0);

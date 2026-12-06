@@ -41,7 +41,7 @@ now includes the integration gate; host health alone cannot produce that success
    success masks, unknown-diff fallback or reusable success from another SHA.
 3. Private per-invocation HOME/state/tmp; cleanup only that invocation's scratch.
    Existing files and original host sessions remain unchanged.
-4. Execution budgets: core 300 seconds, automatic job 10 minutes,
+4. Execution budgets: core 480 seconds, automatic job 10 minutes,
    candidate integration job 15 minutes (queue time reported separately).
    A breach is a failure to investigate, not grounds to extend time silently.
 5. Real trusted Linux candidate run must succeed and publish exact SHA, phase

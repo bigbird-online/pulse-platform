@@ -18,6 +18,7 @@ import os
 import re
 from pathlib import Path
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -33,7 +34,7 @@ from .production_ledger import ProductionLedger
 from .repository_identity import public_response
 from .git_workspaces import GitWorkspaces
 from .git_publication import GitPublication
-from .workspaces import EFFECT_KINDS as WORKSPACE_KINDS
+from .workspaces import EFFECT_KINDS as WORKSPACE_KINDS, WORKSPACE_FREE_KINDS
 from .publication import EFFECT_KINDS as SOURCE_KINDS
 
 from .github_merge import PullRequestMerge, merge_markers
@@ -227,12 +228,15 @@ def reclaim_request(wi: str, pending: list[str], effects: list[Json]) -> str:
     again; an unchanged deferral or a refused retirement is not requested again.
     The list is part of every ID, empty included, so a reclaim an older
     installation deferred under the bare resource list is asked again once (a
-    refused resource already carries its retirement and is no longer pending)."""
+    refused resource already carries its retirement and is no longer pending).
+    Effects that never write a workspace (`WORKSPACE_FREE_KINDS`) cannot defer
+    it and are left out, so a reclaim once deferred only by them is asked again."""
     waiting = sorted(
         [e["effect_id"], e["status"]]
         for e in effects
         if e["status"] not in {"observed_success", "cancelled"}
         and e["effect_kind"] != "workspace_retire"
+        and e["effect_kind"] not in WORKSPACE_FREE_KINDS
     )
     return "reclaim." + digest({"wi": wi, "resources": pending, "waiting": waiting})
 
@@ -837,19 +841,40 @@ def unobserved(previous: Json | None, now: float) -> Json:
     return entry
 
 
+def start_detached(argv: list[str]) -> None:
+    """Start the repository pass in its own session; the tick never waits for it."""
+    subprocess.Popen(
+        argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        cwd="/", start_new_session=True,
+    )
+
+
+def automatic_root(policy: Json, *, create: bool) -> Path:
+    """The service cache root, only in an automatic installation and only protected.
+
+    Every service write (tick state, repository maintenance) checks this first.
+    """
+    if execution(policy)["mode"] != "automatic":
+        raise Rejected("policy_read_only", "Automatic effects are not enabled in this installation")
+    root = Path(policy["views_root"])
+    if root.resolve() != root:
+        raise Rejected("service_unavailable", "Service cache root redirects")
+    if create:
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        info = root.lstat()
+    except FileNotFoundError:
+        raise Rejected("service_unavailable", "Service cache root is not prepared") from None
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+        raise Rejected("service_unavailable", "Service cache root is not protected")
+    return root
+
+
 def tick(
     kernel: Kernel, host: ServiceHost, ledger: ProductionLedger, *, budget: int, work_items: int
 ) -> Json:
     """The disposable visit schedule is scheduling only, never a work-state source."""
-    if execution(host.policy)["mode"] != "automatic":
-        raise Rejected("policy_read_only", "Automatic effects are not enabled in this installation")
-    root = Path(host.policy["views_root"])
-    if root.resolve() != root:
-        raise Rejected("service_unavailable", "Service cache root redirects")
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    info = root.stat()
-    if info.st_uid != os.geteuid() or info.st_mode & 0o022:
-        raise Rejected("service_unavailable", "Service cache root is not protected")
+    root = automatic_root(host.policy, create=True)
     fd = os.open(root / ".effect-service.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "rb") as lock:
         try:
@@ -936,6 +961,14 @@ def tick(
             item["error"] or any(p.get("status") == "rejected" for p in item["progress"])
             for item in items
         )
+        # Only a cheap decision under the tick lock; a due roll-up runs as its
+        # own detached process under the repository lock, so the next tick is
+        # never held up. A warning never changes the tick's own outcome.
+
+        def launch() -> None:
+            start_detached([sys.executable, "-I", "-B", str(host.entry), "effect-service",
+                            "maintain-repository", "--revision", revision])
+        maintenance = ledger.schedule_maintenance(root, launch)
         return {
             "schema": "harness.effect-service/v1",
             "status": "partial" if failed else "observed",
@@ -943,6 +976,7 @@ def tick(
             "selection_revision": revision,
             "items": items,
             "agent_copies": agent_report(copies) if items else None,
+            "repository_maintenance": maintenance,
             "business_mutation": any(
                 p.get("status") == "local_committed" for item in items for p in item["progress"]
             ),
@@ -953,14 +987,28 @@ def main(entry: Path, argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         description="Read or advance already admitted native maintenance effects"
     )
-    parser.add_argument("action", choices=["inspect", "measure", "drain", "tick"])
+    parser.add_argument(
+        "action", choices=["inspect", "measure", "drain", "tick", "maintain-repository"])
     parser.add_argument("--wi")
+    parser.add_argument("--revision")
     parser.add_argument("--work-items", type=int, default=4)
     parser.add_argument("--budget", type=int, default=8)
     args = parser.parse_args(argv)
     try:
         if not 1 <= args.budget <= 64:
             raise Rejected("invalid_input", "Effect service requires a bounded batch")
+        if args.action == "maintain-repository":
+            if args.wi is not None or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}",
+                                                       args.revision or ""):
+                raise Rejected("invalid_input", "Repository maintenance takes one observed revision")
+            host = ServiceHost(entry)
+            # The tick's own gate, before any maintenance read or write.
+            root = automatic_root(host.policy, create=False)
+            ledger = ProductionLedger(host.policy["production_ledger"], host.policy["namespace"])
+            from .repository_maintenance import run_pass
+            report = run_pass(ledger.repository, root, args.revision)
+            print(json.dumps(public_response(report), ensure_ascii=False, sort_keys=True))
+            return 2 if report["status"] == "warning" else 0
         if (args.action == "tick") == (args.wi is not None) or not 1 <= args.work_items <= 16:
             raise Rejected(
                 "invalid_input", "Tick discovers original native work; other actions require one WI"

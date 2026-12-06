@@ -300,6 +300,31 @@ class ShipTest(unittest.TestCase):
         # 整批拒收：同批的合法行也没写入，原有行没被删
         self.assertEqual(self.central("SELECT event_id FROM usage_events ORDER BY 1"), [("m0",)])
 
+    def test_claim_parser_version_from_old_and_bad_senders(self):
+        """旧版节点的 wi_claims 行不带 parser_version：记 0，新版解析的行随后整行替换它；类型不对整批拒收。"""
+        import gzip
+        self.seed(1)
+        ship.send(self.node_db, PEER, "n1", transport=self.good)
+        head = {"schema": ship.BATCH_SCHEMA, "peer": "n1", "db_epoch": "e", "pending_rows": 0}
+        claim = {"t": "wi_claims", "node": "n1", "runtime": "codex", "claim_id": "a", "scope": "turn",
+                 "session_ref": "r", "turn_id": "t", "agent_id": "", "wi": "ccf1_" + "1" * 64, "status": "accepted",
+                 "occurred_at": "2026-11-20T00:00:00.000Z", "change_seq": 60}
+
+        def receive(*rows):
+            data = gzip.compress(("\n".join(json.dumps(r) for r in (head, *rows)) + "\n").encode())
+            return ship.receive(self.central_db, data, peer="n1", allowed_peers={"n1"})
+
+        receive(claim)
+        self.assertEqual(self.central("SELECT wi, status, parser_version FROM wi_claims"),
+                         [("ccf1_" + "1" * 64, "accepted", 0)])
+        receive({**claim, "wi": "wi_20261121_413", "status": "pending", "parser_version": 4, "change_seq": 61})
+        receive({**claim, "change_seq": 62})                              # 旧解析迟到：不收
+        self.assertEqual(self.central("SELECT wi, status, parser_version FROM wi_claims"),
+                         [("wi_20261121_413", "pending", 4)])
+        for bad in ("4", None, -1, True):
+            with self.assertRaises(ship.ShipError, msg=bad):
+                receive({**claim, "parser_version": bad, "change_seq": 63})
+
     def ep(self, value, ref="r"):
         return ("session_entrypoints", {"node": "n1", "runtime": "cc", "session_ref": ref, "entrypoint": value,
                                         "source": "cc_entrypoint"})
@@ -384,12 +409,105 @@ class ShipTest(unittest.TestCase):
         self.assertEqual(json.loads(sqlite3.connect(self.node_db).execute(
             "SELECT value FROM meta WHERE key='ship_state:oracle'").fetchone()[0])["state"], "ok")
 
+    def v2_receiver(self, data, timeout):
+        """升级前（v2）的接收端：只认 v2 批头，别的整批拒收；收 v2 时只取旧列，丢掉 parser_version。"""
+        import gzip as _gzip
+        lines = _gzip.decompress(data).decode().splitlines()
+        if json.loads(lines[0]).get("schema") != "pulse_meter_batch/v2":
+            raise ship.ShipError("remote exit 2: receive rejected: batch header mismatch")
+        raise AssertionError("new sender must not send v2")
+
+    def claim(self, **over):
+        return ("wi_claims", {"node": "n1", "runtime": "codex", "claim_id": "a", "scope": "turn", "session_ref": "r",
+                              "turn_id": "t", "agent_id": "", "wi": "ccf1_" + "1" * 64, "status": "accepted",
+                              "occurred_at": "2026-11-20T00:00:00.000Z", **over})
+
+    def test_node_upgraded_before_receiver_backfills_parser_corrections(self):
+        """节点先升级：新解析的声明（pending / 4）发到旧接收端被整批拒收、游标不动；接收端升级后下一轮补齐，
+        汇总库换成新解析，不停在旧接收端留下的 accepted / 0。"""
+        conn = store.connect(self.node_db, node="n1")
+        store.write_rows(conn, [self.claim()])                               # 旧解析，升级前已上送
+        conn.close()
+        ship.send(self.node_db, PEER, "n1", transport=self.good)
+        conn = store.connect(self.node_db)
+        store.write_rows(conn, [self.claim(wi="wi_20261121_413", status="pending", parser_version=4)])
+        conn.close()
+        before = dict(sqlite3.connect(self.node_db).execute("SELECT table_name, acked_seq FROM ship_cursors"))
+        out = ship.send(self.node_db, PEER, "n1", transport=self.v2_receiver)
+        self.assertIn("batch header mismatch", out["error"])
+        self.assertEqual(dict(sqlite3.connect(self.node_db).execute("SELECT table_name, acked_seq FROM ship_cursors")),
+                         before)
+        self.assertEqual(self.central("SELECT wi, status, parser_version FROM wi_claims"),
+                         [("ccf1_" + "1" * 64, "accepted", 0)])
+        out = ship.send(self.node_db, PEER, "n1", transport=self.good)       # 接收端升级到 v3
+        self.assertNotIn("error", out)
+        self.assertEqual(out["sent"], 1)
+        self.assertEqual(self.central("SELECT wi, status, parser_version FROM wi_claims"),
+                         [("wi_20261121_413", "pending", 4)])
+
+    def test_receiver_takes_v2_batches_from_old_nodes_as_parser_version_0(self):
+        import gzip as _gzip
+        head = {"schema": "pulse_meter_batch/v2", "peer": "n1", "db_epoch": "e", "pending_rows": 0}
+        row = {"t": "wi_claims", **self.claim()[1], "parser_version": 9, "change_seq": 1}
+        ship.receive(self.central_db, _gzip.compress((json.dumps(head) + "\n" + json.dumps(row) + "\n").encode()),
+                     peer="n1", allowed_peers={"n1"})
+        self.assertEqual(self.central("SELECT status, parser_version FROM wi_claims"), [("accepted", 0)])
+
     def test_receiver_rejects_v1_batches(self):
         import gzip as _gzip
         head = {"schema": "pulse_meter_batch/v1", "peer": "n1", "db_epoch": "e", "pending_rows": 0}
         with self.assertRaises(ship.ShipError):
             ship.receive(self.central_db, _gzip.compress((json.dumps(head) + "\n").encode()), peer="n1",
                          allowed_peers={"n1"})
+
+
+    def test_hook_deployment_boundary_is_recorded_by_the_node_and_only_moves_earlier(self):
+        """部署步骤在节点库记下新版 hook 的部署边界（只取最早），随每个批头上送；汇总库按节点记、只取最早；
+        坏值整批拒收；重建节点库带过去；没记的节点批头不带这一项。"""
+        import gzip as _gzip
+        import subprocess
+        base = Path(self.tmp.name)
+        script = Path(__file__).resolve().parents[2] / "Scripts" / "pulse-meter.py"
+        registry = base / "sources.json"
+        registry.write_text(json.dumps({"sources": [{"kind": "cc", "node": "n1", "path": str(base / "none")}]}))
+        common = [sys.executable, "-I", "-B", str(script), "--db", str(self.node_db), "--central", str(self.central_db),
+                  "--registry", str(registry), "--since", ""]
+
+        def cli(*argv):
+            done = subprocess.run(common + list(argv), capture_output=True)
+            return done.returncode, done.stdout
+
+        def boundary():
+            return dict(self.central(f"SELECT key, value FROM meta WHERE key LIKE '{store.HOOK_DEPLOYED}:%'"))
+        self.seed(1)
+        self.assertNotIn(store.HOOK_DEPLOYED, ship.header(store.connect(self.node_db), "n1", pending_rows=0))
+        ship.apply_local(self.node_db, self.central_db)
+        self.assertEqual(boundary(), {})
+        T1, T2, T3 = "2026-11-20T01:00:00.000Z", "2026-11-20T02:00:00.000Z", "2026-11-20T03:00:00.000Z"
+        self.assertEqual(cli("mark-hook-deployed", "--at", "2026-11-20T10:00:00+08:00"),
+                         (0, (json.dumps({store.HOOK_DEPLOYED: T2}, separators=(",", ":")) + "\n").encode()))
+        self.assertEqual(json.loads(cli("mark-hook-deployed", "--at", T3)[1]), {store.HOOK_DEPLOYED: T2})
+        self.assertEqual(cli("mark-hook-deployed", "--at", "soon")[0], 2)
+        ship.apply_local(self.node_db, self.central_db)
+        self.assertEqual(boundary(), {f"{store.HOOK_DEPLOYED}:n1": T2})
+        # 节点库重建：边界随库带过去
+        code, out = cli("rebuild", "--yes", "--local")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(store.meta(store.connect(self.node_db), store.HOOK_DEPLOYED), T2)
+        # 汇总库只取最早：更晚的值不推后边界，更早的提前它
+        for value, expected in ((T3, T2), (T1, T1)):
+            head = {"schema": ship.BATCH_SCHEMA, "peer": "n1", "db_epoch": "e", "pending_rows": 0,
+                    store.HOOK_DEPLOYED: value}
+            ship.receive(self.central_db, _gzip.compress((json.dumps(head) + "\n").encode()), peer="n1",
+                         allowed_peers={"n1"})
+            self.assertEqual(boundary(), {f"{store.HOOK_DEPLOYED}:n1": expected})
+        for bad in ("2026-11-20T01:00:00Z", 5):
+            head = {"schema": ship.BATCH_SCHEMA, "peer": "n1", "db_epoch": "e", "pending_rows": 0,
+                    store.HOOK_DEPLOYED: bad}
+            with self.assertRaises(ship.ShipError):
+                ship.receive(self.central_db, _gzip.compress((json.dumps(head) + "\n").encode()), peer="n1",
+                             allowed_peers={"n1"})
+        self.assertEqual(boundary(), {f"{store.HOOK_DEPLOYED}:n1": T1})
 
 
 if __name__ == "__main__":

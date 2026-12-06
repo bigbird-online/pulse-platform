@@ -10,10 +10,10 @@ import hashlib
 import json
 from pathlib import Path
 import sys
-from typing import Any
+from typing import Any, cast
 
 from . import guide
-from .kernel import Kernel
+from .kernel import CREATION, Kernel
 from . import agent_switch, measurements, self_rollover, self_switch
 from .model import (
     ArtifactInput,
@@ -142,24 +142,81 @@ HANDOVER_FIELDS = (
 )
 
 
-def switch_answer(response: dict[str, Any]) -> dict[str, Any]:
-    """Relay's switch reads status, error and where the WI stands, never a whole WI view."""
-    answer = handover_answer(response)
+START_TITLE_LIMIT = 80
+# Above Relay's card bound (native-work-item-command.ts START_CHECKPOINT_LIMIT), which clips and says so.
+START_CHECKPOINT_LIMIT = 1600
+
+
+def _clip(text: str, limit: int) -> str:
+    """Redact the whole field first: a clipped credential URL no longer matches the redaction."""
+    flat = " ".join(public_response(text).split())
+    return flat if len(flat) <= limit else flat[: limit - 1] + "…"
+
+
+def _clipped(text: str, limit: int) -> bool:
+    """Whether `_clip` cuts this text; told to Relay, whose own whitespace folding may differ."""
+    return len(" ".join(public_response(text).split())) > limit
+
+
+def start_facts(response: dict[str, Any], *, local_work: bool) -> dict[str, Any]:
+    """What a continued session cannot know yet, bounded for Relay's pipe: the WI title, the
+    summary of its latest checkpoint (with `latest_checkpoint_truncated` when clipped) and, for a session entering by /wi switch, the reason of
+    its own local_work capability as this very read gave it. Absent facts are left out."""
+    result = response.get("result")
+    current = result.get("current_observation") if isinstance(result, dict) else None
+    if not isinstance(current, dict):
+        current = {}
+    facts: dict[str, Any] = {}
+    if isinstance(current.get("title"), str) and current["title"].strip():
+        facts["title"] = _clip(current["title"], START_TITLE_LIMIT)
+    records = current.get("records")
+    if isinstance(records, list):
+        latest = next((row for row in reversed(records)
+                       if isinstance(row, dict) and row.get("kind") == "CheckpointRecorded"), None)
+        summary = ((latest or {}).get("record") or {}).get("summary")
+        if isinstance(summary, str) and summary.strip():
+            facts["latest_checkpoint"] = _clip(summary, START_CHECKPOINT_LIMIT)
+            if _clipped(summary, START_CHECKPOINT_LIMIT):
+                facts["latest_checkpoint_truncated"] = True
+    if local_work:
+        work = next((c for c in response.get("capabilities") or []
+                     if isinstance(c, dict) and c.get("name") == "local_work"), None)
+        if work is not None and isinstance(work.get("reason"), str):
+            facts["local_work"] = work["reason"]
+    return facts
+
+
+def switch_answer(response: dict[str, Any], current: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Relay's switch reads status, error and where the WI stands, never a whole WI view.
+    Every switch answer, whichever branch prints it, leaves through `public_response`.
+
+    `current` is the entering session's own read of the target after the switch acted
+    (`observe_current`); its bounded facts become the start card, never those of an
+    execute response, whose capabilities were judged before the grant moved."""
+    answer = handover_answer(response, facts=False)
+    if current is not None and current.get("status") != "rejected":
+        facts = start_facts(current, local_work=True)
+        if facts:
+            answer["start_card"] = facts
     work_item = response.get("work_item")
     if isinstance(work_item, dict) and "business_progress" in work_item:
         answer.setdefault("work_item", {})["business_progress"] = work_item["business_progress"]
-    return answer
+    return cast(dict[str, Any], public_response(answer))
 
 
-def handover_answer(response: dict[str, Any]) -> dict[str, Any]:
-    """Relay needs the handover facts only; a whole large WI view overflows its pipe budget."""
+def handover_answer(response: dict[str, Any], *, facts: bool = True) -> dict[str, Any]:
+    """Relay needs the handover facts only; a whole large WI view overflows its pipe budget.
+    The successor's start card gets the bounded title and latest checkpoint (`start_facts`)."""
     answer = {key: response[key] for key in HANDOVER_FIELDS if key in response}
+    card = start_facts(response, local_work=False) if facts else {}
+    if card:
+        answer["start_card"] = card
     work_item = response.get("work_item")
     if isinstance(work_item, dict):
         answer["work_item"] = {
             key: work_item[key] for key in ("id", "generation", "local_revision") if key in work_item
         }
-    return answer
+    return cast(dict[str, Any], public_response(answer))
 
 
 def main(argv: list[str] | None = None, *, _host: NativeHost | None = None) -> int:
@@ -249,8 +306,13 @@ def main(argv: list[str] | None = None, *, _host: NativeHost | None = None) -> i
     # Set once an execute envelope is read: a shape refusal then names its input guide.
     executing, guide_intent = False, None
     try:
-        if args.request_id is not None and (args.action != "inspect" or args.view != "request"):
-            raise Rejected("invalid_input", "Request ID requires inspect --view request")
+        if args.request_id is not None and not (
+            (args.action == "inspect" and args.view == "request") or args.action == "resume"
+        ):
+            raise Rejected("invalid_input", "Request ID requires inspect --view request or exact resume")
+        exact_rollover_resume = args.action == "resume" and args.request_id is not None
+        if exact_rollover_resume and (not args.wi or args.human_input_ref is not None):
+            raise Rejected("invalid_input", "Exact resume requires the original --wi and --request-id, without human input")
         if args.revision is not None and (args.action != "inspect" or args.revision <= 0):
             raise Rejected("invalid_input", "Revision requires a positive inspect revision")
         if args.age_threshold_seconds is not None and (
@@ -400,6 +462,8 @@ def main(argv: list[str] | None = None, *, _host: NativeHost | None = None) -> i
         switching: str | None = None
         switch_current: Json | None = None
         switch_proof: Json | None = None
+        # /wi continue (or /wi WI) rewritten into start_work or continue_here: the WI it took.
+        resumed_wi: str | None = None
         if args.action == "channel":
             from . import channel
 
@@ -448,10 +512,18 @@ def main(argv: list[str] | None = None, *, _host: NativeHost | None = None) -> i
                     if asked["status"] == "rejected":
                         print(json.dumps(switch_answer(asked), ensure_ascii=False))
                         return 2
-                    print(json.dumps({
+                    back = {
                         "schema": "pulse.wi_switch/v1", "phase": "readback", "wi": parsed["wi"],
                         "committed": asked["result"]["request_observation"]["state"] == "committed",
-                    }))
+                    }
+                    if back["committed"]:
+                        # Relay lost enter's answer: the start card as this reading session sees
+                        # the target now. Relay keeps it only when this is the session that entered.
+                        seen = observe_current(kernel, host, parsed["wi"])
+                        card = start_facts(seen, local_work=True) if seen["status"] != "rejected" else {}
+                        if card:
+                            back["start_card"] = card
+                    print(json.dumps(public_response(back), ensure_ascii=False))
                     return 0
                 proof = (
                     None if asked_switch is None
@@ -495,7 +567,7 @@ def main(argv: list[str] | None = None, *, _host: NativeHost | None = None) -> i
                     ) or channel.continue_envelope(channel_ref, target, switch_current)
                     if envelope is None:
                         # Already held here, or read-only: the Agent resumes it in its first turn.
-                        print(json.dumps(switch_answer(switch_current), ensure_ascii=False))
+                        print(json.dumps(switch_answer(switch_current, switch_current), ensure_ascii=False))
                         return 0
                     if proof is not None:
                         # No human input: the attested Agent request stands in for it.
@@ -524,6 +596,7 @@ def main(argv: list[str] | None = None, *, _host: NativeHost | None = None) -> i
                 ) or channel.continue_envelope(channel_ref, args.wi, observed)
                 if start is not None:
                     args.action, envelope = "execute", start
+                    resumed_wi = args.wi
         elif channel_ref is not None:
             raise Rejected("invalid_input", "Human input reference requires channel action")
         if args.action == "usage-range":
@@ -540,6 +613,11 @@ def main(argv: list[str] | None = None, *, _host: NativeHost | None = None) -> i
                 "source": "actual_native_session",
                 "read_only": True,
             }
+        elif exact_rollover_resume:
+            # This Host metadata recovery must not drain effects or alter the WI frontier first.
+            from .relay_session import resume_agent_request
+
+            response = resume_agent_request(host, kernel, args.wi, args.request_id)
         elif args.action == "inspect" and args.view == "scan":
             response = kernel.inspect(
                 Query(
@@ -692,7 +770,9 @@ def main(argv: list[str] | None = None, *, _host: NativeHost | None = None) -> i
                     )
             intent = envelope["intent"]
             wi = envelope.get("work_item_id")
-            if wi is None and intent not in {"create_draft", "create_lightweight", "create_child"}:
+            if wi is None and intent not in CREATION:
+                # A creation names its WI in the result; create_child and launch_project find
+                # their generation through the parent or origin below.
                 wi = bound_work_item(kernel, host.handle)
             current: Json = {}
             if wi and switch_current is not None:
@@ -756,9 +836,12 @@ def main(argv: list[str] | None = None, *, _host: NativeHost | None = None) -> i
             )
             generation = 0
             git_source = None
-            if intent == "create_child" and isinstance(data.get("parent"), str):
-                # The parent's holder creates a child under the parent's current generation.
-                parent_view = observe_current(kernel, host, data["parent"])
+            related = (data.get("parent") if intent == "create_child"
+                       else (data.get("origin") or {}).get("work_item_id")
+                       if intent == "launch_project" and isinstance(data.get("origin"), dict) else None)
+            if isinstance(related, str):
+                # The parent's (or the exploratory WI's) holder creates under its current generation.
+                parent_view = observe_current(kernel, host, related)
                 if parent_view["status"] != "rejected":
                     generation = parent_view["work_item"]["generation"]
             if wi and current:
@@ -810,6 +893,7 @@ def main(argv: list[str] | None = None, *, _host: NativeHost | None = None) -> i
                 tuple(artifacts.values()),
                 envelope.get("human_input_ref"),
                 git_source,
+                profile=(current.get("result") or {}).get("current_observation", {}).get("profile"),
             )
             if switch_proof is not None:
                 host.current = replace(host.current, session_switch=switch_proof)
@@ -825,11 +909,9 @@ def main(argv: list[str] | None = None, *, _host: NativeHost | None = None) -> i
                     host, response["work_item"]["id"], request, asked["switch_request"]["target"]
                 )
             if intent == self_rollover.INTENT and response.get("status") == "local_committed":
-                from .relay_session import post_agent_request
+                from .relay_session import notice_result
 
-                response["session_handover_request"] = post_agent_request(
-                    host, response["work_item"]["id"], request
-                )
+                response = notice_result(host, response["work_item"]["id"], request, response)
             # External intentions are already durable. A regular successful
             # producer command advances a bounded batch; no recovery recipe.
             # A rollover request leaves its checked effects as they were.
@@ -913,7 +995,17 @@ def main(argv: list[str] | None = None, *, _host: NativeHost | None = None) -> i
                         host.handle,
                     )
                 )
-        if args.action == "resume":
+        if args.action == "inspect" and args.view == "request":
+            from .relay_session import original_rollover
+
+            original = original_rollover(response)
+            if original is not None and original.get("source") == host.base.principal():
+                # Reading stays read-only. The caller explicitly resumes only this
+                # request to confirm/recreate its private Host notice after a lost reply.
+                response["next_action"] = {
+                    "action": "resume", "work_item_id": args.wi, "request_id": args.request_id,
+                }
+        if args.action == "resume" and not exact_rollover_resume:
             if host.profile["role"] == "producer" and execution_policy["mode"] != "audit":
                 from .verifier_recovery import recover
 
@@ -963,8 +1055,23 @@ def main(argv: list[str] | None = None, *, _host: NativeHost | None = None) -> i
             **execution_policy,
             "automatic_drain_enabled": execution_policy["mode"] == "automatic",
         }
+        if resumed_wi is not None and response.get("status") == "local_committed":
+            # The execute's capabilities were judged before the grant moved: the start card
+            # reads this session's own grant, title and checkpoint after it (as `switch_answer`),
+            # from the producer's post-commit observation, else from one read of its own.
+            taken = response.get("latest_observation")
+            if not isinstance(taken, dict):
+                taken = observe_current(kernel, host, resumed_wi)
+            card = start_facts(taken, local_work=True) if taken["status"] != "rejected" else {}
+            if card:
+                response["start_card"] = card
         if switching is not None:
-            response = switch_answer(response)
+            entered = (
+                observe_current(kernel, host, envelope["work_item_id"])
+                if switching == "enter" and envelope is not None and response.get("status") != "rejected"
+                else None
+            )
+            response = switch_answer(response, entered)
         print(json.dumps(public_response(response), ensure_ascii=False, sort_keys=True))
         return 2 if response.get("status") == "rejected" else 0
     except Rejected as exc:

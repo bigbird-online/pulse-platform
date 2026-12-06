@@ -53,6 +53,8 @@ class IncidentEvent:
     # not be able to reach the owner by omission.
     tier: Tier = TIER_WATCH
     work_item_id: Optional[str] = None
+    # Bounded multi-line original for owner-action alerts; None elsewhere.
+    detail: Optional[str] = None
 
     @property
     def key(self) -> str:
@@ -70,6 +72,7 @@ class AlertProjection:
     reason: str
     tier: Tier = TIER_WATCH
     work_item_id: Optional[str] = None
+    detail: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -231,6 +234,7 @@ def reduce_incident_events(
                     reason=event.reason,
                     tier=event.tier,
                     work_item_id=event.work_item_id,
+                    detail=event.detail,
                 )
             )
             continue

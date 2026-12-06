@@ -4,7 +4,7 @@
 > status: `reverse_engineered_from_code`
 > authority: Relay 消息主链的**现行实现契约**（由代码反推）
 > owner: Pulse（wi_20260804_070 · KR2a）
-> modified: `2026-10-06`
+> modified: `2026-12-02`
 > 版本史：只看 git log
 
 **取证基础**：2026-08-09 代码普查（file:line 逐条）+ 2026-08-25 WI938
@@ -134,11 +134,25 @@ SIGKILL 以及 SDK 内部启动器不由这项证明覆盖。PTY 路径继续遵
   `@anchor symbol readSclFrontier`
   `@anchor test Relay/tests/scl-frontier.test.ts :: "requires local-work availability even when the packet carries fenced authority"`
   `@anchor test Relay/tests/scl-frontier.test.ts :: "keeps degraded local execution usable without granting fenced execution"`
-- [x] Relay 给每条人类消息附 `[Host human input reference: <ref>. This records message provenance.]`：
+- [x] Relay 给每条人类消息附 `[Host human input reference: <ref>.]`：
   只说明这条消息出自哪位人类、可凭 `<ref>` 读回原文，不授予也不收回 Agent 本职以内的决定权。
   读取方（Relay 与内核）只认 `[Host human input reference: <ref>.` 前缀，旧附注同样可读。
   `@anchor symbol humanInputContext`
   `@anchor test Relay/tests/scl-human-decision.test.ts :: "states message provenance and nothing more"`
+- [x] 例外：发往 CC 系 runtime（`cc`、`cc-sdk`）、人类原文以 `/compact` 开头的消息，Relay 不往正文附任何内容
+  （来源引用、未存证提示、声明提醒、换会话提醒都不附），飞书“回复”也不拼引用正文；CC 把其后的文字当压缩指令，
+  落盘、重建、重放后仍是人类原话。来源照常存证，证明以结构化字段绑在消息对象上（`bindHumanMessageProof`）；
+  排队回合落盘时证明随记录写入 `humanInput`，重放一律发记录消息的新副本，按本会话的 Host 存证重新校验（`verifiedHumanInputProof`）通过才给副本绑定证明，校验不过就不带证明（同一进程里原对象上的证明也不沿用）。
+  其他 runtime 的 `/compact`、以及 `/context` 照常附来源引用。
+  `@anchor symbol isCcCompact`
+  `@anchor symbol provenancedHumanMessage`
+  `@anchor symbol verifiedHumanInputProof`
+  `@anchor test Relay/tests/shutdown-interrupts.test.ts :: "a same-process replay sends a new message object, its proof bound when custody is readable"`
+  `@anchor test Relay/tests/shutdown-interrupts.test.ts :: "a same-process replay with custody no longer readable sends a new object without a proof, its text unchanged"`
+  `@anchor test Relay/tests/scl-human-decision.test.ts :: "restores a proof only from Host custody of the same conversation and the same observation"`
+  `@anchor test Relay/tests/feishu-channel.test.ts :: "a queued /compact is persisted, rebuilt and replayed as the human wrote it, its saved proof bound again"`
+  `@anchor test Relay/tests/feishu-channel.test.ts :: "a queued /compact whose provenance was not saved is persisted, rebuilt and replayed as the human wrote it, without a proof"`
+  `@anchor test Relay/tests/feishu-channel.test.ts :: "keeps a /compact ending in text that looks like a Relay notice exactly as written"`
 - [x] `observe_terminal` 是合法只读前沿。查看已完成 WI 保留成果与下一步，不触发重建、接续写入或启动新进程。
   `@anchor test Relay/tests/work-item-session.test.ts :: "observes a completed local WI without re-entering or restarting it"`
 

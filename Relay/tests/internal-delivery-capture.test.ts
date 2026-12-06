@@ -14,7 +14,7 @@ describe('internalDeliveryPrompt', () => {
   it('binds a one-off reference in the prompt to the native session in the Host spool', () => {
     const prompt = internalDeliveryPrompt('[系统投递：协作合同答复，不是人类消息]\n…', 'cc', SESSION,
       { PULSE_COMPUTECOST_RECEIPT_DIR: spool }, () => AT);
-    const match = /\n\n\[Host internal delivery reference: ([a-f0-9]{64})\. Relay delivery, not a human message\.\]$/.exec(prompt);
+    const match = /\n\n\[Host internal delivery reference: ([a-f0-9]{64})\.\]$/.exec(prompt);
     expect(match).not.toBeNull();
     expect(prompt).not.toContain('Host human input reference');
     const events = readdirSync(spool).flatMap(name => readFileSync(join(spool, name), 'utf8')

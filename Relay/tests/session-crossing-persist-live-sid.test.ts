@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { createStateManager } from '../src/state.js';
 
 // Regression coverage for the 2026-07-25 记忆错乱 (session-crossing) incident.
-// memo: vultr-pulse-space/memo/2026-07/2026-07-25-session-crossing-memory-loss-rootcause.md
+// memo: pulse-space/memo/2026-07/2026-07-25-session-crossing-memory-loss-rootcause.md
 //
 // 现场：飞书 Pulse 谈了 55 分钟 stats（CC 自建 session 3c501b48），进程懒驻留驱逐后，
 // 下一条消息 --resume 到了昨天的 88f6a13a，用户看到"记忆错乱"。

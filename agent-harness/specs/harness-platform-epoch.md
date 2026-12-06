@@ -1,6 +1,6 @@
 # Harness Platform Epoch Execution Quarantine
 
-Version: `1.2.9`
+Version: `1.2.11`
 Status: normative
 Root WI: `wi_20260820_136`
 Current epoch: `pulse-2026-08-18`
@@ -47,6 +47,9 @@ registered_operating_area_work_classes:
   - platform_release
   - platform_validation
   - operating_evidence
+operating_area_owners:
+  OA-AKI-01: aki
+  OA-HESTIA-01: hestia
 default_portfolio_ref: PORTFOLIO-DEFAULT
 work_item_result_overrides:
   wi_20260820_136: CR-02
@@ -64,7 +67,7 @@ Requirements:
 6. If `HARNESS_PLATFORM_EPOCH_REQUIRED=1`, a missing policy fails closed even on a clean scan or WI-less night patrol.
 7. When only `required_result_refs` is non-empty, every executable WI must map to exactly one current operating result through a token in `title`/`source` or an explicit `work_item_result_overrides` entry. Existing `work_item_result_unmapped`, `work_item_result_ambiguous`, and `*_result_mapped` reason codes remain stable for this legacy CR-only policy shape.
 8. When `registered_operating_area_refs` is non-empty, every executable WI must map to exactly one typed admission reference: a current result, a registered operating area, or the policy-only default portfolio when that exact WI has a durable `portfolio_default` admission matching `default_portfolio_ref`. A new OA path maps only through an exact, complete `operating_area_ref=<ref>` field plus exactly one admitted `operating_area_work_class=<class>` field in `source`; missing, duplicate, malformed, or unknown machine-field values deny as `work_item_admission_invalid_contract`. A bare title/source mention is not authority. The default portfolio is never inferred from prose. Zero matches deny as `work_item_admission_unmapped`; multiple same-layer or cross-layer matches deny as `work_item_admission_ambiguous`.
-9. `registered_operating_area_refs` and `registered_operating_area_work_classes` are a deployed snapshot of the canonical operating-area registry, not a second portfolio and not another CR. Publication must wait for the upstream registry revision containing the exact refs and work classes.
+9. `registered_operating_area_refs` and `registered_operating_area_work_classes` are a deployed snapshot of the canonical operating-area registry, not a second portfolio and not another CR. Publication must wait for the upstream registry revision containing the exact refs and work classes. `operating_area_owners` maps each registered OA to the `owner` of its `status: active` registry entry, published in the same way; exploratory WIs read it to decide who may create, start, reopen, take over and hand over exploratory work on an OA (`reopen_work`, `assume_control`, `continue_here`, `rollover`, `prepare_rollover`, `request_rollover`, `accept_transfer`; `project-specs/harness-exploratory-wi-design.md`, sections 2 and 8). The shape check covers every value: when the field is not a mapping, or any of its values is not a nonempty string, these entries refuse as `policy_invalid`. The owner lookup uses only the registered OA key of the work: when the field is absent or has no entry for that OA, they refuse as `policy_unavailable`; an entry under any other key is never looked up. Other WIs do not read it.
 10. Result and operating-area overrides are separate namespaces. An OA must never be inserted into `required_result_refs` or `work_item_result_overrides`; conflicting typed overrides fail closed rather than choosing one.
 11. No mapping bypasses the legacy cutoff. A pre-cutoff WI still requires `allow_work_items` or a later migration/disposition action.
 12. `work_item_operating_area_overrides` is a bounded compatibility seam for WIs created before source-carried OA refs existed. Each entry ends when that exact WI becomes terminal or is superseded; successors and newly created WIs carry one `operating_area_ref=<ref>` plus one `operating_area_work_class=<class>` in `source`. The next Platform Epoch removes stale entries rather than inheriting them.

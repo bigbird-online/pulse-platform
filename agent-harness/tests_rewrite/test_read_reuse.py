@@ -246,6 +246,27 @@ def test_cli_inspect_observes_the_ref_once(native, tmp_path, monkeypatch, capsys
     assert fetched == ["fetch"]
 
 
+def test_read_connection_reuses_and_finishes_one_object_process(tmp_path, monkeypatch):
+    rig = Rig(tmp_path)
+    processes = []
+    popen = subprocess.Popen
+
+    def counted(args, **kwargs):
+        process = popen(args, **kwargs)
+        if "cat-file" in args:
+            processes.append(process)
+        return process
+
+    monkeypatch.setattr(subprocess, "Popen", counted)
+    with rig.ledger.connection(write=False) as conn:
+        mapping = dict(conn.execute("SELECT path, sha FROM production_objects").fetchall())
+        path = next(path for path in mapping if path.endswith(".yaml"))
+        first = rig.ledger.blobs({path: mapping[path]})
+        assert rig.ledger.blobs({path: mapping[path]}) == first
+        assert len(processes) == 1 and processes[0].poll() is None
+    assert processes[0].poll() == 0
+
+
 def test_ordered_reads_are_pipelined_without_blocking_on_full_pipes(tmp_path):
     from harness_rewrite.git_objects import object_reader
 

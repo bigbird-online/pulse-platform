@@ -5,8 +5,10 @@
  * time, so resume windows measure from the interruption instead of from the
  * last recorded activity (a long turn may have none for many minutes).
  */
-import type { PersistedSession, StreamJsonMessage, TurnSubmitOptions } from './types.js';
+import type { PersistedSession, StreamJsonMessage, TurnSubmitOptions, RecoveryTicket } from './types.js';
 import type { QueuedTurn } from './maintenance-barrier.js';
+import { bindHumanMessageProof, humanMessageProof } from './collaboration-capture.js';
+import { verifiedHumanInputProof } from './scl-human-decision.js';
 
 interface SessionState {
   getSession(poolKey: string): PersistedSession | undefined;
@@ -28,6 +30,36 @@ export function stampShutdownInterrupts(state: SessionState, before: Set<string>
 }
 
 type PendingTurn = NonNullable<PersistedSession['pendingMaintenanceTurns']>[number];
+
+/** Recovery advances on the real ownership receipt, not a potentially parked send promise. */
+export function awaitRecoveryAdmission(
+  send: (options: TurnSubmitOptions) => Promise<void>,
+  options: TurnSubmitOptions,
+  accepted: () => void,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    let taken=false,settled=false;
+    const signal=options.recovery?.signal;
+    const cleanup=()=>signal?.removeEventListener('abort',abort);
+    const fail=(error:unknown)=>{if(settled)return;settled=true;cleanup();reject(error);};
+    const abort=()=>fail(new Error('recovery_cancelled'));
+    if(signal?.aborted){abort();return;}
+    signal?.addEventListener('abort',abort,{once:true});
+    const receipt=()=>{
+      if(settled)return;
+      if(options.recovery&&!options.recovery.isCurrent()){abort();return;}
+      try{accepted();taken=true;settled=true;cleanup();resolve();}catch(error){fail(error);}
+    };
+    try {
+      void send({...options,onAccepted:receipt}).then(()=>{
+        if(!taken)fail(new Error('recovery_turn_not_accepted'));
+      },error=>{
+        if(!taken)fail(error);
+        else console.warn({msg:'Recovery send failed after ownership transfer',error:String(error)});
+      });
+    }catch(error){fail(error);}
+  });
+}
 
 /**
  * A session's pending turns, each with its own arrival number. Records from
@@ -65,9 +97,12 @@ export function persistQueuedTurns(state: SessionState, turns: QueuedTurn[], at:
     const pending = numberedPendingTurns(state, turn.tenantId);
     recorded.add(turn.tenantId);
     if (pending.some(existing => existing.seq === turn.seq)) continue;
+    // The proof lives beside the message object, which JSON drops: it is recorded with the turn.
+    const proof = humanMessageProof(turn.message);
     state.updateSession(turn.tenantId, {
       shutdownInterruptedAt: session.shutdownInterruptedAt ?? at,
-      pendingMaintenanceTurns: [...pending, { queuedAt: turn.queuedAt, seq: turn.seq, message: turn.message }]
+      pendingMaintenanceTurns: [...pending, { queuedAt: turn.queuedAt, seq: turn.seq, message: turn.message,
+        ...(proof ? { humanInput: { ref: proof.ref, observedAtMs: proof.observedAtMs } } : {}) }]
         .sort((a, b) => a.seq - b.seq),
     });
   }
@@ -98,34 +133,40 @@ export function recordQueuedAtShutdown(
  * (see TurnArrival), not from a copy read before the send: a shutdown during
  * the replay hands a turn it had accepted back under the same number, so no
  * turn is lost or recorded twice. The next record goes out once the runtime
- * accepted (or finished) the previous one; the runtime queues keep the order,
+ * accepted the previous one; the runtime queues keep the order,
  * and a turn recorded by a closed barrier does not hold up the rest. A send
  * failing before its receipt keeps its record for the next attempt.
  */
 export async function replayPendingTurns(
   state: SessionState, poolKey: string,
   send: (message: StreamJsonMessage, options: TurnSubmitOptions) => Promise<void>,
+  recovery?: RecoveryTicket,
 ): Promise<number> {
-  const attempted = new Set<number>();
-  let replayed = 0;
-  for (;;) {
-    const record = numberedPendingTurns(state, poolKey).find(turn => !attempted.has(turn.seq));
-    if (!record) return replayed;
-    const seq = record.seq;
+  const attempted=new Set<number>();
+  let replayed=0;
+  for(;;){
+    const record=numberedPendingTurns(state,poolKey).find(turn=>!attempted.has(turn.seq));
+    if(!record)return replayed;
+    const seq=record.seq;
     attempted.add(seq);
-    await new Promise<void>((resolve, reject) => {
-      let taken = false;
-      send(record.message, { seq, resume: true, onAccepted: () => {
-        removePendingTurn(state, poolKey, seq);
-        if (!taken) { taken = true; resolve(); }
-      } }).then(() => { if (!taken) { taken = true; resolve(); } }, (error: unknown) => {
-        if (!taken) { taken = true; reject(error); return; }
-        console.warn({ ts: new Date().toISOString(), level: 'warn', msg: 'replayed turn failed after the runtime accepted it',
-          poolKey, error: String(error) });
-      });
-    });
+    const message=withRecordedProof(record,poolKey);
+    await awaitRecoveryAdmission(options=>send(message,options),{seq,resume:true,recovery},
+      ()=>removePendingTurn(state,poolKey,seq));
     replayed++;
   }
+}
+
+/**
+ * A new object for the recorded message, never the record's own: in the same
+ * process that object still carries the proof bound to it at arrival. The
+ * proof is bound to the copy only once Host custody verifies it for this
+ * conversation; otherwise the copy goes without one, its text unchanged.
+ */
+function withRecordedProof(record: PendingTurn, poolKey: string): StreamJsonMessage {
+  const message = { ...record.message };
+  const proof = record.humanInput && verifiedHumanInputProof(record.humanInput, poolKey);
+  if (proof) bindHumanMessageProof(message, proof);
+  return message;
 }
 
 function removePendingTurn(state: SessionState, poolKey: string, seq: number): void {
@@ -148,4 +189,24 @@ export function unrecordPendingTurn(state: SessionState, poolKey: string, seq: n
     state.updateSession(poolKey, { shutdownInterruptedAt: undefined });
     state.flush();
   }
+}
+
+
+/** Strict custody confirmation. On failure the caller keeps the original owner frozen.
+ * A rename may already have succeeded; retry these same seqs rather than rolling state back. */
+export function persistCustodyStrict(
+  state: import('./types.js').StateManager,
+  batches: readonly import('./turn-custody.js').CustodyBatch[],
+): void {
+  const turns=batches.flatMap(batch=>batch.turns.map(turn=>({tenantId:batch.tenantId,runtime:batch.runtime,...turn})));
+  const keys=new Set(batches.filter(batch=>batch.turns.length||batch.interruption).map(batch=>batch.tenantId));
+  if([...keys].some(key=>!state.getSession(key)))throw new Error('custody_session_unavailable');
+  persistQueuedTurns(state,turns,Date.now());
+  for(const batch of batches)if(batch.interruption){
+    const current=state.getSession(batch.tenantId)!;
+    state.updateSession(batch.tenantId,{wasBusyAtShutdown:true,
+      interruptedUserMessage:batch.interruption.messageText??current.interruptedUserMessage,
+      shutdownInterruptedAt:current.shutdownInterruptedAt??Date.now()});
+  }
+  state.flushStrict();
 }

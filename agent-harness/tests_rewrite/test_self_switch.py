@@ -187,3 +187,30 @@ def test_a_switch_entered_without_an_event_ends_the_session_once_another_holds_i
     taken = kernel.execute(Command("take", "continue_here", moved, wi), "human")
     assert taken["status"] == "local_committed", taken
     assert ended() is True
+
+
+def test_a_target_no_session_holds_names_reinit_which_the_kernel_accepts_and_not_continue(rig):
+    from harness_rewrite import control, self_switch
+    from harness_rewrite.guide import GUIDES
+    from harness_rewrite.model import HostContext, Rejected
+
+    kernel, host, wi, _ = rig
+    owner: HostContext = host.contexts["owner"]
+    # Active work no session holds: an imported historical execution (production_history).
+    found = {"status": "active", "holder": None, "parent": None, "generation": 1,
+             "definition": {"owner": owner.actor}, "profile": "lightweight", "graph": None}
+    refused = self_switch.refusal(found, wi, owner)
+    assert refused is not None and f"/wi reinit {wi} REASON (assume_control)" in refused.reason
+    assert "/wi continue" not in refused.reason
+    [fix] = [r["fix"] for r in GUIDES["request_switch"]["rejections"] if r["reason"] == "No session holds"]
+    assert "/wi reinit <target> REASON (assume_control)" in fix
+    for intent in ("continue_here", "assume_control"):
+        data = {"reason": "The human takes it here"}
+        context = replace(owner, source=SourceInput("human", "native_human", b"/wi reinit", intent,
+                                                    digest({"intent": intent, "work_item_id": wi, "input": data})))
+        if intent == "continue_here":
+            with pytest.raises(Rejected, match="Only active work held by a session can continue here"):
+                control.decide(found, intent, data, context, "op", wi)
+        else:
+            decision = control.decide(found, intent, data, context, "op", wi)
+            assert decision.events[0]["kind"] == "HumanControlAssumed"

@@ -19,7 +19,7 @@ changelog:
 > - L2 任务：`features/interactive-question-card/tasks.md`（v0.2.0）
 > - MVS 切片：`features/interactive-question-card/MVS.md`（按 A' 方案写，已过时）
 > - Path A 复盘：`features/interactive-question-card/retrospective-2026-06-10.md`
-> - 探针决策：`vultr-pulse-space/memo/decision-2026-05-23-askuserquestion-feishu.md`
+> - 探针决策：`pulse-space/memo/2026-05/decision-2026-05-23-askuserquestion-feishu.md`
 
 ---
 

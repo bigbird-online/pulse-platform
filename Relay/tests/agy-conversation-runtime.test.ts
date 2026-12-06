@@ -22,7 +22,7 @@ import {
   createAgyConversationRuntime,
   DEFAULT_AGY_MODEL,
 } from '../src/agy-conversation-runtime.js';
-import { resolveConversationRuntimePreference } from '../src/conversation-runtime.js';
+import { createConversationRuntimeManager, resolveConversationRuntimePreference } from '../src/conversation-runtime.js';
 import { resolveCodexAdditionalWritableRoots } from '../src/config-paths.js';
 import { ccBashAccess, ccPolicyPaths, ccWriteBoundarySettings, ccWriteRoots } from '../src/cc-write-boundary.js';
 import { conversationLaunch } from '../src/conversation-launch.js';
@@ -294,12 +294,12 @@ describe('agy session write boundary', () => {
     } as never);
     await runtime.send('owner:main', { type: 'human', content: 'hi' });
     const args = spawned[0]!.args;
-    // Write grants and the WI's workspaces are written; reads are open, as in CC.
+    // Write grants and the WI's workspaces are written; reads are open, as in CC. The Git data after the worktree gets no policy entries.
     expect(settingsOf(args)).toEqual({
       allow: ['command(harness-native)', 'write_file(/ws)', 'write_file(/granted/write)', 'write_file(/managed/wi)',
         'write_file(/managed/common/worktrees/wi)', 'read_file(/)'],
       deny: [...new Set(['write_file(/managed/wi/.git/hooks)',
-        ...policy(['/ws', '/granted/write', '/managed/wi', '/managed/common/worktrees/wi'])])] });
+        ...policy(['/ws', '/granted/write', '/managed/wi'])])] });
     expect(agyAccess({ workspace: '/ws' })).toEqual({ writeRoots: [], deniedWrites: ccPolicyPaths(['/ws']), domains: [] });
   });
 });
@@ -1178,5 +1178,38 @@ describe('retired Gemini CLI provider cleanup', () => {
       }
     }
     expect(hits).toEqual([]);
+  });
+});
+
+
+describe('AGy idle custody compatibility', () => {
+  it('proves a used resident process empty before maintenance, control kill and shutdown', async () => {
+    const {runtime}=runtimeWith(), manager=createConversationRuntimeManager();manager.register(runtime);
+    const key='owner:main',config={tenantId:key,runtime:'agy' as const,sessionId:'relay-session',workspace:'/ws',ccWriteBoundary:true};
+    try {
+      await manager.spawn(config);await manager.send(key,{type:'human',content:'completed head'});
+      emitLines(spawned[0]!.proc,newConversationStream());await finishProcess(spawned[0]!.proc,0);
+      expect(runtime.get(key)?.state).toBe('idle');manager.prepareMaintenance();expect(manager.maintenanceUnsecured()).toBe(0);
+      await expect(runtime.send(key,{type:'human',content:'blocked during hold'})).rejects.toThrow('runtime_custody_frozen');
+      manager.releaseMaintenance(); const control=manager.beginRecoveryControl(key);await manager.kill(key);await control.finish('ready');
+      expect(runtime.get(key)).toBeUndefined();await manager.spawn(config);manager.prepareShutdown();expect(manager.maintenanceUnsecured()).toBe(0);
+    } finally { manager.dispose(); }
+  });
+
+  it('rejects a real active child and FIFO without changing their owners', async () => {
+    const {runtime}=runtimeWith(),manager=createConversationRuntimeManager();manager.register(runtime);const key='owner:main';
+    try {
+      await manager.spawn({tenantId:key,runtime:'agy',sessionId:'relay-session',workspace:'/ws',ccWriteBoundary:true});
+      await manager.send(key,{type:'human',content:'active head'},{seq:50});
+      await manager.send(key,{type:'human',content:'queued tail'},{seq:51});
+      const original=runtime.get(key) as ReturnType<typeof runtime.get> & {currentItem:unknown;currentChild:unknown;queue:unknown[]};
+      const head=original!.currentItem,child=original!.currentChild,queue=original!.queue,tail=queue[0];
+      expect(()=>manager.beginRecoveryControl(key)).toThrow('runtime_custody_unsupported');
+      expect(()=>manager.prepareMaintenance()).toThrow('runtime_custody_unsupported');
+      expect(runtime.get(key)).toBe(original);expect(original!.currentItem).toBe(head);expect(original!.currentChild).toBe(child);
+      expect(original!.queue).toBe(queue);expect(queue).toEqual([tail]);expect(manager.maintenanceUnsecured()).toBe(1);
+      await expect(runtime.send(key,{type:'human',content:'new owner forbidden'})).rejects.toThrow('runtime_custody_frozen');
+      expect(queue).toEqual([tail]);manager.releaseMaintenance();
+    } finally { manager.dispose(); }
   });
 });

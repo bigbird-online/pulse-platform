@@ -4,6 +4,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import {randomUUID} from 'node:crypto';
 import {installPiWorkItemCore,invokeOperation} from './pi-work-item-core.mjs';
+import {FAILED_CALL,marked} from './work-item-call-mark.mjs';
 import {requestCustody} from './core-request-custody.mjs';
 import {STATS_TOOL_NAME,statsAvailable,statsDescription,statsParameters,runStatsQuery} from './pulse-stats-tool.mjs';
 import {JOBS_TOOL_NAME,jobsDescription,jobsParameters,runJobsTool} from './pulse-jobs-tool.mjs';
@@ -39,10 +40,11 @@ server.setRequestHandler(CallToolRequestSchema,async({params},extra)=>{
   try {
     const identity=await invokeOperation(host,{action:'identity'});
     if(identity.schema!=='harness.native_identity/v1' || !identity.principal?.session)
-      return {isError:true,content:[{type:'text',text:JSON.stringify(identity)}]};
+      return marked({isError:true,content:[{type:'text',text:JSON.stringify(identity)}]},FAILED_CALL);
     const custody=requestCustody(process.env.PULSE_CORE_REQUEST_STATE_ROOT,JSON.stringify(identity.principal));
-    return await tool(custody).execute(invocation+':'+String(extra.requestId),params.arguments,undefined,undefined,
+    const answer=await tool(custody).execute(invocation+':'+String(extra.requestId),params.arguments,undefined,undefined,
       {sessionManager:custody});
-  } catch(error) {return {isError:true,content:[{type:'text',text:String(error.message||error)}]};}
+    return marked(answer,answer.details?.call ?? FAILED_CALL);
+  } catch(error) {return marked({isError:true,content:[{type:'text',text:String(error.message||error)}]},FAILED_CALL);}
 });
 await server.connect(new StdioServerTransport());

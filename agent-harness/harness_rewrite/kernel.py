@@ -16,7 +16,7 @@ from typing import Callable, Iterator, TYPE_CHECKING, overload
 
 from .domain import advance, decide, observation, reduce, public_state
 from . import collaboration, location, measurements, migration, watch, notifications, legacy, existing_execution
-from . import children, pull_requests, self_switch
+from . import children, exploratory, launch, pull_requests, self_switch
 from .workspaces import session_write, with_hosts
 from .repository_identity import semantic_identity
 from .model import (
@@ -41,7 +41,9 @@ WRITER_CONTRACT = 3
 LOCATION_CONTRACT = 2
 EMPTY = "0" * 64
 # Intents that create a WorkItem; its identity is assigned by the kernel.
-CREATION = frozenset({"create_draft", "create_lightweight", "create_child"})
+CREATION = frozenset({"create_draft", "create_lightweight", "create_child", "launch_project"})
+# Creations decided inside another WorkItem's transaction: its journal is a dependency.
+RELATED = frozenset({"create_child", "launch_project"})
 DDL = (
     "CREATE TABLE originals (namespace TEXT, digest TEXT, content BLOB NOT NULL, "
     "PRIMARY KEY(namespace,digest))",
@@ -74,6 +76,10 @@ def standing_rows(wi: str, state: Json, actor: str | None, workspaces: Json | No
         | {"actor": grant["principal"]["actor"], "work_item_id": wi}
         for grant in access.standing(state, actor, workspaces or {})
     ]
+
+
+# Semantics keys an exact retry may differ in: current Host authority and provenance.
+REPLAY_FREE = frozenset({"generation", "submitted_via"})
 
 
 class Kernel:
@@ -121,6 +127,7 @@ class Kernel:
             recipient_work=None,
             merge_authority=(),
             switch_target=None,
+            exploratory_area=None,
         )
 
     def _database_path(self) -> Path:
@@ -300,6 +307,17 @@ class Kernel:
                 self._storage.load_journal(conn, state["parent"])
             parent, _, _, _ = self._replay(conn, namespace, state["parent"])
             return children.follow(state, parent)
+        if state.get("origin") is not None:
+            # A launched project reads its exploratory WI and that WI's other projects.
+            origin = state["origin"]["work_item_id"]
+            if self._storage is not None:
+                self._storage.load_journal(conn, origin)
+            explored, _, _, _ = self._replay(conn, namespace, origin)
+            if explored is not None:
+                explored = self._launched(conn, namespace, origin, explored)
+            state = {**state, "origin_view": launch.origin_view(wi, state, explored)}
+        elif state.get("profile") == exploratory.PROFILE:
+            state = self._launched(conn, namespace, wi, state)
         if self._storage is not None:
             found = self._storage.children(conn, wi)
         else:
@@ -354,7 +372,9 @@ class Kernel:
         }.get(error.code)
         return {
             "schema": "harness.response/v1",
-            "status": "unknown" if error.code == "ledger_commit_unknown" else "rejected",
+            "status": "unknown" if error.code == "ledger_commit_unknown" else (
+                # A native call that returns the confirmation block to show; nothing is written.
+                "needs_confirmation" if error.code == "needs_confirmation" else "rejected"),
             "request_id": request_id,
             "operation_id": None,
             "work_item": None,
@@ -388,6 +408,8 @@ class Kernel:
         operation: str | None = None,
     ) -> Json:
         current = observation(state, context, revision)
+        # Launched projects the caller cannot read show only their stone and state.
+        current["state"] = launch.visible(current["state"], context.can_read)
         return {
             "schema": "harness.response/v1",
             "status": "read_only" if result is None else "local_committed",
@@ -437,6 +459,8 @@ class Kernel:
                 semantics["artifacts"] = [a.reference() for a in context.artifacts]
             if context.verification_actor is not None:
                 semantics["verification_actor"] = context.verification_actor
+            if context.submitted_via is not None:
+                semantics["submitted_via"] = context.submitted_via
             if command.intent in {"allocate_workspaces", "replace_workspace"}:
                 from dataclasses import asdict
 
@@ -470,6 +494,8 @@ class Kernel:
                         "Creation identity is assigned by the kernel: omit work_item_id from "
                         + command.intent
                         + (" and name the parent WI in input.parent" if command.intent == "create_child" else "")
+                        + (" and name the exploratory WI in input.origin" if command.intent == "launch_project"
+                           else "")
                         + "; the result returns the new WI ID",
                     )
                 wi = "wi_" + digest([context.namespace, command.request_id])[:32]
@@ -487,14 +513,16 @@ class Kernel:
             # A child is created inside its parent's transaction: the parent's
             # journal is the decision's dependency.
             scope = wi
-            if command.intent == "create_child":
-                scope = children.parent_id(normalized["input"])
+            if command.intent in RELATED:
+                scope = (children.parent_id(normalized["input"]) if command.intent == "create_child"
+                         else launch.origin_id(normalized["input"]))
                 if not context.can_read(scope):
-                    raise Rejected("authority_denied", "Caller cannot access the parent work item")
+                    raise Rejected("authority_denied", "Caller cannot access the "
+                                   + ("parent" if command.intent == "create_child" else "origin") + " work item")
             if self._storage is not None and command.intent in CREATION:
                 with self._connection(write=False, work_item_id=scope) as selection:
                     wi = self._storage.assign_identity(selection, command.request_id, self._clock())
-                if command.intent != "create_child":
+                if command.intent not in RELATED:
                     scope = wi
             # Read before the write transaction: the target WI is a delivery
             # address whose holder is read again at delivery.
@@ -533,11 +561,12 @@ class Kernel:
                     )
                     # Generation is current Host authority, not user intent. An exact
                     # retry returns the immutable original result and a fresh view;
-                    # it never reacquires an earlier execution grant.
+                    # it never reacquires an earlier execution grant. Which path
+                    # submitted it (`submitted_via`) is provenance, not intent either.
                     if semantic_identity(
-                        {k: v for k, v in prior["semantics"].items() if k != "generation"}
+                        {k: v for k, v in prior["semantics"].items() if k not in REPLAY_FREE}
                     ) != semantic_identity(
-                        {k: v for k, v in semantics.items() if k != "generation"}
+                        {k: v for k, v in semantics.items() if k not in REPLAY_FREE}
                     ):
                         raise Rejected(
                             "request_conflict",
@@ -566,7 +595,7 @@ class Kernel:
                             self._storage.load_journal(conn, target)
                         found, _, _, _ = self._replay(conn, context.namespace, target)
                     context = replace(context, switch_target={"id": target, "state": found})
-                if command.intent == "create_child" and scope != wi:
+                if command.intent in RELATED and scope != wi:
                     parent, _, _, _ = self._replay(conn, context.namespace, scope)
                     context = replace(context, related_parent={
                         "id": scope,
@@ -575,6 +604,13 @@ class Kernel:
                 if context.merge_authority and state is not None:
                     context = replace(context, merge_authority=self._current_merge_authority(
                         conn, context, wi, state))
+                operating_area = exploratory.area(command.intent, normalized["input"], state)
+                if operating_area is not None:
+                    context = replace(
+                        context,
+                        exploratory_area=self._exploratory_area(conn, context, wi, operating_area),
+                        observed_work_item=context.observed_work_item or wi,
+                    )
                 admitted_at = self._clock()
                 decision = decide(
                     state,
@@ -608,7 +644,8 @@ class Kernel:
                     {**item, "sequence": sequence + index + 1}
                     for index, item in enumerate(decision.events)
                 ]
-                new_state = reduce(state, decision.events)
+                # A write-back settles its projects in this same response.
+                new_state = launch.settled(reduce(state, decision.events))
                 revision += 1
                 result = {
                     **decision.result,
@@ -765,8 +802,11 @@ class Kernel:
                 # A child's later change, even the first child's creation, can redraw
                 # this page at the same revision: then the family taken at commit is stale.
                 drawn = project_page.shown(root / (identity(wi) + ".html"), wi)
-                if committed["result"]["current_observation"].get("children") or (
-                    drawn is not None and drawn.get("children")
+                shown = committed["result"]["current_observation"]
+                # An exploratory page likewise: a project's change, even the first launch,
+                # redraws it at the same revision.
+                if shown.get("children") or (drawn is not None and drawn.get("children")) or (
+                    shown.get("profile") == exploratory.PROFILE
                 ):
                     committed = self.inspect(Query(wi), host_context)
                 return project_page.write(root, committed, as_of=at)
@@ -778,7 +818,9 @@ class Kernel:
         if self._pages is None:
             return
         try:
-            parent = committed["result"]["current_observation"].get("parent")
+            shown = committed["result"]["current_observation"]
+            # A launched project's change shows on its exploratory WI's page too.
+            parent = shown.get("parent") or (shown.get("origin") or {}).get("work_item_id")
             if parent is None:
                 return
             from . import project_page
@@ -868,6 +910,72 @@ class Kernel:
             ]
         return tuple(found)
 
+    def _launched(self, conn: sqlite3.Connection, namespace: str, wi: str, state: Json) -> Json:
+        """The projects launched from exploratory `wi`, read in this transaction, overlaid on
+        its view: each one's status and outcome as its own journal records them (launch)."""
+        if self._storage is not None:
+            found = self._storage.launched(conn, wi)
+        else:
+            found = [
+                row["wi"]
+                for row in conn.execute(
+                    "SELECT wi,content FROM journal WHERE namespace=? AND revision=1 "
+                    "AND content LIKE ?",
+                    (namespace, '%"' + launch.EVENT + '"%'),
+                ).fetchall()
+                if any(
+                    e["kind"] == launch.EVENT and e["payload"]["work_item_id"] == wi
+                    for e in json.loads(row["content"])["events"]
+                )
+            ]
+        rows = []
+        for project in sorted(set(found)):
+            project_state, _, _, history = self._replay(conn, namespace, project)
+            if project_state is None or (project_state.get("origin") or {}).get("work_item_id") != wi:
+                raise Rejected("journal_invalid", "A launch claim differs from its journal")
+            progress = public_state(project_state)["business_progress"]
+            rows.append(launch.row(project, project_state, history, progress))
+        if not rows:
+            return state
+        explored = state[exploratory.PROFILE]
+        return {**state, exploratory.PROFILE: {**explored, "projects": launch.with_pending(explored, rows)}}
+
+    def _exploratory_area(
+        self, conn: sqlite3.Connection, context: HostContext, wi: str, operating_area: str
+    ) -> Json:
+        """The other exploratory WIs on `operating_area`, read in this write transaction.
+
+        In the production ledger the OA's claims and each claimed journal become
+        dependencies of the decision, so a concurrent creation or start on the same
+        OA turns it into a conflict; the retry reads the new facts. A SQLite fact
+        store holds its write lock for the whole transaction.
+        """
+        if self._storage is not None:
+            found = self._storage.exploratory(conn, operating_area)
+        else:
+            found = [
+                row["wi"]
+                for row in conn.execute(
+                    "SELECT wi,content FROM journal WHERE namespace=? AND revision=1 "
+                    "AND content LIKE ?",
+                    (context.namespace, '%"' + exploratory.AREA_EVENT + '"%'),
+                ).fetchall()
+                if any(
+                    e["kind"] == exploratory.AREA_EVENT
+                    and e["payload"]["operating_area"] == operating_area
+                    for e in json.loads(row["content"])["events"]
+                )
+            ]
+        work = []
+        for other in sorted(set(found) - {wi}):
+            other_state, _, _, _ = self._replay(conn, context.namespace, other)
+            if other_state is None or (other_state.get(exploratory.PROFILE) or {}).get(
+                "operating_area"
+            ) != operating_area:
+                raise Rejected("journal_invalid", "An exploratory claim differs from its journal")
+            work.append(exploratory.peer(other, other_state))
+        return {"operating_area": operating_area, "work": work}
+
     def _unused_merge_approval(
         self, conn: sqlite3.Connection, context: HostContext, decision: Decision
     ) -> None:
@@ -893,22 +1001,30 @@ class Kernel:
     def _unique_pull_request(
         self, conn: sqlite3.Connection, context: HostContext, wi: str, data: Json
     ) -> None:
-        """A repository and PR number belong to one WI across the fact store."""
+        """A repository and PR number belong to one WI across the fact store, and a
+        PR closed for a low score on any WI stays closed, withdrawn or not."""
         name = pull_requests.input_key(data)
         if name is None:
             return  # The decision rejects malformed input.
         if self._storage is not None:
-            self._storage.check_pull_request(conn, wi, name)
-            return
-        for other in conn.execute(
-            "SELECT wi FROM journal_heads WHERE namespace=? AND wi<>?", (context.namespace, wi)
-        ).fetchall():
-            prior, _, _, _ = self._replay(conn, context.namespace, other["wi"])
+            others = self._storage.check_pull_request(conn, wi, name)
+            for other in others:
+                self._storage.load_journal(conn, other)
+        else:
+            others = [row["wi"] for row in conn.execute(
+                "SELECT wi FROM journal_heads WHERE namespace=? AND wi<>?", (context.namespace, wi)
+            ).fetchall()]
+        for other in others:
+            prior, _, _, _ = self._replay(conn, context.namespace, other)
             held = pull_requests.records(prior).get(name) if prior is not None else None
-            if held is not None and not held.get("withdrawn"):
+            if held is None:
+                continue
+            if (low := pull_requests.closing_review(held)) is not None:
+                raise Rejected("domain_conflict", f"On {other}: " + pull_requests.closed(low))
+            if self._storage is None and not held.get("withdrawn"):
                 raise Rejected(
                     "domain_conflict",
-                    f"This pull request belongs to {other['wi']}; withdraw it there first",
+                    f"This pull request belongs to {other}; withdraw it there first",
                 )
 
     def standing_access(self, namespace: str, workspaces: Json) -> Json:
@@ -1230,7 +1346,13 @@ class Kernel:
             with self._connection(write=False, work_item_id=query.work_item_id) as conn:
                 if self._storage is not None:
                     context = self._storage.context(conn, query.work_item_id, context)
-                context = replace(context, fact_store=location.binding(conn))
+                # Affiliation is read for the queried WI on every store, as the
+                # production ledger and the write path already do.
+                context = replace(
+                    context,
+                    fact_store=location.binding(conn),
+                    observed_work_item=context.observed_work_item or query.work_item_id,
+                )
                 state, revision, _, history = self._replay(
                     conn, context.namespace, query.work_item_id, query.revision
                 )

@@ -19,7 +19,9 @@ import tempfile
 from typing import Any
 from urllib.parse import urlsplit
 
+from . import stone_decision
 from .model import Json, identity
+from .pull_requests import CLOSE_SCORE, closing_review
 
 TEMPLATE = "project_page.html"
 SCHEMA = "harness.project-page/v1"
@@ -46,12 +48,13 @@ COVERED_INTENTS = frozenset(
 # Covered only when a pull request step below already names the action.
 PR_INTENTS = frozenset(
     {"record_pull_request_review", "confirm_pull_request_merge", "retry_effect",
-     "submit_pull_request"}
+     "submit_pull_request", "withdraw_pull_request"}
 )
 STAGE_PILL = {
     "finished": "done",
     "completed": "done",
     "merged": "done",
+    "merged_outside_kernel": "done",
     "verified": "done",
     "running": "now",
     "awaiting_review": "now",
@@ -171,6 +174,11 @@ def page_state(response: Json, as_of: str) -> Json:
         "pull_requests": {pr["key"]: pr["status"] for pr in view.get("pull_requests") or []},
         "children": {c["id"]: c["business_progress"] for c in view.get("children") or []},
         "narrative": narrative_marker(view, as_of),
+        # Exploratory only: the goal-map version shown, so the next page names a new one.
+        **({"goal_map": len((view.get("exploratory") or {}).get("goal_maps") or []),
+            "decisions": {stone: shown for stone, (_, shown) in
+                          stone_decision.latest(view.get("exploratory") or {}).items()}}
+           if view["profile"] == "exploratory" else {}),
     }
 
 
@@ -203,7 +211,10 @@ def changes(baseline: Json | None, current: Json) -> list[str]:
     for key, label in (("business_progress", "业务进度"), ("execution_progress", "执行进度")):
         if baseline.get(key) != current[key]:
             lines.append(f"{label}：{baseline.get(key)} → {current[key]}")
-    for key, label in (("nodes", "节点"), ("pull_requests", "PR"), ("children", "子 WI")):
+    if "goal_map" in current and baseline.get("goal_map", 0) != current["goal_map"]:
+        lines.append(f"摸索图：第 {baseline.get('goal_map', 0)} 版 → 第 {current['goal_map']} 版")
+    for key, label in (("nodes", "节点"), ("pull_requests", "PR"), ("children", "子 WI"),
+                       ("decisions", "拍板")):
         before, after = baseline.get(key) or {}, current.get(key) or {}
         for name in sorted(set(before) | set(after)):
             if before.get(name) != after.get(name):
@@ -253,8 +264,14 @@ def next_steps(response: Json) -> list[tuple[str, str, str]]:
         last = (pr.get("rounds") or [{}])[-1]
         review = last.get("review") or {}
         blocked = (last.get("review_dispatch") or {}).get("blocked")
-        if pr["status"] == "human_confirmation_required":
-            steps.append(("人类", f"确认 {name} 是否合并", "审核轮次已用完或未请求审核"))
+        low = closing_review({"rounds": pr.get("rounds") or []}) if pr[
+            "status"] in {"changes_requested", "human_confirmation_required"} else None
+        if low is not None:
+            steps.append((owner, f"关闭 {name} 并撤回登记",
+                          f"第 {low['round']} 轮审核 {low['score']} 分，低于 {CLOSE_SCORE}"))
+        elif pr["status"] == "human_confirmation_required":
+            # Who confirms (the human, or a standing merge authority) is the kernel's next step.
+            steps.append((owner, f"待确认合并 {name}", "审核轮次已用完或未请求审核"))
         elif pr["status"] == "changes_requested":
             steps.append((owner, f"修改 {name} 后用新提交重新登记",
                           f"第 {review.get('round', '?')} 轮审核 {review.get('score', '?')} 分未通过"))
@@ -331,7 +348,7 @@ def banner(response: Json, state: Json) -> str:
             counts[key] += 1
     statuses = list(state["pull_requests"].values())
     merged = statuses.count("merged")
-    open_prs = sum(s not in {"merged", "withdrawn", "cancelled"} for s in statuses)
+    open_prs = sum(s not in {"merged", "merged_outside_kernel", "withdrawn", "cancelled"} for s in statuses)
     facts = [f"执行进度 {esc(state['execution_progress'])}"]
     if view["workflow"].get("graph"):
         facts.append(
@@ -428,7 +445,7 @@ def overview(response: Json, delta: list[str], baseline: Json | None) -> str:
         f'<section class="pane active" id="over"><div class="callout">{esc(definition.get("why"))}'
         f"</div><h2>做什么</h2><p>{esc(definition.get('what'))}</p>"
         f"<h2>验收标准</h2>{table(['编号', '标准', '状态'], rows)}"
-        f"{child_items(view)}"
+        f"{child_items(view)}{origin_line(view)}"
         f"<h2>{since_title}</h2>{since}</section>"
     )
 
@@ -466,6 +483,78 @@ def workstreams(view: Json, state: Json) -> str:
     )
 
 
+def decision_text(decision: Json, shown: str) -> str:
+    mark = "已拍定" if shown == stone_decision.CURRENT else "历史拍板"
+    return esc(f"{mark} · 第 {decision['version']} 版 · {decision['conclusion']}")
+
+
+def map_body(value: Json, marks: dict[str, Any] | None = None) -> str:
+    """One goal-map version as it was written: every text escaped, nothing linked. `marks`
+    (the latest version only) adds each decided stone's latest decision."""
+    from .goal_map import STONE_LABELS
+
+    marks = marks or {}
+    stones = table(["ID", *(label for _, label in STONE_LABELS), *(["拍板"] if marks else [])], [
+        [f"<code>{esc(s['id'])}</code>", *(
+            esc("、".join(s.get(f) or []) or "—") if f == "refs"
+            else esc(("是" if s[f] else "否") if f == "falsifies" else s.get(f, "—"))
+            for f, _ in STONE_LABELS),
+         *([decision_text(*marks[s["id"]]) if s["id"] in marks else "—"] if marks else [])]
+        for s in value["stones"]])
+    edges = table(["从", "到", "说明"], [
+        [f"<code>{esc(e['from'])}</code>", f"<code>{esc(e['to'])}</code>", esc(e["note"])]
+        for e in value["edges"]]) if value["edges"] else '<p class="meta">无连线。</p>'
+    steps = "".join(f"<li><code>{esc(s['stone'])}</code> {esc(s['text'])}</li>" for s in value["next_steps"])
+    log = "".join(f"<li>第 {esc(e['round'])} 轮 · {esc(e['text'])}</li>" for e in value["log"])
+    none = '<p class="meta">无。</p>'
+    return (f"<h3>石头</h3>{stones}<h3>连线</h3>{edges}"
+            f"<h3>下一步</h3>{'<ol>' + steps + '</ol>' if steps else none}"
+            f"<h3>本轮日志</h3>{'<ol>' + log + '</ol>' if log else none}")
+
+
+def goal_map(view: Json) -> str:
+    """The latest goal map, then every version (newest first) as written and against the one before."""
+    from .goal_map import diff
+
+    explored = view.get("exploratory") or {}
+    maps = explored.get("goal_maps") or []
+    if not maps:
+        return '<section class="pane" id="map"><p class="meta">尚无摸索图。</p></section>'
+    latest = maps[-1]
+    decided = explored.get(stone_decision.KEY) or []
+    head = (f'<p class="meta">当前第 {esc(latest["version"])} 版 · {esc(latest.get("author"))} · '
+            f'{esc(local_time(str(latest.get("written_at"))))}</p>')
+    versions = []
+    for i in range(len(maps) - 1, -1, -1):
+        item = maps[i]
+        lines = diff(maps[i - 1]["map"] if i else None, item["map"])
+        lines += [
+            f"石头 {d['stone']} 的拍板（第 {d['version']} 版）改作历史" for d in decided
+            if i and d["latest_version"] <= i
+            and stone_decision.status(d, maps[i - 1]["map"]) == stone_decision.CURRENT
+            and stone_decision.status(d, item["map"]) == stone_decision.HISTORICAL
+        ]
+        against = "与第 {} 版对照".format(maps[i - 1]["version"]) if i else "对照"
+        versions.append(
+            f'<details id="map-v{esc(item["version"])}"><summary>第 {esc(item["version"])} 版 · '
+            f'{esc(item.get("author"))} · {esc(local_time(str(item.get("written_at"))))} · '
+            f'{esc(lines[0] if len(lines) == 1 else f"{len(lines)} 处改动")}</summary>'
+            f"<h3>{esc(against)}</h3><ul>{''.join(f'<li>{esc(line)}</li>' for line in lines)}</ul>"
+            f"<h3>原样</h3>{map_body(item['map'])}</details>"
+        )
+    record = "".join(
+        f"<li>{decision_text(d, stone_decision.status(d, latest['map']))} · 石头 <code>{esc(d['stone'])}</code>"
+        f" · {esc(local_time(str(d.get('decided_at'))))}"
+        # The whole message stays with the owner-only custodian; the page names its source only.
+        f"<br><span class=\"meta\">来源消息 <code>{esc(str(d.get('human_input_ref'))[:12])}</code></span></li>"
+        for d in reversed(decided))
+    decisions = f"<h2>拍板记录（新到旧）</h2><ol>{record}</ol>" if record else ""
+    return (f'<section class="pane" id="map"><h2>摸索图</h2>{head}'
+            f"{map_body(latest['map'], stone_decision.latest(explored))}{project_rows(explored.get('projects') or [])}"
+            f"{decisions}"
+            f"<h2>历次版本（新到旧）</h2>{''.join(versions)}</section>")
+
+
 def pull_requests(view: Json) -> str:
     rows = []
     for pr in view.get("pull_requests") or []:
@@ -497,6 +586,42 @@ def pr_text(pr: Json) -> str:
     else:
         label = esc(label)
     return f"{label} {pill(pr.get('status'))}"
+
+
+PROJECT_STATUS = {"draft": "草稿", "active": "进行中", "stopped": "已停", "transferring": "移交中",
+                  "completed": "已完成", "terminated": "已终止"}
+
+
+def origin_line(view: Json) -> str:
+    """Where a launched project came from: its exploratory WI, stone and map version."""
+    origin = view.get("origin")
+    if not origin:
+        return ""
+    return (f"<h2>发起来源</h2><p>发起自 {esc(origin.get('work_item_id'))} 的石头 "
+            f"{esc(origin.get('stone'))}（第 {esc(origin.get('version'))} 版） · "
+            f"{page_link(origin.get('work_item_id'))}</p>")
+
+
+def project_rows(rows: list[Json]) -> str:
+    """Projects launched from the goal map, as each one's own journal records them (read-time
+    overlay). The page is one shared file whoever publishes it, so it shows only each project's
+    stone, link, state, end time and write-back; its summary and the reason it ended stay on
+    the project's own page."""
+    if not rows:
+        return ""
+    cells = []
+    for row in rows:
+        outcome = row.get("outcome")
+        cells.append([
+            f"<code>{esc(row.get('stone'))}</code>（第 {esc(row.get('version'))} 版）",
+            page_link(row.get("id")),
+            esc(PROJECT_STATUS.get(str(row.get("status")), str(row.get("status"))))
+            + (" · 待写回" if row.get("pending") else ""),
+            "—" if outcome is None else esc(local_time(str(outcome.get("at")))),
+        ])
+    return ("<h2>发起的项目</h2>" + table(["石头", "项目", "状态", "结束时间"], cells)
+            + '<p class="meta">状态读自各项目自己的账本，简介与结局详情见各项目页；项目结束后，由持有本 WI 的会话'
+              "写一版摸索图、定石头状态来结清。</p>")
 
 
 def child_items(view: Json) -> str:
@@ -564,7 +689,11 @@ def render(response: Json, *, as_of: str, baseline: Json | None) -> tuple[str, J
     light = view["profile"] == "lightweight"
     tabs = [("over", "概览")]
     panes = [overview(response, delta, baseline)]
-    if not light:
+    if view["profile"] == "exploratory":
+        # Exploratory work has no plan graph; its goal map takes that place.
+        tabs.append(("map", "摸索图"))
+        panes.append(goal_map(view))
+    elif not light:
         tabs.append(("work", "计划节点"))
         panes.append(workstreams(view, state))
     tabs.append(("pr", "PR"))

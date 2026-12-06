@@ -20,91 +20,101 @@ extension View {
     }
 }
 
-/// Five original joint-query groups, not a second aggregation. No nested scroller
-/// or floating header: labels and rows move together with the main popover.
+/// One line per Agent with its output and amount for the period, ordered by the card's headers.
+/// Labels and rows scroll with the popover. Each line opens the Agent's rows in the full window.
 struct CostCompactPreview: View {
     let rows: [CostQueryGroup]
     @Bindable var browser: CostBrowserState
     var onOpenDetails: (() -> Void)?
     private var available: [CostTableColumn] { CostTableColumn.available(in: rows) }
+    /// The full table's rows under its current filters: what "查看全部 N 行" counts.
     private var filtered: [CostQueryGroup] { browser.selection.limited(to: available).rows(rows) }
-    private let columns: [CostTableColumn] = [.agent, .wi, .outcome, .amount]
-    private func width(_ column: CostTableColumn) -> CGFloat? {
-        switch column { case .agent: return 68; case .outcome: return 52; case .amount: return 72; default: return nil }
+    /// The card's columns; 租户 only when the publication carries the tenant dimension.
+    private var columns: [CostTableColumn] { (showsTenant ? [.tenant] : []) + [.agent, .outcome, .amount] }
+    /// The shared sort of card and full window, on a column the card shows; otherwise 金额 descending.
+    private var sort: CostTableSelection { browser.selection.limited(to: columns) }
+    private static let tenantWidth: CGFloat = 64, outputWidth: CGFloat = 128, amountWidth: CGFloat = 72
+    /// The 租户 column, as in the full table: only when the publication carries the tenant dimension.
+    private var showsTenant: Bool { available.contains(.tenant) }
+
+    /// Opens the full window showing only this Agent's rows.
+    private func open(_ agent: CostAgentSummary) {
+        browser.filter(to: agent)
+        onOpenDetails?()
     }
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if browser.filtersVisible {
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 6) {
-                    ForEach(available) { column in
-                        HStack(spacing: 4) {
-                            Text(column.title).font(.caption2).frame(width: 44, alignment: .leading)
-                            TextField(column == .amount ? ">=1 / 未计价" : "筛选", text: Binding(
-                                get: { browser.selection.filters[column] ?? "" },
-                                set: { browser.selection.filters[column] = $0 }
-                            )).textFieldStyle(.roundedBorder).font(.caption)
-                                .accessibilityLabel("筛选 " + column.title)
-                        }
-                    }
-                }.padding(.bottom, 8)
-            }
+
+    private func line(_ agent: CostAgentSummary) -> some View {
+        let tenant: String = showsTenant ? (agent.tenantText ?? "") + " · " : ""
+        let label: String = tenant + agent.name + "：" + agent.outputText + "，" + agent.amountText + agent.completenessSuffix
+        return Button { open(agent) } label: {
             HStack(spacing: 8) {
-                ForEach(columns) { column in
-                    Button {
-                        if browser.selection.sortColumn == column { browser.selection.ascending.toggle() }
-                        else { browser.selection.sortColumn = column; browser.selection.ascending = column != .amount && column != .outcome }
-                    } label: {
-                        Text(column.title + (browser.selection.sortColumn == column ? (browser.selection.ascending ? " ↑" : " ↓") : ""))
-                            .frame(maxWidth: .infinity, alignment: [.outcome,.amount].contains(column) ? .trailing : .leading)
-                    }.buttonStyle(.plain).frame(width: width(column))
-                }
+                if showsTenant { Text(agent.tenantText ?? "").frame(width: Self.tenantWidth, alignment: .leading) }
+                Text(agent.name).frame(maxWidth: .infinity, alignment: .leading)
+                Text(agent.outputText).frame(width: Self.outputWidth, alignment: .trailing)
+                Text(agent.amountText)
+                    .foregroundStyle(agent.amountNeedsAttention ? Color.orange : Color.primary)
+                    .frame(width: Self.amountWidth, alignment: .trailing)
+            }.lineLimit(1).truncationMode(.middle).monospacedDigit()
+                .padding(.horizontal, 6).padding(.vertical, 9).contentShape(Rectangle())
+        }.buttonStyle(.plain)
+            .disabled(onOpenDetails == nil)
+            .help("打开 \(agent.name) 的完整明细" + agent.completenessSuffix)
+            .accessibilityLabel(label)
+    }
+
+    @ViewBuilder private func agentRow(_ agent: CostAgentSummary) -> some View {
+        line(agent).font(.system(size: 11)).foregroundStyle(.primary)
+            .browserAnchor("cost-agent-row-" + agent.id)
+        Divider().opacity(0.4)
+    }
+
+    /// A fixed column's width; the Agent column takes the rest.
+    private func width(_ column: CostTableColumn) -> CGFloat? {
+        switch column { case .tenant: Self.tenantWidth; case .outcome: Self.outputWidth; case .amount: Self.amountWidth; default: nil }
+    }
+
+    /// A clickable column header: sorts by its column, a second click flips the direction.
+    private func header(_ column: CostTableColumn) -> some View {
+        let sorted = sort.sortColumn == column
+        let alignment: Alignment = column == .outcome || column == .amount ? .trailing : .leading
+        return Button {
+            // From the order the card shows: a full-window sort on a column the card lacks reads as 金额 ↓.
+            var next = sort; next.sort(by: column)
+            browser.selection.sortColumn = next.sortColumn; browser.selection.ascending = next.ascending
+        } label: {
+            Text(column.title + (sorted ? (sort.ascending ? " ↑" : " ↓") : ""))
+                .frame(maxWidth: .infinity, alignment: alignment).contentShape(Rectangle())
+        }.buttonStyle(.plain).frame(width: width(column))
+            .help("按" + column.title + "排序")
+    }
+
+    /// Show every Agent in the current sort order.
+    var body: some View {
+        let sort = self.sort
+        return table(CostAgentSummary.summaries(CostQueryGroup.workItemRows(rows), by: sort.sortColumn, ascending: sort.ascending))
+    }
+
+    private func table(_ agents: [CostAgentSummary]) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                ForEach(columns) { column in header(column) }
             }.font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
                 .padding(.horizontal, 6).padding(.vertical, 8).browserAnchor("cost-preview-header")
             Divider()
-            ForEach(Array(filtered.prefix(5))) { row in
-                Button { browser.select(row) } label: {
-                    HStack(alignment: .center, spacing: 8) {
-                        ForEach(columns) { column in
-                            Group {
-                                if column == .agent {
-                                    HStack(spacing: 3) {
-                                        Image(systemName: browser.selectedRowID == row.id ? "chevron.down" : "chevron.right").font(.system(size: 8))
-                                        VStack(alignment: .leading, spacing: 1) {
-                                            Text(column.text(row))
-                                            if available.contains(.tenant) {
-                                                Text(row.tenantText).font(.system(size: 9)).foregroundStyle(.secondary)
-                                            }
-                                        }
-                                    }.frame(maxWidth: .infinity, alignment: .leading)
-                                } else {
-                                    Text(column.text(row))
-                                        .foregroundStyle(column == .amount && row.cost.hasAnomaly ? Color.orange : Color.primary)
-                                        .frame(maxWidth: .infinity, alignment: [.outcome,.amount].contains(column) ? .trailing : .leading)
-                                }
-                            }.frame(width: width(column)).lineLimit(1).truncationMode(.middle)
-                                .monospacedDigit().help(column.text(row))
-                        }
-                    }.font(.system(size: 11)).foregroundStyle(.primary)
-                        .padding(.horizontal, 6).padding(.vertical, 10)
-                        .background(browser.selectedRowID == row.id ? Color.accentColor.opacity(0.12) : Color.clear)
-                        .contentShape(Rectangle())
-                }.buttonStyle(.plain).accessibilityLabel("展开 " + CostTableColumn.agent.text(row) + " · " + CostTableColumn.wi.text(row))
-                    .browserAnchor("cost-preview-row-" + row.id)
-                Divider().opacity(0.4)
-            }
-            if filtered.isEmpty {
-                Text(browser.selection.isFiltered ? "没有匹配项，清除筛选可查看全部" : "本期暂无已记录成果或用量")
+            ForEach(agents) { agent in agentRow(agent) }
+            if agents.isEmpty {
+                Text("本期暂无已记录成果或用量")
                     .font(.caption).foregroundStyle(.secondary).padding(.vertical, 12)
             }
             HStack(spacing: 8) {
-                Text("显示 \(min(filtered.count,5)) / \(filtered.count) 行")
+                Button("查看全部 \(filtered.count) 行" + (browser.selection.isFiltered ? "（已筛选）" : "") + " ↗") { onOpenDetails?() }
+                    .buttonStyle(.plain).foregroundStyle(.tint)
+                    .disabled(onOpenDetails == nil).help("打开可调整大小的完整明细窗口")
                 if browser.selection.isFiltered {
-                    Button("清除筛选") { browser.selection.filters.removeAll() }.buttonStyle(.plain)
+                    Button("清除筛选") { browser.selection.clearFilters() }.buttonStyle(.plain)
                 }
                 Spacer(minLength: 4)
-                Button("查看全部 ↗") { onOpenDetails?() }.buttonStyle(.plain).foregroundStyle(.tint)
-                    .disabled(onOpenDetails == nil).accessibilityLabel("打开可调整大小的完整明细窗口")
-            }.font(.caption2).foregroundStyle(.secondary).padding(.top, 9)
+            }.font(.caption2).foregroundStyle(.secondary).padding(.top, 9).browserAnchor("cost-preview-open-details")
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .browserAnchor("cost-compact-preview")
@@ -123,10 +133,7 @@ struct CostDetailsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("产出与成本").font(.title3.weight(.semibold))
-                    Text(activity?.populationScopeText ?? "已登记活动").font(.caption2).foregroundStyle(.secondary)
-                }
+                Text("产出与成本").font(.title3.weight(.semibold))
                 Picker("统计期间", selection: $browser.period) {
                     ForEach(CostPeriod.allCases) { Text($0.title).tag($0) }
                 }.pickerStyle(.segmented).labelsHidden().frame(width: 160)
@@ -147,23 +154,22 @@ struct CostDetailsView: View {
             }
             if let activity {
                 HStack {
-                    Text("\(activity.query.fromDate) — \(activity.query.toDate)（结束日不含）")
+                    Text(activity.periodText)
                     Spacer()
                     if document?.collectionBacklog != nil {
-                        Text("未收齐 · 已收部分 \(StatsFormat.usdDecimal(activity.adjustedTotalAmount))")
+                        Text(activity.totalLine(collectionBacklog: document?.collectionBacklog))
                             .fontWeight(.semibold).foregroundStyle(.orange)
                     } else {
-                        Text(activity.summary.cost.machineCashUsd != nil || activity.totalCostAmount == nil
-                            ? "标准成本 \(StatsFormat.usdDecimal(activity.summary.cost.amount))"
-                            : activity.summary.cost.hasAnomaly
-                            ? "已计价部分 \(StatsFormat.usdDecimal(activity.totalCostAmount)) · 完整成本未知"
-                            : "标准成本 \(StatsFormat.usdDecimal(activity.totalCostAmount)) · 完整性未证明")
+                        Text(activity.totalLine(collectionBacklog: nil))
                     }
                     if let note = activity.adjustmentNote {
                         Text("合计 \(StatsFormat.usdDecimal(activity.adjustedTotalAmount)) · \(note)")
                     }
-                    Text("筛选不改变统计范围")
                 }.font(.caption).foregroundStyle(.secondary)
+                if let filters = browser.selection.filterText {
+                    Text("筛选：" + filters + "；上方合计不随筛选改变").font(.caption).foregroundStyle(.secondary)
+                        .browserAnchor("cost-full-filters")
+                }
                 CostActivityTable(rows: activity.presentationRows,
                     scope: "\(browser.period.rawValue)|\(activity.query.fromDate)|\(activity.query.toDate)",
                     preferences: preferences, showFilters: browser.filtersVisible, selectedRowID: browser.selectedRowID,
@@ -176,6 +182,14 @@ struct CostDetailsView: View {
                     ScrollView {
                         CostRecordDetail(row: selected, view: activity, onClose: { browser.selectedRowID = nil })
                     }.frame(height: 190).clipped().browserAnchor("cost-full-detail")
+                }
+                if let document {
+                    DisclosureGroup("统计详情") {
+                        ScrollView {
+                            CostStatisticsDetail(document: document, view: activity, refresh: store.costRefresh,
+                                                 now: store.presentationTime).padding(.vertical, 4)
+                        }.frame(maxHeight: 240)
+                    }.font(.caption).browserAnchor("cost-full-statistics")
                 }
                 Text("发布于 " + StatsFormat.clockBeijing(document?.generatedAt) + "（北京） · 与菜单栏使用同一份数据")
                     .font(.caption2).foregroundStyle(.secondary)

@@ -6,11 +6,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import stat
 import time
@@ -24,14 +25,17 @@ PATH_FIELD = "__path__"       # 行的来源文件不是当前文件时由抽取
 CHUNK_BYTES = 8 * 1024 * 1024
 # 10 月及以前不迁移（合同前提 P2）：最后修改早于 11-01（Asia/Shanghai）的文件不会含 11 月事件。
 SINCE = "2026-11-01T00:00:00+08:00"
-KINDS = ("cc", "codex", "pi", "relay_host")
+KINDS = ("cc", "codex", "pi", "relay_host", "wi_evidence")
+# agy 的对话目录：<账户主目录>/.gemini/antigravity-cli/brain/<对话号>/（内核 agy 来源的 session_root 同此）
+AGY_BRAIN = Path(".gemini/antigravity-cli/brain")
+AGY_CONVERSATION = re.compile(r"[A-Za-z0-9-]{1,128}")
 
 
 @dataclass
 class FileContext:
     node: str
     path: Path
-    runtime: str                      # cc | codex | pi | host
+    runtime: str                      # cc | codex | pi | host | wi_evidence
     source: Mapping[str, Any] = field(default_factory=dict)
     shared: dict[str, Any] = field(default_factory=dict)   # 本轮共享索引（人类输入渠道、Codex 父线程）
     diagnostics: dict[str, int] = field(default_factory=dict)
@@ -81,14 +85,30 @@ def cron_jobs_path(env: Mapping[str, str] | None = None) -> Path | None:
 
 
 def load_registry(registry: str | Path | Mapping[str, Any] | None) -> Mapping[str, Any]:
+    """读来源登记。从文件读时补上同目录下的 WI 切换点记录目录 `wi-evidence/`（`wi_evidence` 来源）：
+    登记文件 ~/.local/state/pulse/compute-cost/sources.json 与写入方的目录
+    （pulse_compute_cost.wi_evidence.default_root）同在一处；旧采集器只认既有来源种类，所以不写进
+    sources.json。登记里已有 `wi_evidence` 来源时以登记为准。读的是本账户自己的登记时，再补上本账户的
+    agy 对话目录（`agy` 来源，见 agy_session_rows），已登记 `agy` 来源的以登记为准。直接传入的登记原样使用。"""
     if registry is None:
         registry = store.home() / ".local/state/pulse/compute-cost/sources.json"
     if isinstance(registry, Mapping):
         return registry
-    return json.loads(Path(registry).read_bytes())
+    document = json.loads(Path(registry).read_bytes())
+    sources = document.get("sources") if isinstance(document, Mapping) else None
+    if isinstance(sources, list) and not any(isinstance(s, Mapping) and s.get("kind") == "wi_evidence"
+                                             for s in sources):
+        sources = sources + [{"id": "wi-evidence", "kind": "wi_evidence",
+                              "path": str(Path(registry).parent / "wi-evidence")}]
+    if isinstance(sources, list) and not any(isinstance(s, Mapping) and s.get("kind") == "agy" for s in sources) \
+            and Path(registry) == store.home() / ".local/state/pulse/compute-cost/sources.json":
+        # 本账户自己的登记：补上本账户的 agy 对话目录（只读目录名，见 agy_session_rows）
+        sources = sources + [{"id": "agy-brain", "kind": "agy", "path": str(store.home() / AGY_BRAIN)}]
+    return {**document, "sources": sources} if isinstance(sources, list) else document
 
 
 JSONL = (".jsonl", ".jsonl.zst")
+EVIDENCE_FILE = re.compile(r"[0-9]{4}-[0-9]{2}\.jsonl")    # wi-evidence/<YYYY-MM>.jsonl
 
 
 def compressed(path: Path) -> bool:
@@ -160,6 +180,8 @@ def enumerate_sources(registry: Mapping[str, Any]) -> list[tuple[str, Path, Mapp
             files = [p for r in roots for p in _walk(r, lambda _r, p: p.name.startswith("rollout-"))]
         elif kind == "pi":
             files = _pi_paths(source)
+        elif kind == "wi_evidence":
+            files = [p for r in roots for p in _walk(r, lambda r, p: p.parent == r and EVIDENCE_FILE.fullmatch(p.name))]
         else:
             files = [p for r in roots for p in _walk(r, lambda r, p: p.parent == r and not compressed(p))]
         runtime = "host" if kind == "relay_host" else kind
@@ -176,14 +198,64 @@ def enumerate_sources(registry: Mapping[str, Any]) -> list[tuple[str, Path, Mapp
     return sorted(result.values(), key=lambda item: str(item[1]))
 
 
+def _encodable(value: Any) -> bool:
+    """能存进库的字符串：JSON 里的孤立代理项（\\ud800）编不成 UTF-8，写库时会让整批失败。"""
+    if not isinstance(value, str):
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def workspace_rows(registry: Mapping[str, Any], node: str) -> list[tuple[str, dict[str, Any]]]:
     chosen: dict[str, str] = {}
     for source in registry.get("sources", []):
         for actor in source.get("workspace_actors") or []:
             root, agent = actor.get("workspace_root"), actor.get("agent")
-            if isinstance(root, str) and isinstance(agent, str) and actor.get("node", node) == node:
+            if _encodable(root) and _encodable(agent) and actor.get("node", node) == node:
                 chosen[root] = min(agent, chosen.get(root, agent))
     return [("workspaces", {"node": node, "workspace_root": r, "agent": a}) for r, a in sorted(chosen.items())]
+
+
+def agy_session_rows(registry: Mapping[str, Any], node: str,
+                     diagnostics: dict[str, int] | None = None) -> list[tuple[str, dict[str, Any]]]:
+    """agy 会话只有 Relay Host 的用量记录，里面的会话只有哈希引用；内核却以 agy 的对话号认会话（对话目录名，
+    Relay 起 agy 时用 --conversation 续接并写会话来源证明）。登记的 agy 来源（对话目录的根）下每个对话目录
+    记一行原生会话号，供 holder_claims 接上该会话对内核的写入。只读目录名，不读转写；链接不跟随。
+
+    读不了的根或条目（无权限、扫描中被删等 OSError）记诊断 agy_sessions_unreadable 后跳过，不中断本轮其他来源；
+    原生会话号只增不撤，漏掉的下一轮读到再补。"""
+    from pulse_compute_cost.receipts import reference
+    notes = diagnostics if diagnostics is not None else {}
+
+    def gap() -> None:
+        notes["agy_sessions_unreadable"] = notes.get("agy_sessions_unreadable", 0) + 1
+    rows = {}
+    for source in registry.get("sources", []):
+        if source.get("kind") != "agy":
+            continue
+        for root in [Path(p) for p in ([source["path"]] if "path" in source else []) + list(source.get("paths", []))]:
+            try:
+                if root.is_symlink() or not root.is_dir():
+                    continue
+                entries = list(os.scandir(root))
+            except OSError:
+                gap()
+                continue
+            for entry in entries:
+                if not AGY_CONVERSATION.fullmatch(entry.name):
+                    continue
+                try:
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                except OSError:
+                    gap()
+                    continue
+                ref = reference("native_session", ["agy", entry.name])
+                rows[ref] = {"node": node, "runtime": "agy", "session_ref": ref, "session_id": entry.name}
+    return [("native_sessions", rows[ref]) for ref in sorted(rows)]
 
 
 def registry_node(registry: Mapping[str, Any]) -> str:
@@ -271,15 +343,18 @@ STALE = "\x00stale:"
 
 def _begin_reread(conn, key: str) -> None:
     conn.execute("BEGIN IMMEDIATE")
-    if conn.execute("SELECT 1 FROM file_rows WHERE path=? LIMIT 1", (STALE + key,)).fetchone():
-        conn.execute("DELETE FROM file_rows WHERE path=?", (key,))      # 上一次重读没读完：丢掉半截新登记
-    else:
-        conn.execute("UPDATE file_rows SET path=? WHERE path=?", (STALE + key, key))
+    for registrations in store.FILE_ROW_TABLES:
+        if conn.execute(f"SELECT 1 FROM {registrations} WHERE path=? LIMIT 1", (STALE + key,)).fetchone():
+            # 上一次重读没读完：丢掉半截新登记
+            conn.execute(f"DELETE FROM {registrations} WHERE path=?", (key,))
+        else:
+            conn.execute(f"UPDATE {registrations} SET path=? WHERE path=?", (STALE + key, key))
     conn.execute("COMMIT")
 
 
 def _has_stale(conn, key: str) -> bool:
-    return conn.execute("SELECT 1 FROM file_rows WHERE path=? LIMIT 1", (STALE + key,)).fetchone() is not None
+    return any(conn.execute(f"SELECT 1 FROM {table} WHERE path=? LIMIT 1", (STALE + key,)).fetchone()
+               for table in store.FILE_ROW_TABLES)
 
 
 def _recover_reread(conn, key: str) -> int:
@@ -291,16 +366,18 @@ def _recover_reread(conn, key: str) -> int:
 
 def _finish_reread(conn, writer, key: str) -> int:
     """在调用方的事务里完成重读：撤销旧登记里不再产生的行，与文件尾游标同一事务提交。"""
-    stale = conn.execute("SELECT table_name, row_key FROM file_rows WHERE path=? AND NOT EXISTS("
-                         "SELECT 1 FROM file_rows n WHERE n.path=? AND n.table_name=file_rows.table_name"
-                         " AND n.row_key=file_rows.row_key)", (STALE + key, key)).fetchall()
-    conn.execute("DELETE FROM file_rows WHERE path=?", (STALE + key,))
     retracted = 0
-    for table, row_key in stale:
-        if conn.execute("SELECT 1 FROM file_rows WHERE table_name=? AND row_key=? AND substr(path, 1, 1) <> ?"
-                        " LIMIT 1", (table, row_key, STALE[0])).fetchone():
-            continue                                                    # 别的文件仍产生这一行
-        retracted += writer.retract(table, json.loads(row_key))
+    for registrations in store.FILE_ROW_TABLES:
+        stale = conn.execute(
+            f"SELECT table_name, row_key FROM {registrations} s WHERE path=? AND NOT EXISTS("
+            f"SELECT 1 FROM {registrations} n WHERE n.path=? AND n.table_name=s.table_name"
+            " AND n.row_key=s.row_key)", (STALE + key, key)).fetchall()
+        conn.execute(f"DELETE FROM {registrations} WHERE path=?", (STALE + key,))
+        for table, row_key in stale:
+            if conn.execute(f"SELECT 1 FROM {registrations} WHERE table_name=? AND row_key=?"
+                            " AND substr(path, 1, 1) <> ? LIMIT 1", (table, row_key, STALE[0])).fetchone():
+                continue  # 别的文件仍产生这一行
+            retracted += writer.retract(table, json.loads(row_key))
     return retracted
 
 
@@ -315,7 +392,7 @@ def sweep_orphans(conn) -> int:
             for row in conn.execute(f"SELECT {', '.join(store.KEYS[table])} FROM {table}").fetchall():
                 values = list(row)
                 key = store.row_key(table, dict(zip(store.KEYS[table], values)))
-                if not conn.execute("SELECT 1 FROM file_rows WHERE table_name=? AND row_key=? LIMIT 1",
+                if not conn.execute(f"SELECT 1 FROM {store.file_row_table(table)} WHERE table_name=? AND row_key=? LIMIT 1",
                                     (table, key)).fetchone():
                     retracted += writer.retract(table, values)
         conn.execute("UPDATE meta SET value='done' WHERE key='orphan_sweep'")
@@ -337,11 +414,15 @@ def _commit(conn, ctx: FileContext, extractor, lines: list[bytes], st, offset: i
                 # 抽取器要求撤销的行（迟到计数使后继增量重算）：删行记墓碑，并去掉它的来源登记
                 table = table[len(RETRACT):]
                 changed += writer.retract(table, [row.get(c, store.DEFAULTS.get(c)) for c in store.KEYS[table]])
-                conn.execute("DELETE FROM file_rows WHERE table_name=? AND row_key=?", (table, store.row_key(table, row)))
+                conn.execute(f"DELETE FROM {store.file_row_table(table)} WHERE table_name=? AND row_key=?",
+                             (table, store.row_key(table, row)))
                 continue
+            if table == "wi_claims":
+                row = {**row, "parser_version": version}
             changed += writer.put(table, row)
             if table in store.RETRACTABLE:
-                conn.execute("INSERT OR IGNORE INTO file_rows(path, table_name, row_key) VALUES(?,?,?)",
+                conn.execute(f"INSERT OR IGNORE INTO {store.file_row_table(table)}"
+                             "(path, table_name, row_key) VALUES(?,?,?)",
                              (row.get(PATH_FIELD) or str(ctx.path), table, store.row_key(table, row)))
         if hasattr(extractor, "flush"):
             extractor.flush(conn)
@@ -376,8 +457,81 @@ def _pending_bytes(conn, path: Path, version: int | None = None) -> int:
     return st.st_size - row["offset"]
 
 
-def run(node_db, registry, *, deadline_seconds: float = 90, since: str | None = SINCE) -> dict[str, Any]:
-    """一轮追尾。返回 rows_changed、backlog_bytes、backlog_files，另附 files_seen、files_read、diagnostics。"""
+# 切换点记录写下后，会话记录要等下一轮追尾才进 wi_claims：更晚的记录本轮不对账。
+EVIDENCE_SETTLE_SECONDS = 600
+POINTER_FIELDS = ("schema", "runtime", "session_id", "call_id", "wi", "declared_at")
+
+
+def evidence_reconciliation(conn, node: str, root, *, now: float | None = None) -> dict[str, int]:
+    """对账（只记录，不阻断）：本节点 CC 声明的切换点记录（wi_evidence，本月与上月）与会话指针，不一致的条数。
+
+    - 每条已落定的声明记录按 call_id 核 wi_claims：没有同号主张，或成败、WI、子代理号对不上，记一条。
+    - 每个会话（session_id 为 UUID）按声明时刻取最新一次已落定的 ok 主线声明：指针须存在，schema、运行时、
+      会话都对，且 call_id、WI 与声明时刻同属它，或同属它之后（宽限期内）的某次 ok 主线声明；否则记一条。
+      指针缺失、落后、被改写都在这里显出。
+    已落定＝结束超过 EVIDENCE_SETTLE_SECONDS：之前会话记录可能还没追上，指针也可能正在切换。"""
+    from pulse_compute_cost import wi_evidence
+
+    root = Path(root)
+    now = time.time() if now is None else now
+    cutoff = datetime.fromtimestamp(now - EVIDENCE_SETTLE_SECONDS, timezone.utc)
+    this = datetime.fromtimestamp(now, timezone.utc)
+    months = {this.strftime("%Y-%m"), (this.replace(day=1) - timedelta(days=1)).strftime("%Y-%m")}
+    checked = mismatched = 0
+    # 会话 → ok 主线声明 [(声明时刻, call_id, wi, ended_at 原文, 已落定)]
+    main: dict[str, list[tuple[datetime, str, Any, str, bool]]] = {}
+
+    for month in sorted(months):
+        try:
+            lines = (root / f"{month}.jsonl").read_bytes().splitlines()
+        except FileNotFoundError:
+            continue
+        for raw in lines:
+            try:
+                row = json.loads(raw)
+                ended = datetime.fromisoformat(row["ended_at"].replace("Z", "+00:00"))
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue
+            if row.get("runtime") != "cc" or row.get("tool") != "declare" or not isinstance(row.get("call_id"), str) \
+                    or not row["call_id"]:
+                continue
+            settled = ended <= cutoff
+            if row.get("ok") is True and row.get("agent_id") == "" and isinstance(row.get("session_id"), str):
+                wi = row.get("wi") if isinstance(row.get("wi"), str) else None
+                main.setdefault(row["session_id"], []).append((ended, row["call_id"], wi, row["ended_at"], settled))
+            if not settled:
+                continue
+            checked += 1
+            found = conn.execute("SELECT status, wi, agent_id FROM wi_claims WHERE node=? AND runtime='cc' AND claim_id=?",
+                                 (node, row["call_id"])).fetchone()
+            want = "accepted" if row.get("ok") is True else "rejected"
+            if found is None or found[0] != want or found[2] != row.get("agent_id") \
+                    or (want == "accepted" and found[1] != store.claim_wi(row.get("wi"))):
+                mismatched += 1
+    for session, calls in sorted(main.items()):
+        path = wi_evidence.current_path(root, "cc", session)
+        latest = max((call[0] for call in calls if call[4]), default=None)
+        if path is None or latest is None:
+            continue
+        checked += 1
+        try:
+            pointer = json.loads(path.read_bytes())
+        except (OSError, ValueError):
+            pointer = None
+        current = {(call, wi, at) for ended, call, wi, at, _ in calls if ended >= latest}
+        # 字段全须是字符串：类型坏的指针只记该会话一条，不让整轮对账抛错。
+        if not isinstance(pointer, dict) or not all(isinstance(pointer.get(key), str) for key in POINTER_FIELDS) \
+                or pointer.get("schema") != wi_evidence.CURRENT_SCHEMA \
+                or pointer.get("runtime") != "cc" or pointer.get("session_id") != session \
+                or (pointer.get("call_id"), pointer.get("wi"), pointer.get("declared_at")) not in current:
+            mismatched += 1
+    return {"wi_evidence_checked": checked, "wi_evidence_mismatched": mismatched}
+
+
+def run(node_db, registry, *, deadline_seconds: float = 90, since: str | None = SINCE,
+        evidence_root=None) -> dict[str, Any]:
+    """一轮追尾。返回 rows_changed、backlog_bytes、backlog_files，另附 files_seen、files_read、diagnostics；
+    给了 evidence_root（wi_evidence 的根目录）时另附 evidence_reconciliation 的两项计数。"""
     started = time.monotonic()
     deadline = started + deadline_seconds if deadline_seconds is not None else float("inf")
     registry = load_registry(registry)
@@ -387,7 +541,9 @@ def run(node_db, registry, *, deadline_seconds: float = 90, since: str | None = 
         conn = store.connect(node_db, node=node)
         node = store.meta(conn, "node") or node
         try:
-            changed = sum(store.write_rows(conn, workspace_rows(registry, node)).values())
+            diagnostics: dict[str, int] = {}
+            changed = sum(store.write_rows(conn, workspace_rows(registry, node)
+                                           + agy_session_rows(registry, node, diagnostics)).values())
             files = enumerate_sources(registry)
             if floor is not None:
                 # 启动记录不受下限约束：累计计数的基线可能在 10 月的文件里
@@ -397,7 +553,6 @@ def run(node_db, registry, *, deadline_seconds: float = 90, since: str | None = 
             # Codex 子代理线程上溯根线程要按会话号找父文件；用全部登记的 Codex 文件（不受时间下限约束）
             shared: dict[str, Any] = {"codex_files": [p for r, p, _ in enumerate_sources(registry) if r == "codex"],
                                       "cron_jobs_path": cron_jobs_path()}
-            diagnostics: dict[str, int] = {}
             backlog_bytes = backlog_files = files_read = 0
             for runtime, path, source in files:
                 if files_read and time.monotonic() > deadline:   # 每轮至少推进一个文件
@@ -412,6 +567,12 @@ def run(node_db, registry, *, deadline_seconds: float = 90, since: str | None = 
                     backlog_files += 1
             if backlog_bytes == 0:
                 changed += sweep_orphans(conn)
+            reconciled: dict[str, int] = {}
+            if evidence_root is not None:
+                try:
+                    reconciled = evidence_reconciliation(conn, node, evidence_root)
+                except Exception:
+                    diagnostics["wi_evidence_reconciliation_failed"] = 1
             conn.execute("BEGIN IMMEDIATE")
             for key, value in (("backlog_bytes", backlog_bytes), ("backlog_files", backlog_files)):
                 conn.execute("INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -420,7 +581,7 @@ def run(node_db, registry, *, deadline_seconds: float = 90, since: str | None = 
         finally:
             conn.close()
     return {"rows_changed": changed, "backlog_bytes": backlog_bytes, "backlog_files": backlog_files,
-            "files_seen": len(files), "files_read": files_read, "diagnostics": diagnostics,
+            "files_seen": len(files), "files_read": files_read, "diagnostics": diagnostics, **reconciled,
             "seconds": round(time.monotonic() - started, 3)}
 
 

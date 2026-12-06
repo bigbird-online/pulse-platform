@@ -2,14 +2,14 @@
 
 from dataclasses import replace
 import json
-from pathlib import Path
+
+import pytest
 import subprocess
 import sys
 
-import pytest
-
 from harness_rewrite import Command, Query, SourceInput
 from harness_rewrite.model import digest
+from tests_rewrite.released_kernels import released_kernel
 from tests_rewrite.test_default_affiliation import DEFAULT_POLICY, create, publish_policy, state
 from tests_rewrite.test_production_ledger import Rig, git
 from tests_rewrite.test_workflow import DEFINITION
@@ -174,16 +174,7 @@ def moves(rig, wi, previous, start):
 
 def test_the_released_reader_refuses_revision_events(tmp_path):
     """The kernel on main before revisions, not a patched function, reads the events."""
-    root = Path(__file__).resolve().parents[2]
-    old = tmp_path / "released"
-    old.mkdir()
-    try:
-        base = "ce8ed39a41e71217de13832a845504ec4a768742"
-        archive = subprocess.run(["git", "-C", str(root), "archive", base, "agent-harness/harness_rewrite"],
-                                 check=True, capture_output=True).stdout
-    except (OSError, subprocess.CalledProcessError):
-        pytest.skip("released kernel source unavailable")
-    subprocess.run(["tar", "-x", "-C", str(old)], input=archive, check=True)
+    old = released_kernel("ce8ed39a41e71217de13832a845504ec4a768742", tmp_path / "released")
     (tmp_path / "rig").mkdir()
     rig = Rig(tmp_path / "rig")
     publish_policy(rig, POLICY)
@@ -194,7 +185,7 @@ def test_the_released_reader_refuses_revision_events(tmp_path):
               "from harness_rewrite.domain import reduce; from harness_rewrite.model import Rejected\n"
               "try:\n reduce(None, json.load(sys.stdin)); print('read')\n"
               "except Rejected as exc: print(exc.code)")
-    result = subprocess.run([sys.executable, "-I", "-c", script, str(old / "agent-harness")],
+    result = subprocess.run([sys.executable, "-I", "-c", script, str(old)],
                             input=json.dumps(events), capture_output=True, text=True, check=True)
     assert result.stdout.strip() == "journal_reader_upgrade_required"
 
@@ -279,3 +270,70 @@ def test_a_refused_affiliation_names_its_cause():
 
     assert affiliation.evaluate({"work_item_id": "wi_x"}, policy, None)["detail"]["code"] == (
         "malformed_record_or_policy")
+
+
+def test_an_unregistered_choice_is_refused_with_every_registered_choice(tmp_path):
+    rig = Rig(tmp_path)
+    # A choice only the published policy holds: the list follows the policy.
+    publish_policy(rig, {**POLICY, "registered_operating_area_refs": [
+        *POLICY["registered_operating_area_refs"], "OA-FRESH-ONLY-IN-POLICY"]})
+    wi = create(rig)
+    wrong = {"type": "operating_area", "ref": "OA-PULSE", "work_class": "ops",
+             "reason": "Human picked the operations class"}
+    rig.context = replace(rig.context, source=SourceInput(
+        "native-confirmation", "native_human", b"Confirmed", "record_affiliation",
+        digest({"intent": "record_affiliation", "work_item_id": wi, "input": wrong})))
+    for intent in ("record_affiliation", "revise_affiliation"):
+        refused = rig.kernel.execute(Command("wrong-" + intent, intent, wrong, wi), "native")
+        assert refused["status"] == "rejected" and refused["error"]["code"] == "invalid_input"
+        reason = refused["error"]["reason"]
+        assert "type operating_area, ref OA-PULSE, work_class ops" in reason
+        for value in ("current_result", "CR-ONE", "CR-TWO", "operating_area", "OA-PULSE",
+                      "improvement", "operations", "portfolio_default", "PORTFOLIO-DEFAULT",
+                      "OA-FRESH-ONLY-IN-POLICY"):
+            assert value in reason, (value, reason)
+    assert revised_events(rig, wi) == []
+
+
+@pytest.mark.parametrize("field,value", [
+    ("required_result_refs", 1), ("registered_operating_area_refs", "OA-PULSE"),
+    ("registered_operating_area_work_classes", [1]), ("default_portfolio_ref", 7),
+    # An explicit null is not an omitted default.
+    ("default_portfolio_ref", None),
+    # The policy root itself is not a mapping, an explicit null file included.
+    ("policy", ["OA-PULSE"]), ("policy", None)])
+def test_a_malformed_choice_list_is_refused_naming_the_field(tmp_path, field, value):
+    rig = Rig(tmp_path)
+    publish_policy(rig, POLICY)
+    wi = create(rig)
+    publish_policy(rig, value if field == "policy" else {**POLICY, field: value})
+    wrong = {"type": "operating_area", "ref": "OA-PULSE", "work_class": "ops",
+             "reason": "Human picked the operations class"}
+    rig.context = replace(rig.context, source=SourceInput(
+        "native-confirmation", "native_human", b"Confirmed", "record_affiliation",
+        digest({"intent": "record_affiliation", "work_item_id": wi, "input": wrong})))
+    for intent in ("record_affiliation", "revise_affiliation"):
+        refused = rig.kernel.execute(Command("bad-" + intent, intent, wrong, wi), "native")
+        assert refused["status"] == "rejected" and refused["error"]["code"] == "policy_invalid"
+        assert f"The platform policy field {field} is malformed" in refused["error"]["reason"]
+        # The read added to the refusal uses the same check: unavailable, no crash.
+        found = refused["result"]["current_observation"]["affiliation"]
+        assert (found["state"], found["detail"]["code"]) == ("unavailable", "policy_invalid")
+
+
+def test_a_missing_policy_file_stays_unavailable(tmp_path):
+    rig = Rig(tmp_path)
+    publish_policy(rig, POLICY)
+    wi = create(rig)
+    git(rig.a, "pull", "--ff-only")
+    git(rig.a, "rm", "-q", ".harness/platform-epoch.yaml")
+    git(rig.a, "commit", "-m", "Remove the production policy")
+    git(rig.a, "push", "origin", "main")
+    wrong = {"type": "operating_area", "ref": "OA-PULSE", "work_class": "ops",
+             "reason": "Human picked the operations class"}
+    rig.context = replace(rig.context, source=SourceInput(
+        "native-confirmation", "native_human", b"Confirmed", "record_affiliation",
+        digest({"intent": "record_affiliation", "work_item_id": wi, "input": wrong})))
+    for intent in ("record_affiliation", "revise_affiliation"):
+        refused = rig.kernel.execute(Command("gone-" + intent, intent, wrong, wi), "native")
+        assert refused["error"]["code"] == "policy_unavailable"

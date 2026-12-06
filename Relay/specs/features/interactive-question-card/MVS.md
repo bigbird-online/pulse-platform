@@ -8,7 +8,7 @@
 
 CC 在 `-p`/stream-json 模式下调用内置工具 `AskUserQuestion` 时，CC 会同步自答 `is_error: true` tool_result 并结束 turn，输出无意义的过渡文本。本功能拦截该 tool_use block，渲染为**飞书交互卡片**（可点选），用户点选后把选择以**新文字 prompt** 发回 CC（A' 方案），让 CC 在新一轮 turn 中基于用户选择继续。
 
-**为什么是 A' 而非 tool_result 回注**：CC 2.1.104 + 2.1.143 探针均证实，CC `-p` 模式下 AskUserQuestion 被调用后**同步自答** tool_result 并 `end_turn`，无外部注入窗口。stdin 回注的 tool_result 被当成新一轮 prompt，CC 已丢失原 tool_use 上下文。详见 `vultr-pulse-space/memo/decision-2026-05-23-askuserquestion-feishu.md`。
+**为什么是 A' 而非 tool_result 回注**：CC 2.1.104 + 2.1.143 探针均证实，CC `-p` 模式下 AskUserQuestion 被调用后**同步自答** tool_result 并 `end_turn`，无外部注入窗口。stdin 回注的 tool_result 被当成新一轮 prompt，CC 已丢失原 tool_use 上下文。详见 `pulse-space/memo/2026-05/decision-2026-05-23-askuserquestion-feishu.md`。
 
 ## 边界（本切片做什么 / 不做什么）
 

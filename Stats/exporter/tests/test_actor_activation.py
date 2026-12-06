@@ -121,8 +121,8 @@ class ActorActivationTests(unittest.TestCase):
         steps=workflow['jobs']['deploy']['steps']
         for variable,step_name,expected_base in (
             ('SOURCE_ARGS','Install exact App and all actually invoked Stats runtime paths',['--codex-home','/fixture with spaces/.codex']),
-            ('BUSINESS_ARGS','Verify a triggered publication and installed App restart against original queries',
-             ['--trigger','--observations','1','--timeout','2400','--publisher-revision','p'*40])):
+            ('BUSINESS_ARGS','Verify a publication made after deployment and the installed App restart against its publisher',
+             ['--trigger','--observations','1'])):
             body=next(step['run'] for step in steps if step['name']==step_name)
             selected=[];capturing=False
             for line in body.splitlines():

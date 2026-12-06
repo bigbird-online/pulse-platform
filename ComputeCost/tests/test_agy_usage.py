@@ -1,4 +1,5 @@
 """agy transcript usage: reconciled to the transcript, unknown kept unknown. Fixtures from wi666 N01."""
+from decimal import Decimal
 import json
 from pathlib import Path
 import shutil
@@ -71,7 +72,7 @@ class AgyTranscriptTest(BrainCase):
         tool = agy_usage.read_agy(self.brain / TOOL / agy_usage.TRANSCRIPT, OBSERVED)
         self.assertEqual(sum(r.payload["tokens"]["cache_read"] for r in tool), 7767)
 
-    def test_missing_token_fields_stay_unknown_and_agy_is_never_priced(self):
+    def test_missing_token_fields_stay_unknown_and_a_complete_step_is_priced(self):
         path = self.place("c-transcript_full-8f0067ec.jsonl", RESUMED)
         rows = [json.loads(line) for line in path.read_text().splitlines()]
         del rows[1]["output_tokens"]
@@ -83,17 +84,21 @@ class AgyTranscriptTest(BrainCase):
                          {"uncached_input": 9766, "cache_read": 0, "cache_write": 0, "output": None})
         self.assertEqual(second.payload["tokens"]["cache_read"], None)
         self.assertEqual(_value_cost(first, None), (None, "unknown_token_quantity"))
-        # Even a catalog price for the same model name is not agy's cost.
-        catalog = {"data": [{"id": "gemini-4-neon-high", "pricing": {"prompt": "1", "completion": "1",
-                   "input_cache_read": "1", "input_cache_write": "1"}}]}
+        # A complete step is valued at its model family's OpenRouter standard price:
+        # gemini-3.8-flash-low is google/gemini-3.8-flash, whose catalog lists no cache-write
+        # rate; the step's cache writes are a known zero, so that does not leave it unpriced.
+        catalog = {"data": [{"id": "google/gemini-3.8-flash", "pricing": {
+                   "prompt": "0.000000825", "completion": "0.000004125", "input_cache_read": "0.0000000825"}}]}
         complete = agy_usage.read_agy(self.place("c-transcript_full-g02-894ff93b.jsonl", TOOL), OBSERVED)[0]
-        self.assertEqual(_value_cost(complete, catalog), (None, agy_usage.UNPRICED_REASON))
+        self.assertEqual(complete.payload["model"], "gemini-3.8-flash-low")
+        # 9810 × 0.825e-6 + 35 × 4.125e-6
+        self.assertEqual(_value_cost(complete, catalog), (Decimal("0.008237625"), None))
         no_step = {"type": "PLANNER_RESPONSE", "model": "m"}
         path.write_text(json.dumps(no_step) + "\n")
         with self.assertRaises(ValueError):
             agy_usage.read_agy(path, OBSERVED)
 
-    def test_cache_write_is_zero_only_for_gemini(self):
+    def test_cache_write_is_inside_input_for_every_model(self):
         path = self.brain / TOOL / agy_usage.TRANSCRIPT
         path.parent.mkdir(parents=True)
         step = {"type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-11-20T10:00:05Z",
@@ -101,16 +106,19 @@ class AgyTranscriptTest(BrainCase):
         models = ["gemini-4-neon-high", "claude-opus-5-5-high", "gpt-oss-120b-medium", None]
         path.write_text("".join(json.dumps({**step, "step_index": n, **({"model": m} if m else {})}) + "\n"
                                 for n, m in enumerate(models)))
-        gemini, claude, gpt, unknown = agy_usage.read_agy(path, OBSERVED)
-        # ACP reports Gemini's cachedWriteTokens as 0; the CLI reports no class at all.
-        self.assertEqual(gemini.payload["tokens"],
-                         {"uncached_input": 10, "cache_read": 4, "cache_write": 0, "output": 2})
-        for row in (claude, gpt, unknown):
-            self.assertIsNone(row.payload["tokens"]["cache_write"])
-            self.assertEqual(row.payload["tokens"]["uncached_input"], 10)
-            self.assertEqual(_value_cost(row, None), (None, "unknown_token_quantity"))
+        rows = agy_usage.read_agy(path, OBSERVED)
+        # agy reports no cache-write class; what a step writes is inside input_tokens
+        # (Gemini writes none; a Claude step's input is the next step's cache read).
+        for row in rows:
+            self.assertEqual(row.payload["tokens"],
+                             {"uncached_input": 10, "cache_read": 4, "cache_write": 0, "output": 2})
+        catalog = {"data": [{"id": "anthropic/claude-opus-5.5", "pricing": {
+                   "prompt": "0.000004", "completion": "0.00002", "input_cache_read": "0.0000002",
+                   "input_cache_write": "0.000005"}}]}
+        # 10 × 4e-6 + 4 × 2e-7 + 2 × 2e-5: the writes are valued at the input rate.
+        self.assertEqual(_value_cost(rows[1], catalog), (Decimal("0.0000808"), None))
 
-    def test_claude_step_usage_is_not_shown_as_known(self):
+    def test_claude_step_usage_is_complete(self):
         path = self.brain / TOOL / agy_usage.TRANSCRIPT
         path.parent.mkdir(parents=True)
         path.write_text(json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE",
@@ -123,10 +131,120 @@ class AgyTranscriptTest(BrainCase):
         summary = query_collaboration(ledger, CollaborationQuery(scope="wi_lifetime"))["summary"]
         usage = summary["usage"]
         self.assertEqual(usage["event_count"], 1)
-        # The step's cache writes are unknown: not a known 0, and not a complete usage.
-        self.assertEqual(usage["tokens"]["cache_write"], {"known": None, "unknown_event_count": 1})
+        # The step's cache writes are inside its input: a known 0 class, a complete usage.
+        self.assertEqual(usage["tokens"]["cache_write"], {"known": 0, "unknown_event_count": 0})
         self.assertEqual(usage["tokens"]["uncached_input"], {"known": 10, "unknown_event_count": 0})
-        self.assertEqual({u["reason"] for u in summary["cost"]["unpriced"]}, {"unknown_token_quantity"})
+        # No catalog here: unpriced for the price, not for the quantity.
+        self.assertEqual({u["reason"] for u in summary["cost"]["unpriced"]}, {"missing_price_or_model"})
+
+    CLAUDE_STEP = {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE",
+                   "created_at": "2026-11-20T10:00:05Z", "model": "claude-opus-5-5-high",
+                   "input_tokens": 10, "cache_read_tokens": 4, "output_tokens": 2}
+    CATALOG = {"data": [{"id": "anthropic/claude-opus-5.5", "pricing": {
+               "prompt": "0.000004", "completion": "0.00002", "input_cache_read": "0.0000002",
+               "input_cache_write": "0.000005"}}]}
+
+    @staticmethod
+    def old_rule():
+        """The rule before agy cache writes were known to sit inside input: unknown for non-Gemini."""
+        from pulse_compute_cost import receipt_sources
+        current = receipt_sources.normalize_usage
+
+        def normalize(runtime, usage, *, mapping=None, model=None):
+            tokens = current(runtime, usage, mapping=mapping, model=model)
+            if runtime == "agy" and not (isinstance(model, str) and model.startswith("gemini-")):
+                tokens = {**tokens, "cache_write": None}
+            return tokens
+        return mock.patch.object(receipt_sources, "normalize_usage", normalize)
+
+    def test_a_ledger_holding_the_old_unknown_cache_write_is_superseded_on_reread(self):
+        path = self.brain / TOOL / agy_usage.TRANSCRIPT
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps(self.CLAUDE_STEP) + "\n")
+        ledger = UsageLedger(self.root / "ledger")
+        registry = {"schema": "computecost_source_registry/v1",
+                    "sources": [{"id": "native-agy", "kind": "agy", "path": str(self.brain)}]}
+        with self.old_rule():
+            self.assertGreater(collect_registered_sources(registry, ledger)["inserted"], 0)
+        old = query_collaboration(ledger, CollaborationQuery(scope="wi_lifetime"), catalog=self.CATALOG)["summary"]
+        self.assertEqual(old["cost"]["priced_event_count"], 0)
+        # Reread under the current rule: one corrected head, not a second one.
+        self.assertGreater(collect_registered_sources(registry, ledger)["inserted"], 0)
+        summary = query_collaboration(ledger, CollaborationQuery(scope="wi_lifetime"), catalog=self.CATALOG)["summary"]
+        self.assertEqual(summary["usage"]["event_count"], 1)
+        self.assertEqual(summary["usage"]["tokens"]["cache_write"], {"known": 0, "unknown_event_count": 0})
+        self.assertEqual(summary["cost"]["priced_event_count"], 1)
+        self.assertNotIn("join_conflict", summary["cost"]["reasons"])
+        # 10 × 4e-6 + 4 × 2e-7 + 2 × 2e-5
+        self.assertEqual(Decimal(summary["cost"]["machine_cash_usd"] or summary["cost"]["partial_machine_cash_usd"]),
+                         Decimal("0.0000808"))
+        # Idempotent: a third read adds nothing, and the old rule cannot bring the stale head back.
+        self.assertEqual(collect_registered_sources(registry, ledger)["inserted"], 0)
+        with self.old_rule():
+            collect_registered_sources(registry, ledger)
+        again = query_collaboration(ledger, CollaborationQuery(scope="wi_lifetime"), catalog=self.CATALOG)["summary"]
+        self.assertEqual((again["usage"]["event_count"], again["cost"]["priced_event_count"]), (1, 1))
+
+    def test_an_old_final_host_turn_is_superseded_on_reread_not_forked(self):
+        """The Relay Host's final agy_result.v1 for a Claude turn, first read under the old rule."""
+        spool = self.root / "host"
+        spool.mkdir()
+        common = {"wi": WI, "executor": "pulse", "responsible": None, "delegator": None}
+        attempt, usage_ref = reference("attempt", "a1"), reference("usage", ["agy", "g1"])
+        rows = [{"schema": "pulse_collaboration_host_event/v1", "kind": "execution", "event_ref": "x1",
+                 "at": "2026-11-20T10:00:09Z", "started_at": "2026-11-20T10:00:00Z", "attempt_ref": attempt,
+                 "runtime": "agy", "state": "completed", "expected_usage": True, **common},
+                {"schema": "pulse_collaboration_host_event/v1", "kind": "usage", "event_ref": "u1", "usage_ref": usage_ref,
+                 "at": "2026-11-20T10:00:09Z", "started_at": "2026-11-20T10:00:00Z", "attempt_ref": attempt,
+                 "runtime": "agy", "model": "claude-opus-5-5-high", "mapping": agy_usage.RESULT_MAPPING,
+                 "granularity": "turn_aggregate", "final": True, "covers": [],
+                 "usage": {"input_tokens": 10, "cache_read_tokens": 4, "output_tokens": 2}, **common}]
+        (spool / "w.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        ledger = UsageLedger(self.root / "ledger")
+        registry = {"schema": "computecost_source_registry/v1",
+                    "sources": [{"id": "host", "kind": "relay_host", "path": str(spool)}]}
+        query = CollaborationQuery(scope="wi_lifetime")
+        with self.old_rule():
+            collect_registered_sources(registry, ledger)
+        self.assertEqual(query_collaboration(ledger, query, catalog=self.CATALOG)["summary"]["cost"]["priced_event_count"], 0)
+        collect_registered_sources(registry, ledger)
+        summary = query_collaboration(ledger, query, catalog=self.CATALOG)["summary"]
+        self.assertEqual(summary["usage"]["event_count"], 1)
+        self.assertEqual(summary["cost"]["priced_event_count"], 1)
+        self.assertNotIn("join_conflict", summary["cost"]["reasons"])
+        self.assertEqual(Decimal(summary["cost"]["machine_cash_usd"] or summary["cost"]["partial_machine_cash_usd"]),
+                         Decimal("0.0000808"))
+        self.assertEqual(collect_registered_sources(registry, ledger)["inserted"], 0)
+
+    def test_only_the_cache_write_class_may_change_in_the_agy_supersession(self):
+        from pulse_compute_cost.receipt_sources import _agy_cache_write_refines, _revision
+        execution, new = host_turn(RESUMED, start="2026-11-20T10:00:00Z", end="2026-11-20T10:00:09Z",
+                                   usage={"input_tokens": 31845, "cache_read_tokens": 57551, "output_tokens": 3186},
+                                   model="claude-opus-5-5-high")
+        with self.old_rule():
+            _, old = host_turn(RESUMED, start="2026-11-20T10:00:00Z", end="2026-11-20T10:00:09Z",
+                               usage={"input_tokens": 31845, "cache_read_tokens": 57551, "output_tokens": 3186},
+                               model="claude-opus-5-5-high")
+        self.assertIsNone(old.payload["tokens"]["cache_write"])
+        self.assertTrue(old.payload["final"] and new.payload["final"])
+        self.assertTrue(_agy_cache_write_refines(old, new))
+        self.assertFalse(_agy_cache_write_refines(new, old))
+        rows = [old]
+        _revision(rows, new)
+        self.assertEqual(rows[-1].supersedes, old.fact_ref)
+        self.assertTrue(set(old.evidence) <= set(rows[-1].evidence))
+        stale = [new]
+        _revision(stale, old)
+        self.assertEqual(stale, [new])
+        # A different count, model or time is not this correction.
+        for usage, model, end in (({"input_tokens": 31846, "cache_read_tokens": 57551, "output_tokens": 3186},
+                                   "claude-opus-5-5-high", "2026-11-20T10:00:09Z"),
+                                  ({"input_tokens": 31845, "cache_read_tokens": 57551, "output_tokens": 3186},
+                                   "claude-sonnet-5-5-high", "2026-11-20T10:00:09Z"),
+                                  ({"input_tokens": 31845, "cache_read_tokens": 57551, "output_tokens": 3186},
+                                   "claude-opus-5-5-high", "2026-11-20T10:00:10Z")):
+            _, other = host_turn(RESUMED, start="2026-11-20T10:00:00Z", end=end, usage=usage, model=model)
+            self.assertFalse(_agy_cache_write_refines(old, other))
 
     def test_conversation_comes_only_from_the_brain_layout(self):
         with self.assertRaises(ValueError):
@@ -338,7 +456,7 @@ class AgyHostJoinTest(BrainCase):
         self.assertIn("agy_turn_model_conflict", diagnostics["conflict_reasons"][turn.entity_ref])
         self.assertEqual(active, [])
 
-    def test_collected_transcript_reaches_the_wi_with_unknown_cost(self):
+    def test_collected_transcript_reaches_the_wi_unpriced_without_a_catalog(self):
         self.place("c-transcript_full-8f0067ec.jsonl", RESUMED)
         ledger = UsageLedger(self.root / "ledger")
         execution, turn = host_turn(RESUMED, start="2026-11-20T10:31:09.000Z", end=self.END, usage=self.TURN)
@@ -357,7 +475,7 @@ class AgyHostJoinTest(BrainCase):
         self.assertEqual(cost["priced_event_count"], 0)
         # The step comes from the transcript, at its own time.
         self.assertEqual(usage["first_usage_at"], "2026-11-20T10:31:10Z")
-        self.assertEqual({u["reason"] for u in cost["unpriced"]}, {agy_usage.UNPRICED_REASON})
+        self.assertEqual({u["reason"] for u in cost["unpriced"]}, {"missing_price_or_model"})
 
 
 if __name__ == "__main__":

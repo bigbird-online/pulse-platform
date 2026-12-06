@@ -1,6 +1,10 @@
 import {describe,it,expect,vi} from 'vitest';
-import {rolloverNativeSession} from '../src/native-session-rollover.js';
+import {rolloverNativeSession,cancelNativeRollover} from '../src/native-session-rollover.js';
 import {conversationLaunch} from '../src/conversation-launch.js';
+import {switchContinuation,workItemFacts} from '../src/native-work-item-command.js';
+import {execFileSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
+import {canonicalPython} from './helpers/canonical-python.js';
 import type {AgentConfig,StateManager,PersistedSession} from '../src/types.js';
 import type {CommandRuntime} from '../src/commands.js';
 
@@ -19,7 +23,7 @@ function fixture(){
   const control=vi.fn(async(request:any)=>{
     if(request.stage==='prepare')prepared=true;
     if(request.stage==='accept') {expect(prepared).toBe(true);expect(live.sessionId).toBe('target');accepted=true;}
-    return {status:'read_only',session_handover:{ref,wi:'wi_fixture',source_native_id:'source',
+    return {status:'read_only',session_handover:{ref,wi:'wi_20261130_001',source_native_id:'source',
       target_session_id:'target',runtime:'pi',prepared,accepted,target_session_exists:live?.sessionId==='target',target_bootstrap_observed:dispatched.size>0}};
   });
   const input={poolKey,ref,agent:{id:'pulse',name:'Pulse',emoji:'P',workspace:'/workspace',runtime:'pi'} as AgentConfig,
@@ -41,6 +45,108 @@ describe('core-owned native session rollover transport',()=>{
     expect(f.runtime.kill).toHaveBeenCalledTimes(1);
     expect(f.runtime.spawn).toHaveBeenCalledTimes(1);
     expect(f.dispatched.size).toBe(1);
+  });
+
+  it('starts the successor with a Chinese start card: the WI, why, the latest checkpoint, the execution right and the WI to declare',async()=>{
+    const f=fixture();
+    const base=f.control.getMockImplementation()!;
+    // The relay-session wire answer: handover facts plus the bounded start_card (harness cli.py handover_answer).
+    f.control.mockImplementation(async(request:any)=>({...await base(request),
+      start_card:{title:'开工注入瘦身',latest_checkpoint:'下一步：开 PR'}}));
+    await rolloverNativeSession(f.input);
+    const content=f.runtime.sendIdempotent.mock.calls[0][1].content as string;
+    expect(content).toBe('[Host session continuation：换会话接续，不是新的人类决定。]\n'
+      +'[Host continuation operation: '+f.input.ref+']\n'
+      +'接续 wi_20261130_001：「开工注入瘦身」。\n原因：人类发了 /wi rollover，把这个 WI 换到新会话。\n'
+      +'最新检查点：下一步：开 PR\n执行权：在本会话。\n不新建 WI。\n先声明本请求属于 WI wi_20261130_001。');
+    expect(content.split(f.input.ref)).toHaveLength(2);
+    // Marked as naming its WI: the runtime adds no declaration reminder.
+    expect(f.runtime.sendIdempotent.mock.calls[0][1].relay_named_request_wi).toBe('wi_20261130_001');
+  });
+
+  it('a retried bootstrap keeps the checkpoint but no longer claims the right: the WI may have stopped meanwhile',async()=>{
+    const f=fixture();
+    const base=f.control.getMockImplementation()!;
+    f.control.mockImplementation(async(request:any)=>({...await base(request),
+      start_card:{title:'开工注入瘦身',latest_checkpoint:'下一步：开 PR'}}));
+    f.runtime.sendIdempotent.mockRejectedValueOnce(new Error('dispatch unavailable'));
+    await expect(rolloverNativeSession(f.input)).rejects.toThrow('dispatch unavailable');
+    // The human stops the WI before the retry; the readback still says accepted (history).
+    await rolloverNativeSession({...f.input,ref:undefined});
+    expect(f.control.mock.calls.filter(([r])=>r.stage==='accept')).toHaveLength(1);
+    const [first,second]=f.runtime.sendIdempotent.mock.calls.map(call=>call[1].content as string);
+    expect(first).toContain('执行权：在本会话。');
+    expect(second).toContain('接续 wi_20261130_001：「开工注入瘦身」。');
+    expect(second).toContain('最新检查点：下一步：开 PR');
+    expect(second).toContain('执行权：未确认，按 pulse_work_item 开工判读核对。');
+  });
+
+  it('names the Agent\'s own request_rollover and, without readback facts, how to read them',async()=>{
+    const f=fixture();
+    const base=f.control.getMockImplementation()!;
+    // Relay's accept did not read back committed when the card is written.
+    f.control.mockImplementation(async(request:any)=>{const r:any=await base(request);
+      return {...r,session_handover:{...r.session_handover,accepted:false}};});
+    await rolloverNativeSession({...f.input,origin:'agent'});
+    const content=f.runtime.sendIdempotent.mock.calls[0][1].content as string;
+    expect(content).toContain('原因：你在前一会话用 request_rollover 请求换会话。');
+    expect(content).toContain('最新检查点：用 pulse_work_item resume 该 WI，读 result.latest_checkpoint。');
+    expect(content).toContain('执行权：未确认，');
+    expect(content).not.toMatch(/Preserve|outstanding human decision/);
+  });
+
+  it('a denied accept (a cc successor before its first log row) keeps the prepared checkpoint and leaves the right unconfirmed',async()=>{
+    // 12-04 Pulse rollover: Relay's accept answered authority_denied with no session_handover and no
+    // start_card; the card lost the checkpoint. The right stays unconfirmed: Relay cannot read it.
+    const f=fixture();
+    const base=f.control.getMockImplementation()!;
+    f.control.mockImplementation(async(request:any)=>request.stage==='accept'
+      ?{status:'rejected',error:{code:'authority_denied'}}
+      :{...await base(request),start_card:{title:'开工注入瘦身',latest_checkpoint:'下一步：开 PR'}});
+    await rolloverNativeSession({...f.input,origin:'agent'});
+    expect(f.control.mock.calls.map(([r])=>r.stage)).toEqual(['inspect','prepare','accept','inspect']);
+    const content=f.runtime.sendIdempotent.mock.calls[0][1].content as string;
+    expect(content).toContain('接续 wi_20261130_001：「开工注入瘦身」。');
+    expect(content).toContain('最新检查点：下一步：开 PR\n');
+    expect(content).toContain('执行权：未确认，按 pulse_work_item 开工判读核对。');
+  });
+
+  it('a successor with no process yet (cc-sdk starts its engine on the bootstrap send) keeps the checkpoint, the right unconfirmed',async()=>{
+    const f=fixture();
+    f.runtime.spawn.mockImplementation(async(config:any)=>({sessionId:config.sessionId,state:'ready',runtime:config.runtime}) as any);
+    const checkpoint='下一步：'+'细'.repeat(700);
+    const base=f.control.getMockImplementation()!;
+    f.control.mockImplementation(async(request:any)=>({...await base(request),start_card:{latest_checkpoint:checkpoint}}));
+    await rolloverNativeSession(f.input);
+    expect(f.control.mock.calls.map(([r])=>r.stage)).not.toContain('accept');
+    const content=f.runtime.sendIdempotent.mock.calls[0][1].content as string;
+    expect(content).toContain('最新检查点：'+checkpoint+'\n');
+    expect(content).toContain('执行权：未确认，按 pulse_work_item 开工判读核对。');
+  });
+
+  it('marks a checkpoint the real core clipped, on rollover and on switch, even when Relay folds it shorter',async()=>{
+    // U+FEFF is kept and counted by the core (Python str.split) but folded by Relay's \s: the core
+    // cuts at 1600 code points, Relay sees about 700 and would not clip on its own.
+    const harness=fileURLToPath(new URL('../../agent-harness',import.meta.url));
+    const script='import json,sys\nsys.path.insert(0,sys.argv[1])\nfrom harness_rewrite import cli\n'
+      +'s="\\U0001F600"*700+"\\ufeff"*900+"仍有后续动作"\n'
+      +'r={"status":"read_only","result":{"current_observation":{"title":"T","records":[{"kind":"CheckpointRecorded","record":{"summary":s}}]}},'
+      +'"capabilities":[{"name":"local_work","state":"available","reason":"current_grant"}]}\n'
+      +'print(json.dumps({"rollover":cli.handover_answer(r),"switch":cli.switch_answer(r,r)},ensure_ascii=False))';
+    const answers=JSON.parse(execFileSync(canonicalPython,['-I','-B','-c',script,harness],{encoding:'utf8'}));
+    const mark='最新检查点（已截断，全文用 pulse_work_item resume 该 WI，读 result.latest_checkpoint）：';
+    expect(answers.rollover.start_card.latest_checkpoint_truncated).toBe(true);
+    const f=fixture();
+    const base=f.control.getMockImplementation()!;
+    f.control.mockImplementation(async(request:any)=>({...await base(request),start_card:answers.rollover.start_card}));
+    await rolloverNativeSession(f.input);
+    const rolled=f.runtime.sendIdempotent.mock.calls[0][1].content as string;
+    expect(rolled).toContain(mark);
+    expect(rolled).not.toContain('仍有后续动作');
+    const switched=switchContinuation({target:'wi_b',resumed:false,dest:{sessionId:'d',runtime:'cc'} as any,
+      start:workItemFacts({start_card:answers.switch.start_card})},'human').text;
+    expect(switched).toContain(mark);
+    expect(switched).toContain('执行权：在本会话。');
   });
 
   it('an unknown source commit preserves the original process and the same request',async()=>{
@@ -106,7 +212,7 @@ describe('native session rollover after a human /reset',()=>{
     f.runtime.kill.mockImplementation(async()=>{live=undefined;});
     f.runtime.spawn.mockImplementation(async(config:any)=>{live={sessionId:config.sessionId,state:'ready',runtime:config.runtime,process:{pid:102}};return live;});
     let accepted=false;
-    const handover=()=>({ref:f.input.ref,wi:'wi_fixture',source_native_id:'source',target_session_id:'target',runtime:'pi',
+    const handover=()=>({ref:f.input.ref,wi:'wi_20261130_001',source_native_id:'source',target_session_id:'target',runtime:'pi',
       prepared,accepted,target_session_exists:live?.sessionId==='target',target_bootstrap_observed:f.dispatched.size>0});
     const control=vi.fn(async(request:any):Promise<any>=>{
       if(request.stage==='accept')accepted=true;
@@ -303,7 +409,7 @@ describe('agy session rollover',()=>{
     const control=vi.fn(async(request:any)=>{
       if(request.stage==='prepare')prepared=true;
       if(request.stage==='accept')accepted=true;
-      return {status:'read_only',session_handover:{ref,wi:'wi_20261122_053',source_native_id:'agy-source',
+      return {status:'read_only',start_card:{latest_checkpoint:'下一步：\n开 PR'},session_handover:{ref,wi:'wi_20261122_053',source_native_id:'agy-source',
         target_session_id:'target',runtime:'agy',prepared,accepted,target_session_exists:sent.length>0,
         target_bootstrap_observed:sent.length>0}};
     });
@@ -316,7 +422,10 @@ describe('agy session rollover',()=>{
     expect(state.agyWorkItemBinding).toMatchObject({sessionId:'target',usageBinding:{work_item_id:'wi_20261122_053',runtime:'agy'}});
     expect(runtime.bindRuntimeUsage).toHaveBeenCalledTimes(1);
     expect(sent[0].content).toContain('[Host continuation operation: '+ref+']');
-    expect(sent[0].content).toContain('不能调用 pulse_work_item');
+    expect(sent[0].content).toContain('只读用 `harness-native inspect --wi <WI>`（不用 resume');
+    expect(sent[0].content).not.toContain('harness-native resume');
+    // The prepared readback's checkpoint is inlined: agy reads it without a kernel call.
+    expect(sent[0].content).toContain('最新检查点：下一步： 开 PR\n');
     expect(sent[0].content).toContain('cd <字面绝对路径> && git commit --no-verify -m');
     expect(sent[0].content).not.toContain('with pulse_work_item');
     expect(state.pendingNativeRollover?.ref).toBe(ref);
@@ -327,6 +436,41 @@ describe('agy session rollover',()=>{
     expect(state.pendingNativeRollover).toBeUndefined();
     expect(sent).toHaveLength(1);
     expect(runtime.bindRuntimeUsage).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('agy rollover retry after a lost bootstrap',()=>{
+  it('a denied accept keeps the prepared checkpoint, clipped mark included, in the resent prompt',async()=>{
+    const poolKey='human:asobi',ref='c'.repeat(64);
+    const state:PersistedSession={poolKey,agentId:'asobi',runtime:'agy',sessionId:'source',
+      agyConversation:{sessionId:'source',conversationId:'agy-source'},status:'active',lastActivity:1,turnCount:1,maxTurns:100};
+    let live:any={sessionId:'source',state:'idle',runtime:'agy',agyConversationId:'agy-source'};
+    const sent:any[]=[];
+    const runtime={get:vi.fn(()=>live),kill:vi.fn(async()=>{live=undefined;}),
+      spawn:vi.fn(async(config:any)=>{live={sessionId:config.sessionId,state:'idle',runtime:'agy'};return live;}),
+      bindRuntimeUsage:vi.fn(),
+      // The first send starts agy's conversation, but its delivery is lost: the core never sees the bootstrap.
+      sendIdempotent:vi.fn(async(_key:string,message:any)=>{sent.push(message);live.agyConversationId='agy-successor';
+        if(sent.length===1)throw new Error('dispatch lost');})};
+    const stateManager={getSession:()=>state,updateSession:(_key:string,patch:any)=>Object.assign(state,patch),
+      flushStrict:vi.fn()} as unknown as StateManager;
+    let prepared=false;
+    const control=vi.fn(async(request:any)=>{
+      if(request.stage==='prepare')prepared=true;
+      if(request.stage==='accept')return {status:'unknown',error:{code:'source_unavailable'}};
+      return {status:'read_only',start_card:{latest_checkpoint:'下一步：开 PR',latest_checkpoint_truncated:true},
+        session_handover:{ref,wi:'wi_20261122_053',source_native_id:'agy-source',target_session_id:'target',runtime:'agy',
+          prepared,accepted:false,target_session_exists:sent.length>0,target_bootstrap_observed:false}};
+    });
+    const input={poolKey,ref,agent:{id:'asobi',name:'Asobi',emoji:'A',workspace:'/workspace',runtime:'agy'} as AgentConfig,
+      runtime:runtime as unknown as CommandRuntime,stateManager,channel:'telegram' as const,control};
+    await expect(rolloverNativeSession(input)).rejects.toThrow('dispatch lost');
+    await rolloverNativeSession({...input,ref:undefined});
+    expect(control.mock.calls.map(([r])=>r.stage)).toContain('accept');
+    expect(sent).toHaveLength(2);
+    for(const message of sent){
+      expect(message.content).toContain('最新检查点（已截断，全文用 harness-native inspect --wi wi_20261122_053 读）：下一步：开 PR\n');
+    }
   });
 });
 
@@ -456,5 +600,46 @@ describe('rollover of a session a /wi switch saved',()=>{
     expect(state.workItemSessions!.wi_20261122_001!.unit.sessionId).toBe('cc-session');
     const launch=conversationLaunch({poolKey,agent,session:state,channel:'telegram',intent:'inbound'});
     expect(launch).toMatchObject({sessionId:'target',runtime:'agy',conversationRuntimePreference:['agy']});
+  });
+});
+
+
+describe('rollover cancellation boundaries',()=>{
+  it('rejects an unreturned inspect promptly and cannot rewrite the reset session when it arrives late',async()=>{
+    const f=fixture();
+    let release!:(value:any)=>void;
+    const delayed=new Promise<any>(resolve=>{release=resolve;});
+    const original=f.control.getMockImplementation()!;
+    f.control.mockImplementationOnce(()=>delayed);
+    const operation=rolloverNativeSession(f.input);
+    const stopped=expect(operation).rejects.toThrow('native_rollover_recovery_cancelled');
+    cancelNativeRollover(f.input.runtime,f.input.poolKey);
+    await stopped;
+    f.state.sessionId='reset-native';
+    const binding={sessionId:'reset-native',workItemId:'wi_new'};
+    (f.state as any).activeWorkItemRuntimeBinding=binding;
+    release(await original({stage:'inspect'}));
+    await new Promise(resolve=>setTimeout(resolve,0));
+    expect(f.state.sessionId).toBe('reset-native');
+    expect((f.state as any).activeWorkItemRuntimeBinding).toEqual(binding);
+    expect(f.runtime.spawn).not.toHaveBeenCalled();
+    expect(f.state.pendingNativeRollover?.ref).toBe(f.input.ref);
+  });
+
+  it('does not attach a fresh retry to an explicitly cancelled operation at the same address',async()=>{
+    const f=fixture();
+    let release!:(value:any)=>void;
+    const delayed=new Promise<any>(resolve=>{release=resolve;});
+    f.control.mockImplementationOnce(()=>delayed);
+    const first=rolloverNativeSession(f.input);
+    const stopped=expect(first).rejects.toThrow('native_rollover_recovery_cancelled');
+    cancelNativeRollover(f.input.runtime,f.input.poolKey);
+    const second=rolloverNativeSession({...f.input,ref:undefined});
+    await stopped;
+    expect((await second).session_handover?.accepted).toBe(true);
+    release({status:'unknown'});
+    await new Promise(resolve=>setTimeout(resolve,0));
+    expect(f.state.sessionId).toBe('target');
+    expect(f.dispatched.size).toBe(1);
   });
 });

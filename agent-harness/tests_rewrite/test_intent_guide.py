@@ -15,7 +15,8 @@ from tests_rewrite.test_pull_requests import HEAD, OPUS, REPO, opened
 COVERED = {
     "create_lightweight", "create_draft", "start_work", "adopt_plan", "revise_plan", "record_work",
     "checkpoint", "complete_lightweight", "submit_pull_request", "offer_collaboration",
-    "respond_collaboration", "create_child", "review_child", "allocate_workspaces", "grant_access",
+    "respond_collaboration", "withdraw_collaboration", "reassign_collaboration", "create_child", "review_child", "allocate_workspaces", "grant_access",
+    "continue_here",
 }
 OWNER = HostContext(
     "team", "producer", "private-producer-session", "local", 0, frozenset({"*"}), INTENTS,
@@ -100,6 +101,11 @@ def test_every_example_envelope_executes_in_a_test_kernel(tmp_path):
     draft = rig.run("create_draft", {})["work_item_id"]
     contract = rig.run("offer_collaboration", {**v, "<AGENT>": "helper", "<TARGET_WI>": draft})["contract_id"]
     rig.run("respond_collaboration", {"<OFFERING_WI>": light, "<CONTRACT_ID>": contract}, actor=HELPER)
+    # An answered contract is settled by reassign or withdraw; settle_collaboration is not an intent.
+    assert "settle_collaboration" not in GUIDES and "settle_collaboration" not in INTENTS
+    again = rig.run("reassign_collaboration", {**v, "<CONTRACT_ID>": contract, "<AGENT>": "helper",
+                                               "<TARGET_WI>": draft})["contract_id"]
+    rig.run("withdraw_collaboration", {**v, "<CONTRACT_ID>": again})
     child = rig.run("create_child", {"<PARENT_WI>": light})["work_item_id"]
     rig.run("record_work", {"<WI>": child, "<ABSOLUTE_FILE>": "/fixture/child.md"})
     rig.run("review_child", {"<CHILD_WI>": child})
@@ -113,6 +119,11 @@ def test_every_example_envelope_executes_in_a_test_kernel(tmp_path):
     rig.run("start_work", {"<WI>": closing})
     record = rig.run("record_work", {"<WI>": closing, "<ABSOLUTE_FILE>": "/fixture/done.md"})["record_id"]
     rig.run("complete_lightweight", {"<WI>": closing, "<RECORD_ID>": record})
+    # The same Agent moves its WI held by another session here, on the human's word.
+    moving = rig.run("create_lightweight", {})["work_item_id"]
+    rig.run("start_work", {"<WI>": moving})
+    here = rig.run("continue_here", {"<WI>": moving}, actor=replace(OWNER, session="private-other-session"))
+    assert not here.get("already_holder")
 
 
 def test_shape_refusals_carry_the_input_guide_and_others_do_not():
@@ -140,3 +151,19 @@ def test_cli_reads_a_guide_without_policy_or_ledger(monkeypatch, capsys):
     assert "--intent requires" in json.loads(capsys.readouterr().out)["error"]["reason"]
     assert cli.main(["inspect", "--view", "guide", "--wi", "wi_x"]) == 2
     assert "Guide view accepts only" in json.loads(capsys.readouterr().out)["error"]["reason"]
+
+
+def test_guides_state_that_a_child_follows_its_parent():
+    # children.block_control refuses continue_here on a child; a child keeps none of
+    # its parent's former holders (children.follow), so their heads register on the parent.
+    here = GUIDES["continue_here"]
+    assert "for a child, its parent" in here["work_item_id"]
+    assert any(r["reason"] == "A child follows its parent's holder" for r in here["rejections"])
+    head = GUIDES["submit_pull_request"]["required"]["head_sha"]
+    assert "former holder session of this same WI" in head and "register such a head on the parent" in head
+
+
+def test_continue_here_guide_points_a_standard_draft_to_adopt_plan_first():
+    # domain.py start_work: a standard draft needs the adopted graph_revision; a bare {} is refused.
+    draft = next(r for r in GUIDES["continue_here"]["rejections"] if r["reason"].startswith("Only active work"))
+    assert "adopt_plan first, then graph_revision" in draft["fix"]

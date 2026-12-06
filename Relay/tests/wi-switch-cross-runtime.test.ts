@@ -37,6 +37,8 @@ function adapter(id:'cc'|'agy',state:()=>StateManager){
       return proc;
     }),
     send:vi.fn(async(_t:string,message:unknown,turn?:any)=>{sent.push(message);turn?.arrival?.accepted();}),
+    // sent is an observation log, not an executable FIFO; sends acknowledge and finish immediately.
+    prepareCustody:()=>[],custodyKeys:()=>[],releaseCustody:()=>{},
     kill:vi.fn(async(t:string)=>{processes.delete(t);}),
     killAll:vi.fn(async()=>{processes.clear();}),
     get:vi.fn((t:string)=>processes.get(t)),
@@ -105,13 +107,13 @@ describe('/wi switch across runtimes through acquireConversation', () => {
       expect(s.agy.bound).toHaveLength(1);
       expect(s.agy.bound[0]).toMatchObject({work_item_id:THERE,runtime:'agy'});
       expect(saved.agyWorkItemBinding).toMatchObject({sessionId:'there',conversationId:'conv-there',usageBinding:{work_item_id:THERE}});
-      expect(content).toContain('本运行时（agy）不能调用 pulse_work_item');
+      expect(content).toContain('本运行时（agy）没有 pulse_work_item 工具，内核操作在终端用 `harness-native`');
       expect(content).toContain('cd <字面绝对路径> && git commit --no-verify -m');
       expect(content).toContain('本会话终端的权限与本 Agent 的 CC 会话相同');
       expect(content).not.toContain('请用 pulse_work_item');
     }else{
       expect(s.agy.bound).toHaveLength(0);
-      expect(content).toContain('请用 pulse_work_item 恢复 '+THERE);
+      expect(content).toContain('切回 '+THERE+'。');
     }
     const replies=s.reply.mock.calls.map(c=>c[0]).join('\n');
     expect(replies).toContain('已切换到 '+THERE);

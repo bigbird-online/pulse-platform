@@ -2,6 +2,8 @@
 from datetime import date, datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import os
+import subprocess
 import sys
 import unittest
 
@@ -281,11 +283,12 @@ class AuditTests(unittest.TestCase):
                    commit(sha('3'), [sha('4')], 'Fix the thing (#6)'),
                    commit(sha('4'), [sha('5')], 'Rebased change'),
                    commit(sha('5'), [sha('6')], 'Pushed straight to main'),
-                   commit(sha('9'), [sha('3')], 'branch work, not first parent')]
+                   commit(sha('9'), [sha('3')], 'branch work, not first parent'),
+                   commit(sha('6'), [], 'Before window', at='2026-09-09T00:00:00Z')]
         pulls = [{'number': n, 'merged_at': '2026-09-16T00:00:00Z', 'updated_at': '2026-09-16T00:00:00Z',
                   'merge_commit_sha': 'e' * 40, 'title': f'PR {n}', 'base': {'ref': 'main'}} for n in (5, 6, 7)]
         pulls.append({'number': 8, 'merged_at': None, 'updated_at': '2026-09-16T00:00:00Z', 'base': {'ref': 'main'}})
-        return FakeSession({'/pulls?': pulls, '/commits?': commits,
+        return FakeSession({'/pulls?': pulls, '/commits?': commits, '/commits/main': commits[0],
                             f'/commits/{sha("4")}/pulls': [{'number': 7, 'merged_at': '2026-09-16T00:00:00Z', 'base': {'ref': 'main'}}],
                             f'/commits/{sha("5")}/pulls': []})
 
@@ -355,6 +358,171 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(started, [])
         self.assertEqual({(r['merges'], r['commits']) for r in result['repositories']}, {('unverified', 'unverified')})
 
+
+    def test_commit_pages_are_pinned_when_main_moves_between_pages(self):
+        from unittest.mock import patch
+
+        def sha(n):
+            return str(n) * 40
+
+        chain = [commit(sha(n), [sha(n - 1)] if n > 1 else [],
+                        'Direct push' if n == 3 else 'SCL: ledger')
+                 for n in range(5, 0, -1)]
+
+        class MovingMain(FakeSession):
+            def get_many(self, paths):
+                answers = []
+                for path in paths:
+                    if '/commits?' not in path:
+                        answers.extend(super().get_many([path]))
+                        continue
+                    self.paths.append(path)
+                    page = int(path.rsplit('&page=', 1)[1])
+                    view = chain if f'sha={sha(5)}' in path or page == 1 else chain[1:]
+                    answers.append(view[(page - 1) * 2:page * 2])
+                return answers
+
+        session = MovingMain({f'/commits/{sha(3)}/pulls': [], '/commits/main': chain[0]})
+        with patch('pulse_compute_cost.pull_request_audit.PAGE', 2):
+            row = collect_repository(session, REPO, self.since)
+            incremental = collect_repository(session, REPO, self.since, previous=row)
+        self.assertEqual((row['commits'], row['main_head']), ('read', sha(5)))
+        self.assertEqual([c['sha'] for c in row['direct_commits']], [sha(3)])
+        self.assertEqual(incremental['direct_commits'], row['direct_commits'])
+        pages = [path for path in session.paths if '/commits?' in path]
+        self.assertTrue(pages)
+        self.assertTrue(all(f'sha={sha(5)}&' in path and '&since=' not in path for path in pages))
+
+    def test_out_of_order_first_parent_commit_is_found_and_reused(self):
+        head, old, pushed, root = (c * 40 for c in 'abcd')
+        chain = [commit(head, [old], 'SCL: head', '2026-12-05T00:00:00Z'),
+                 commit(old, [pushed], 'SCL: older', '2026-12-01T00:00:00Z'),
+                 commit(pushed, [root], 'Direct push', '2026-12-04T00:00:00Z'),
+                 commit(root, [], 'root', '2026-11-30T00:00:00Z')]
+        since = datetime(2026, 12, 2, tzinfo=timezone.utc)
+        # A date-filtered listing skips the ledger parent and root.
+        answers = {'&since=': [chain[0], chain[2]], '/commits?': chain,
+                   '/commits/main': chain[0], f'/commits/{old}': chain[1]}
+        legacy = {'commits': 'read', 'main_head': head, 'main_head_verified': True,
+                  'direct_commits': [], 'pr_commits': []}
+        row = collect_repository(FakeSession(answers), REPO, since)
+        repaired = collect_repository(FakeSession(answers), REPO, since, previous=legacy)
+        self.assertEqual(repaired, row)
+        self.assertEqual((row['commits'], row['main_head_verified']), ('read', True))
+        self.assertEqual([c['sha'] for c in row['direct_commits']], [pushed])
+
+        incremental = FakeSession({'/commits/main': chain[0]})
+        reused = collect_repository(incremental, REPO, since, previous=row)
+        self.assertEqual(reused['direct_commits'], row['direct_commits'])
+        self.assertEqual(reused['commits'], 'read')
+        self.assertFalse(any('/commits?' in path or path.endswith(f'/{pushed}/pulls')
+                             for path in incremental.paths))
+
+    def test_local_object_store_walks_pinned_first_parents_without_commit_pages(self):
+        from unittest.mock import patch
+        from pulse_compute_cost import pull_request_audit
+
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+
+        def git(*args, at='2026-12-05T00:00:00Z'):
+            env = {**os.environ, 'GIT_AUTHOR_DATE': at, 'GIT_COMMITTER_DATE': at}
+            return subprocess.check_output(
+                ['git', '-C', str(root), '-c', 'user.name=Test', '-c', 'user.email=test@example.com', *args],
+                env=env, text=True, stderr=subprocess.PIPE).strip()
+
+        git('init', '-b', 'main')
+
+        def save(message, at):
+            git('commit', '--allow-empty', '-m', message, at=at)
+            return git('rev-parse', 'HEAD')
+
+        initial = save('root', '2026-11-30T00:00:00Z')
+        pushed = save('Direct push', '2026-12-04T00:00:00Z')
+        old = save('SCL: older', '2026-12-01T00:00:00Z')
+        git('checkout', '-b', 'side', initial)
+        save('Unrelated branch work', '2026-12-04T00:00:00Z')
+        git('checkout', 'main')
+        git('merge', '--no-ff', '-m', 'Merge side branch', 'side')
+        pinned = git('rev-parse', 'HEAD')
+        side = git('rev-parse', 'side')
+        save('After the pinned head', '2026-12-05T00:00:00Z')
+
+        session = FakeSession({'/commits/main': commit(pinned, [old, side], 'Merge side branch'),
+                               f'/commits/{pushed}/pulls': [],
+                               f'/commits/{pushed}': commit(pushed, [initial], 'Direct push')})
+        session.deadline = None
+        archived_script = root / 'release/Scripts/pulse-gh.py'
+        with patch.dict(os.environ, {'PULSE_GH_CREDENTIAL_ROOT': str(root)}), \
+                patch.object(pull_request_audit, 'Session', return_value=session):
+            start = pull_request_audit.pulse_gh_session(archived_script, sys.executable)
+            row = collect_repository(start(REPO), REPO, datetime(2026, 12, 2, tzinfo=timezone.utc))
+        self.assertEqual((row['commits'], row['main_head']), ('read', pinned))
+        self.assertEqual(row['direct_commits'], [{'sha': pushed, 'title': 'Direct push', 'author': 'example-owner',
+                                                 'committed_at': '2026-12-04T00:00:00Z'}])
+        self.assertFalse(any('/commits?' in path for path in session.paths))
+
+    def test_out_of_window_parent_with_an_unread_ancestor_leaves_history_unverified(self):
+        head, old, missing = (c * 40 for c in 'abc')
+        since = datetime(2026, 12, 2, tzinfo=timezone.utc)
+        first = commit(head, [old], 'SCL: head', '2026-12-05T00:00:00Z')
+        parent = commit(old, [missing], 'SCL: older', '2026-12-01T00:00:00Z')
+        row = collect_repository(FakeSession({'/commits/main': first, '/commits?': [first, parent]}),
+                                 REPO, since)
+        self.assertEqual((row['commits'], row['reason'], row['main_head']),
+                         ('unverified', 'commit_history_incomplete', None))
+        self.assertFalse(row.get('main_head_verified'))
+
+    def test_a_missing_in_window_parent_cannot_become_an_incremental_base(self):
+        answers = self.session().answers
+        missing = answers['/commits?'].pop(2)
+        answers[f"/commits/{missing['sha']}"] = missing
+        row = collect_repository(FakeSession(answers), REPO, self.since)
+        self.assertEqual((row['commits'], row['reason'], row['main_head']),
+                         ('unverified', 'commit_history_incomplete', None))
+
+    def test_a_ledger_heavy_main_is_read_down_to_the_previous_head(self):
+        """回归（wi_20261127_089 审计 A9）：PULSE main 一周约 5,900 次提交、几乎全是 SCL 账本提交，读到页数上限即放弃、
+        直推未核实。读到上次读全时的 main 头为止，接上上次在窗口内的结论；首父链没经过旧头（强推）就整读。"""
+        sha = lambda c: c * 40
+        first = collect_repository(self.session(), REPO, self.since)
+        self.assertEqual(first['main_head'], sha('1'))
+        ledger = [commit(sha(c), [sha(p)], 'SCL: record native production decision', at='2026-09-17T00:00:00Z')
+                  for c, p in (('a', 'b'), ('b', 'c'))]
+        newer = [*ledger, commit(sha('c'), [sha('1')], 'Another push', at='2026-09-17T00:00:00Z')]
+        older = self.session().answers['/commits?']
+
+        class Paged(FakeSession):
+            """第 1 页是新提交加上一次的头；其后每页都是满页的旧提交，整读会一直读到页数上限。"""
+            def get_many(self, paths):
+                self.paths += paths
+                return [newer + older[:1] if 'page=1' in p and '/commits?' in p
+                        else older[1:] if '/commits?' in p
+                        else next((v for k, v in self.answers.items() if k in p), []) for p in paths]
+        from unittest.mock import patch
+        from pulse_compute_cost import pull_request_audit
+        with patch.object(pull_request_audit, 'PAGE', len(newer) + 1):
+            session = Paged({**self.session().answers, '/commits/main': newer[0], f'/commits/{sha("c")}/pulls': []})
+            row = collect_repository(session, REPO, self.since, previous=first)
+        self.assertEqual((row['commits'], row['main_head']), ('read', sha('a')))
+        self.assertEqual(sorted(c['sha'] for c in row['direct_commits']), [sha('5'), sha('c')])
+        self.assertEqual(sorted(c['number'] for c in row['pr_commits']), [6, 7])
+        self.assertFalse(any('/commits?' in p and 'page=9' in p for p in session.paths))  # 提交只读了第一批
+        self.assertFalse(any(f'/commits/{sha("5")}/pulls' in p for p in session.paths))   # 旧结论不再查
+        # 旧结论出了窗口就不带
+        later = collect_repository(self.session(), REPO, datetime(2026, 9, 16, 12, tzinfo=timezone.utc),
+                                   previous={**first, 'main_head': sha('1')})
+        self.assertEqual(later['direct_commits'], [])
+        # 强推：旧头在列表里却不在首父链上，整读
+        forced = [commit(sha('d'), [sha('e')], 'Force-pushed', at='2026-09-17T00:00:00Z'),
+                  commit(sha('e'), [], 'root', at='2026-09-17T00:00:00Z'), *older]
+        session = FakeSession({**self.session().answers, '/commits?': forced, '/commits/main': forced[0]})
+        row = collect_repository(session, REPO, self.since, previous=first)
+        self.assertEqual((row['main_head'], [c['sha'] for c in row['direct_commits']]), (sha('d'), [sha('d')]))
+        # 上次没读全：不接
+        partial = {**first, 'commits': 'unverified'}
+        self.assertIsNone(pull_request_audit._base(partial, '2026-09-10T00:00:00Z'))
 
 
 class UnregisteredTests(unittest.TestCase):

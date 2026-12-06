@@ -76,6 +76,61 @@ EXPECTED_GROUPS = [
         {"window": "weekly", "remaining_fraction": 1.0, "resets_at": ts("2026-11-27T10:38:17Z")}]},
 ]
 
+# Recorded 2026-11-26 on ownermac: the Claude/GPT weekly limit is spent, so its
+# 5-hour bucket is disabled and carries no reset time.
+SPENT = {
+    "conversation_id": "", "status": "SUCCESS", "duration_seconds": 0, "num_turns": 0,
+    "command": {"name": "usage", "data": {"groups": [
+        {"name": "Gemini Models", "buckets": [
+            {"id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly",
+             "remaining_fraction": 0.938244640827179, "reset_time": "2026-12-03T07:18:16Z"},
+            {"id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h",
+             "remaining_fraction": 0.752978503704071, "reset_time": "2026-11-26T12:18:16Z"}]},
+        {"name": "Claude and GPT models", "buckets": [
+            {"id": "3p-weekly", "name": "Weekly Limit Remaining", "window": "weekly",
+             "remaining_fraction": 0, "reset_time": "2026-12-02T04:58:15Z"},
+            {"id": "3p-5h", "name": "Five Hour Limit Remaining", "window": "5h",
+             "description": "You have hit your weekly limit, the 5-hour limit does not currently apply.",
+             "disabled": True, "remaining_fraction": 1}]}]}},
+}
+SPENT_AT = datetime(2026, 11, 26, 10, 33, tzinfo=timezone.utc)
+SPENT_GROUPS = [
+    {"name": "Gemini Models", "buckets": [
+        {"window": "weekly", "remaining_fraction": 0.938244640827179, "resets_at": ts("2026-12-03T07:18:16Z")},
+        {"window": "5h", "remaining_fraction": 0.752978503704071, "resets_at": ts("2026-11-26T12:18:16Z")}]},
+    {"name": "Claude and GPT models", "buckets": [
+        {"window": "weekly", "remaining_fraction": 0.0, "resets_at": ts("2026-12-02T04:58:15Z")},
+        {"window": "5h", "disabled": True}]},
+]
+
+# agy 1.5.22, 2026-12-02 on ownermac: Argon is gone, and the never-used Claude/GPT
+# buckets are full with the Unix epoch as their reset time. The Claude/GPT buckets
+# are verbatim; the Gemini figures are illustrative, in the recorded shape.
+UNUSED = {
+    "conversation_id": "", "status": "SUCCESS", "duration_seconds": 0, "num_turns": 0,
+    "command": {"name": "usage", "data": {"groups": [
+        {"name": "Gemini Models", "buckets": [
+            {"id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly",
+             "remaining_fraction": 0.8312, "reset_time": "2026-12-03T07:18:16Z"},
+            {"id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h",
+             "remaining_fraction": 0.9024, "reset_time": "2026-12-02T12:30:00Z"}]},
+        {"name": "Claude and GPT models", "buckets": [
+            {"id": "3p-weekly", "name": "Weekly Limit Remaining", "window": "weekly",
+             "remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z"},
+            {"id": "3p-5h", "name": "Five Hour Limit Remaining", "window": "5h",
+             "remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z"}]}]}},
+}
+UNUSED_AT = datetime(2026, 12, 2, 9, 50, tzinfo=timezone.utc)
+UNUSED_GROUPS = [
+    {"name": "Gemini Models", "buckets": [
+        {"window": "weekly", "remaining_fraction": 0.8312, "resets_at": ts("2026-12-03T07:18:16Z")},
+        {"window": "5h", "remaining_fraction": 0.9024, "resets_at": ts("2026-12-02T12:30:00Z")}]},
+    {"name": "Claude and GPT models", "buckets": [
+        {"window": "weekly", "remaining_fraction": 1.0},
+        {"window": "5h", "remaining_fraction": 1.0}]},
+]
+UNUSED_ROWS = [{"group": g["name"], **b} for g in UNUSED_GROUPS for b in g["buckets"]]
+
 
 class FrozenDatetime(datetime):
     @classmethod
@@ -124,6 +179,133 @@ class AgyQuotaReadTests(unittest.TestCase):
         argon = self.read(runner())["groups"][2]
         self.assertEqual(argon["name"], "Gemini 4 Argon")
         self.assertEqual([b["window"] for b in argon["buckets"]], ["weekly"])
+
+    def test_a_disabled_five_hour_bucket_is_published_without_a_reading(self):
+        document = agy_quota.read_quota(command=COMMAND, home=HOME, runner=runner(body=SPENT),
+                                        now=lambda: SPENT_AT)
+        self.assertEqual(document["groups"], SPENT_GROUPS)
+        self.assertEqual(agy_quota.validate(document, SPENT_AT), document)
+
+    def test_an_unused_bucket_is_full_with_no_reset_time(self):
+        """agy 1.5.22 reports a never-used bucket as full with an epoch reset: a reading, not a schema change."""
+        document = agy_quota.read_quota(command=COMMAND, home=HOME, runner=runner(body=UNUSED),
+                                        now=lambda: UNUSED_AT)
+        self.assertEqual(document["status"], "available")
+        self.assertEqual(document["groups"], UNUSED_GROUPS)
+        self.assertEqual(agy_quota.validate(document, UNUSED_AT), document)
+        rows = agy_quota.flat_rows(document)
+        self.assertEqual(agy_quota.current_rows(rows, UNUSED_AT), UNUSED_ROWS)
+        # No group is withheld: the unused weekly bucket is a current reading.
+        self.assertEqual(agy_quota.published_rows(rows, UNUSED_AT, ["Gemini Models", "Claude and GPT models"]),
+                         UNUSED_ROWS)
+        # Still current near the end of the reading's hour; it has no reset of its own to pass.
+        late = UNUSED_AT + timedelta(minutes=59)
+        self.assertEqual(agy_quota.current_rows(rows, late), UNUSED_ROWS)
+        with self.assertRaisesRegex(agy_quota.QuotaError, "^quota_reading_stale$"):
+            agy_quota.validate(document, UNUSED_AT + timedelta(hours=1))
+
+    def test_only_a_full_bucket_at_exactly_the_epoch_counts_as_unused(self):
+        def claude(index, **fields):
+            def mutate(body):
+                body["command"]["data"]["groups"][1]["buckets"][index].update(fields)
+            return mutate
+        for name, mutate in (
+            ("epoch but partly used", claude(0, remaining_fraction=0.99)),
+            ("epoch and spent", claude(1, remaining_fraction=0)),
+            ("one second after the epoch", claude(0, reset_time="1970-01-01T00:00:01Z")),
+            ("another past time", claude(0, reset_time="2026-12-01T00:00:00Z")),
+            ("epoch without zone", claude(0, reset_time="1970-01-01T00:00:00")),
+            ("a microsecond before the epoch", claude(0, reset_time="1969-12-31T23:59:59.999999Z")),
+            ("a microsecond after the epoch", claude(1, reset_time="1970-01-01T00:00:00.000001Z")),
+            ("a nanosecond after the epoch", claude(0, reset_time="1970-01-01T00:00:00.000000001Z")),
+            ("a nanosecond after the epoch in another zone",
+             claude(1, reset_time="1970-01-01T08:00:00.000000001+08:00")),
+            ("a nanosecond before the epoch", claude(0, reset_time="1969-12-31T23:59:59.999999999Z")),
+            ("epoch with a trailing newline", claude(0, reset_time="1970-01-01T00:00:00Z\n")),
+            ("epoch with non-ASCII digits", claude(0, reset_time="1970-01-01T00:00:00.\u0660Z")),
+        ):
+            body = copy.deepcopy(UNUSED)
+            mutate(body)
+            with self.subTest(name), self.assertRaisesRegex(agy_quota.QuotaError, "^quota_schema_changed$"):
+                agy_quota.read_quota(command=COMMAND, home=HOME, runner=runner(body=body), now=lambda: UNUSED_AT)
+        # The same exact instant in any zone or with all-zero fraction digits is still the epoch.
+        for reset in ("1970-01-01T00:00:00Z", "1970-01-01T00:00:00.000Z", "1970-01-01T00:00:00.000000000Z",
+                      "1970-01-01T08:00:00+08:00", "1970-01-01T08:00:00.000+08:00"):
+            body = copy.deepcopy(UNUSED)
+            claude(0, reset_time=reset)(body)
+            with self.subTest(reset):
+                document = agy_quota.read_quota(command=COMMAND, home=HOME, runner=runner(body=body),
+                                                now=lambda: UNUSED_AT)
+                self.assertEqual(document["groups"][1]["buckets"][0], {"window": "weekly", "remaining_fraction": 1.0})
+        # A published row without a reset time is valid only when full.
+        self.assertTrue(agy_quota.valid_row({"group": "G", "window": "weekly", "remaining_fraction": 1}))
+        for fraction in (0.5, 0, True, "1", float("nan")):
+            with self.subTest(fraction=fraction):
+                self.assertFalse(agy_quota.valid_row({"group": "G", "window": "weekly", "remaining_fraction": fraction}))
+
+    def test_only_a_boolean_disabled_five_hour_bucket_may_omit_its_reading(self):
+        def bucket(group, index, **fields):
+            return lambda body: body["command"]["data"]["groups"][group]["buckets"][index].update(fields)
+        for name, mutate in (
+            ("weekly disabled", bucket(1, 0, disabled=True)),
+            ("disabled not boolean", bucket(1, 1, disabled="yes")),
+            ("enabled without reset", bucket(1, 1, disabled=False)),
+        ):
+            body = copy.deepcopy(SPENT)
+            mutate(body)
+            with self.subTest(name), self.assertRaisesRegex(agy_quota.QuotaError, "^quota_schema_changed$"):
+                agy_quota.read_quota(command=COMMAND, home=HOME, runner=runner(body=body), now=lambda: SPENT_AT)
+
+    def test_disabled_bucket_ends_with_its_groups_weekly_window(self):
+        document = {**available(SPENT_AT), "groups": copy.deepcopy(SPENT_GROUPS)}
+        rows = agy_quota.current_buckets(document, SPENT_AT)
+        self.assertIn({"group": "Claude and GPT models", "window": "5h", "disabled": True}, rows)
+        after = datetime(2026, 12, 2, 5, 0, tzinfo=timezone.utc)
+        self.assertEqual([(row["group"], row["window"]) for row in agy_quota.current_buckets(document, after)],
+                         [("Gemini Models", "weekly")])
+
+    def test_published_disabled_flag_must_be_the_boolean_true(self):
+        for name, flag in (("integer one", 1), ("float one", 1.0)):
+            groups = copy.deepcopy(SPENT_GROUPS)
+            groups[1]["buckets"][1] = {"window": "5h", "disabled": flag}
+            with self.subTest(name):
+                kept = agy_quota.validate({**available(SPENT_AT), "groups": groups}, SPENT_AT)["groups"]
+                self.assertEqual(kept, [SPENT_GROUPS[0], {"name": "Claude and GPT models",
+                                                          "buckets": [SPENT_GROUPS[1]["buckets"][0]]}])
+
+    def test_a_partly_valid_publication_keeps_its_valid_groups(self):
+        """Gemini readable, another group malformed: load_quota keeps Gemini instead of returning nothing."""
+        groups = copy.deepcopy(SPENT_GROUPS) + [
+            {"name": "Gemini Models", "buckets": [{"window": "weekly", "remaining_fraction": 0.1, "resets_at": 1}]},
+            {"name": "", "buckets": []}, {"name": "Broken", "buckets": "none"}, "not a group",
+            {"name": "Huge", "buckets": [{"window": "weekly", "remaining_fraction": 10 ** 309,
+                                          "resets_at": SPENT_GROUPS[0]["buckets"][0]["resets_at"]}]}]
+        groups[1]["buckets"][1] = {"window": "5h", "disabled": 1}
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "agy-quota-v1.json"
+            path.write_text(json.dumps({**available(SPENT_AT), "groups": groups}))
+            path.chmod(0o600)
+            document, reason = agy_quota.load_quota(path, SPENT_AT)
+        self.assertIsNone(reason)
+        # A named group with nothing readable stays, empty, so its absence is never read as spent or gone.
+        self.assertEqual([g["name"] for g in document["groups"]],
+                         ["Gemini Models", "Claude and GPT models", "Broken", "Huge"])
+        self.assertEqual([g["buckets"] for g in document["groups"][2:]], [[], []])
+        self.assertEqual(document["groups"][0], SPENT_GROUPS[0], "a repeated group name keeps the first")
+        # Nothing valid at all is unknown with a reason, never an empty reading.
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "agy-quota-v1.json"
+            path.write_text(json.dumps({**available(SPENT_AT), "groups": [{"name": "Broken", "buckets": "none"}]}))
+            path.chmod(0o600)
+            self.assertEqual(agy_quota.load_quota(path, SPENT_AT), (None, "invalid_quota_window"))
+
+    def test_malformed_rows_are_dropped_one_by_one(self):
+        rows = agy_quota.current_buckets({**available(SPENT_AT), "groups": copy.deepcopy(SPENT_GROUPS)}, SPENT_AT)
+        bad = [{"group": [], "window": "weekly", "remaining_fraction": 0.5, "resets_at": rows[0]["resets_at"]},
+               {"group": "Claude and GPT models", "window": "5h", "disabled": 1},
+               {"group": "Gemini Models", "window": "weekly", "remaining_fraction": True, "resets_at": rows[0]["resets_at"]},
+               "not a row"]
+        self.assertEqual(agy_quota.current_rows(bad + rows, SPENT_AT), rows)
 
     def test_command_failures_have_stable_codes(self):
         for code, run in (
@@ -227,10 +409,12 @@ class AgyQuotaReadTests(unittest.TestCase):
                          dict(agy_quota.failure_document("agy_command_failed", NOW), reason="made_up")):
             with self.assertRaises(agy_quota.QuotaError):
                 agy_quota.validate(document, NOW)
+        # A bucket with an extra field is dropped on its own; the rest of the reading stays.
         document = available()
         document["groups"][0]["buckets"][0]["used"] = 1
-        with self.assertRaisesRegex(agy_quota.QuotaError, "invalid_quota_window"):
-            agy_quota.validate(document, NOW)
+        kept = agy_quota.validate(document, NOW)["groups"]
+        self.assertEqual([b["window"] for b in kept[0]["buckets"]], ["5h"])
+        self.assertEqual(len(kept), len(document["groups"]))
 
     def test_load_quota_returns_reason_for_each_state(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -427,6 +611,29 @@ class AgyQuotaMetricTests(unittest.TestCase):
         self.assertNotIn(("Gemini Models", "5h"), windows)
         self.assertIn(("Claude and GPT models", "5h"), windows)
 
+    def test_a_disabled_bucket_reaches_the_snapshot_as_disabled(self):
+        with tempfile.TemporaryDirectory() as directory:
+            document = {**available(SPENT_AT), "groups": copy.deepcopy(SPENT_GROUPS)}
+            metric = self.render(directory, document, now=SPENT_AT)["relay.agy.quota"]
+        self.assertEqual(metric["status"], "available")
+        self.assertIn({"group": "Claude and GPT models", "window": "5h", "disabled": True}, metric["value"])
+
+    def test_unused_buckets_reach_the_snapshot_and_the_query_as_full(self):
+        """Today's two-group answer, end to end: publish, snapshot, then the query's re-judgement."""
+        from pulse_stats import query
+        document = agy_quota.read_quota(command=COMMAND, home=HOME, runner=runner(body=UNUSED),
+                                        now=lambda: UNUSED_AT)
+        now = UNUSED_AT + timedelta(minutes=5)
+        with tempfile.TemporaryDirectory() as directory:
+            metric = self.render(directory, document, now=now)["relay.agy.quota"]
+        self.assertEqual((metric["status"], metric["value"], metric["reason"]), ("available", UNUSED_ROWS, None))
+        judged = query._agy_quota_now(metric, now)
+        self.assertEqual((judged["status"], judged["state"], judged["value"]), ("available", "current", UNUSED_ROWS))
+        # Only unused buckets left (Gemini's windows reset): still a current reading, not unknown.
+        only = [row for row in UNUSED_ROWS if row["group"] == "Claude and GPT models"]
+        judged = query._agy_quota_now({**metric, "value": only}, now)
+        self.assertEqual((judged["status"], judged["value"]), ("available", only))
+
     def test_unavailable_states_are_unknown_with_reason(self):
         for name, document, reason, has_time in (
             ("missing", None, "quota_source_unavailable", False),
@@ -437,6 +644,35 @@ class AgyQuotaMetricTests(unittest.TestCase):
                 metric = self.render(directory, document)["relay.agy.quota"]
                 self.assertEqual((metric["status"], metric["value"], metric["reason"]), ("unknown", None, reason))
                 self.assertEqual(metric["observed_at"] is not None, has_time)
+
+    def test_no_current_bucket_says_reset_only_when_a_reset_passed(self):
+        """Resets beyond 8 days are an invalid reading, not 配额窗口已重置; a passed reset is."""
+        beyond = int((NOW + timedelta(days=9)).timestamp())
+        passed = int((NOW - timedelta(minutes=1)).timestamp())
+        for name, resets, reason in (("beyond 8 days", [beyond], "invalid_quota_window"),
+                                     ("already passed", [passed], "quota_window_elapsed"),
+                                     ("one passed, one beyond", [beyond, passed], "quota_window_elapsed")):
+            groups = [{"name": "Gemini Models", "buckets": [{"window": window, "remaining_fraction": 0.5, "resets_at": at}
+                                                            for window, at in zip(("weekly", "5h"), resets)]}]
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                metric = self.render(directory, {**available(), "groups": groups})["relay.agy.quota"]
+                self.assertEqual((metric["status"], metric["value"], metric["reason"]), ("unknown", None, reason))
+                self.assertEqual(agy_quota.withheld_reason(agy_quota.flat_rows({"groups": groups}), NOW), reason)
+
+    def test_every_known_group_reaches_the_snapshot_even_without_a_current_weekly_reading(self):
+        """Shared with PanelViewModelTests: the published rows the App turns into its menu and rows."""
+        table = json.loads((pathlib.Path(__file__).parent / "fixtures/agy-group-cases.json").read_text())
+        now = datetime.fromisoformat(table["now"].replace("Z", "+00:00"))
+        for case in table["cases"]:
+            document = {**available(datetime.fromisoformat(table["observed"])), "groups": case["groups"]}
+            with self.subTest(case["name"]), tempfile.TemporaryDirectory() as directory:
+                metric = self.render(directory, document, now=now)["relay.agy.quota"]
+                self.assertEqual((metric["status"], metric["value"]), ("available", case["published"]))
+                # Published rows are stable under the query's re-judgement at the same time.
+                self.assertEqual(agy_quota.published_rows(metric["value"], now), case["published"])
+        self.assertFalse(agy_quota.valid_row({"group": "Gemini Models", "window": "weekly",
+                                              "withheld": "quota_window_elapsed"}), "a placeholder is never a reading")
+        self.assertFalse(agy_quota.withheld_row({"group": "Gemini Models", "window": "5h", "withheld": "invalid_quota_window"}))
 
     def test_without_a_configured_file_no_agy_metric_is_emitted(self):
         with tempfile.TemporaryDirectory() as directory:

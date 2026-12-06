@@ -84,7 +84,8 @@ export interface RelayHttpServerDeps {
   /** Re-project/compare placement before any live registry is mutated. */
   preflightPlacement?: () => void | (() => void);
   /** Deployment maintenance barrier (new turns and scheduled runs wait while held). */
-  maintenance?: Pick<MaintenanceBarrier, 'hold' | 'release' | 'status' | 'owns' | 'switchBarrier' | 'acquireSwitch'>;
+  maintenance?: Pick<MaintenanceBarrier, 'hold' | 'release' | 'status' | 'owns' | 'switchBarrier' | 'acquireSwitch'>
+    & Partial<Pick<MaintenanceBarrier,'renewSwitch'>>;
   /** Deliver a main-only collaboration contract into its holder conversation. */
   deliverCollaboration?: (request: CollabDeliveryRequest) => Promise<CollabDeliveryStatus>;
   /** An Agent's own scheduled jobs from a signed request (agent-jobs-auth.ts); absent where no scheduler runs. */
@@ -345,7 +346,8 @@ function maintenanceStatus(deps: RelayHttpServerDeps): Record<string, unknown> |
     // A waiting turn held only in memory would be lost by the restart.
     safeToRestart: schedulerAvailable&&sclIntents.available
       &&busyTenants.length===0&&runningJobs.length===0&&sclIntents.restartBlocking===0
-      &&!maintenance?.unsecured,
+      &&!maintenance?.unsecured
+      &&(!maintenance?.capabilities?.includes('turn-custody/1')||!maintenance.blocking||maintenance.custody?.confirmed===true),
   };
 }
 
@@ -846,8 +848,8 @@ async function handleJobRun(req: IncomingMessage, res: ServerResponse,
       return;
     }
     const maintenance = /maintenance/i.test(result.errorMessage ?? '');
-    sendJson(res, maintenance ? 503 : 409, { ok: false, error: maintenance ? 'maintenance_hold' : 'job_running',
-      jobId, message: result.errorMessage });
+    const error = result.reasonCode === 'one_time_job' ? 'one_time_job' : maintenance ? 'maintenance_hold' : 'job_running';
+    sendJson(res, maintenance ? 503 : 409, { ok: false, error, jobId, message: result.errorMessage });
     return;
   }
   const acceptedAt = new Date().toISOString();
@@ -1008,7 +1010,7 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: RelayHttpS
       }
       const claim = { holder: body['holder'], transaction: body['transaction'], token: body['token'] };
       const result = action === 'acquire' ? deps.maintenance!.acquireSwitch({ ...claim, leaseMs: body['leaseMs'] })
-        : action === 'renew' ? switchBarrier.renew({ ...claim, leaseMs: body['leaseMs'] })
+        : action === 'renew' ? deps.maintenance!.renewSwitch?.({ ...claim, leaseMs: body['leaseMs'] })??switchBarrier.renew({ ...claim, leaseMs: body['leaseMs'] })
         : action === 'release' ? switchBarrier.release(claim)
         : switchBarrier.breakBarrier({ transaction: body['transaction'], operator: body['operator'], reason: body['reason'] });
       if (!result.ok) {
@@ -1021,7 +1023,7 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: RelayHttpS
         ...(result.recovered ? { recovered: true } : {}),
         ...(result.alreadyReleased ? { alreadyReleased: true } : {}),
         // Acquire answers with the restart-decision snapshot taken under the barrier.
-        ...(action === 'acquire' ? { status: maintenanceStatus(deps) ?? null } : {}) });
+        ...(action === 'acquire'||action === 'renew' ? { status: maintenanceStatus(deps) ?? null } : {}) });
       return;
     }
   }

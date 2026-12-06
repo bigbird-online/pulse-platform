@@ -74,13 +74,15 @@ def normalize_usage(runtime: str, usage: object, *, mapping: str | None = None,
         except TokenSemanticsError as exc:
             raise ReceiptError(str(exc)) from exc
     elif runtime == "agy":
-        # agy input_tokens excludes cache reads; output_tokens includes thinking.
-        # Its CLI reports no cache-write class. Only for Gemini is it known to be
-        # 0 (agy ACP reports cachedWriteTokens 0, wi666 N01 h02); agy's Claude,
-        # GPT-OSS or an unknown model may write cache: unknown, never 0.
+        # agy input_tokens excludes cache reads and includes what the step writes
+        # to cache; output_tokens includes thinking. agy reports no cache-write
+        # class: Gemini writes none (agy ACP reports cachedWriteTokens 0, wi666
+        # N01 h02), and a Claude step's input is read back as the next step's
+        # cache read (cache_read[n+1] = input[n] + cache_read[n], Oracle agy
+        # transcripts 2026-11-25). The writes are inside input_tokens, so the
+        # separate class is a known 0 and they are valued at the input rate.
         i, r, o = count("input_tokens"), count("cache_read_tokens"), count("output_tokens")
-        gemini = isinstance(model, str) and model.startswith("gemini-")
-        w = 0 if gemini and any(v is not None for v in (i, r, o)) else None
+        w = 0 if any(v is not None for v in (i, r, o)) else None
     else:
         i = count("input_tokens", "inputTokens")
         r = count("cache_read_input_tokens", "cacheReadInputTokens")
@@ -127,6 +129,22 @@ def _pi_model_refines(prior: Receipt, current: Receipt) -> bool:
         and all(old.get(k) == new.get(k) for k in set(old) | set(new)
                 if k not in {"model", "provider"})
         and old.get("provider") in {None, new.get("provider")})
+
+
+def _agy_cache_write_refines(prior: Receipt, current: Receipt) -> bool:
+    """The same agy quantity read again under the current rule: only the cache-write
+    class changed, from unknown to the known 0 inside input_tokens. Same entity,
+    producer, time, model and native counts; every other field identical."""
+    old, new = prior.payload, current.payload
+    if not (prior.kind == current.kind == "usage" and prior.entity_ref == current.entity_ref
+            and prior.producer == current.producer and prior.occurred_at == current.occurred_at
+            and old.get("runtime") == new.get("runtime") == "agy"
+            and isinstance(old.get("tokens"), Mapping) and isinstance(new.get("tokens"), Mapping)):
+        return False
+    return (old["tokens"].get("cache_write") is None and new["tokens"].get("cache_write") == 0
+            and any(new["tokens"].get(k) is not None for k in TOKEN_FIELDS if k != "cache_write")
+            and all(old["tokens"].get(k) == new["tokens"].get(k) for k in TOKEN_FIELDS if k != "cache_write")
+            and all(old.get(k) == new.get(k) for k in set(old) | set(new) if k != "tokens"))
 
 
 def _revision(rows: list[Receipt], row: Receipt, *, histories: dict | None = None) -> None:
@@ -189,6 +207,13 @@ def _revision(rows: list[Receipt], row: Receipt, *, histories: dict | None = Non
                 # cannot undo the exact model evidence already recovered.
                 return
             if _pi_model_refines(last, row):
+                supersedes = last.fact_ref
+            # An agy quantity recorded when its cache writes were taken as unknown is
+            # read again with the known 0 class (writes are inside input_tokens): the
+            # corrected reading replaces it, even when final; the stale one never returns.
+            if _agy_cache_write_refines(row, last):
+                return
+            if _agy_cache_write_refines(last, row):
                 supersedes = last.fact_ref
         elif row.kind == "execution":
             terminal = last.payload["state"] in {"completed", "failed", "cancelled"}

@@ -1,3 +1,4 @@
+import { SUBSCRIPTION_NOTICE_SOURCE } from './subscription-limit.js';
 import type { QuotaRetry } from './types.js';
 
 /** A scheduled slot is retried once after a subscription limit; a second limit fails it. */
@@ -9,7 +10,9 @@ export const MAX_QUOTA_WAIT_MS = 48 * 3_600_000;
 /** Distinct slots of one job kept waiting at once; a slot beyond them is not kept waiting and fails. */
 export const MAX_PENDING_QUOTA_RETRIES = 8;
 
-const LIMIT = /hit your (?:session|weekly|usage) limit[^\n]*?\bresets\s+(?:([A-Za-z]{3,9})\s+(\d{1,2}),?\s+(?:at\s+)?)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\s*\(([^)]+)\)/i;
+// The reset is read only where the notice itself names it: "<notice> · resets <time> (<zone>)".
+const LIMIT = new RegExp(SUBSCRIPTION_NOTICE_SOURCE
+  + String.raw`[ \t]+·[ \t]+resets[ \t]+(?:([A-Za-z]{3,9})[ \t]+(\d{1,2}),?[ \t]+(?:at[ \t]+)?)?(\d{1,2})(?::(\d{2}))?[ \t]*(am|pm)[ \t]*\(([^)\r\n]+)\)`, 'im');
 const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
 
 function localParts(at: Date, zone: string): { month: number; day: number; hour: number; minute: number } {
@@ -21,14 +24,16 @@ function localParts(at: Date, zone: string): { month: number; day: number; hour:
 
 /**
  * The instant a Claude subscription limit announced in `text` resets, e.g.
- * "You've hit your session limit · resets 5:20pm (Asia/Taipei)". Undefined when
+ * "You've hit your session limit · resets 5:20pm (Asia/Taipei)" or "You've hit
+ * your 5-hour limit · resets 5:40am (Asia/Taipei)". Undefined when
  * the text carries no such limit, the zone is unknown, or the reset is not
  * within MAX_QUOTA_WAIT_MS. Callers pass every output stream the runtime wrote.
  */
 export function subscriptionResetAt(text: string, now: Date): Date | undefined {
   const match = LIMIT.exec(text);
   if (!match) return undefined;
-  const [, monthName, dayText, hourText, minuteText, meridiem, zone] = match;
+  // Group 1 is the notice's "hit your … limit".
+  const [, , monthName, dayText, hourText, minuteText, meridiem, zone] = match;
   const hour = (Number(hourText) % 12) + (meridiem!.toLowerCase() === 'pm' ? 12 : 0);
   const minute = Number(minuteText ?? 0);
   const month = monthName ? MONTHS.indexOf(monthName.slice(0, 3).toLowerCase()) + 1 : undefined;
@@ -96,16 +101,40 @@ export function pendingQuotaRetry(prior: QuotaRetry[] | undefined, run: Finished
   return nextQuotaRetries(prior, run, currentDefinition)?.find(item => item.scheduledFor === run.scheduledFor);
 }
 
+/** Whether this retry's run has been started (its claim is on disk), whatever came of it. */
+function started(item: QuotaRetry): boolean {
+  return item.startedAttempt === item.attempts;
+}
+
 /**
  * The earliest slot to run again now: its limit has reset, it belongs to the
- * current definition, and it is not older than that definition's activation.
+ * current definition, it is not older than that definition's activation, and
+ * its retry has not been started.
  */
 export function dueQuotaRetry(retries: QuotaRetry[] | undefined,
   state: { definitionHash?: string; activatedAt?: string }, now: Date): Date | undefined {
   const floor = state.activatedAt ? Date.parse(state.activatedAt) : -Infinity;
-  const due = (retries ?? []).find(item => item.definitionHash === state.definitionHash
+  const due = (retries ?? []).find(item => item.definitionHash === state.definitionHash && !started(item)
     && item.attempts <= MAX_QUOTA_RETRIES && Date.parse(item.scheduledFor) >= floor && Date.parse(item.notBefore) <= now.getTime());
   return due ? new Date(due.scheduledFor) : undefined;
+}
+
+/**
+ * The retries with the one of `scheduledFor` marked started (`startedAttempt`),
+ * when a run of that slot is about to start as its due retry; undefined when
+ * the run is no such retry. The caller makes the mark durable before the run starts.
+ */
+export function claimQuotaRetry(retries: QuotaRetry[] | undefined, scheduledFor: string,
+  state: { definitionHash?: string; activatedAt?: string }, now: Date): QuotaRetry[] | undefined {
+  const due = dueQuotaRetry(retries, state, now);
+  if (!due || due.toISOString() !== new Date(scheduledFor).toISOString()) return undefined;
+  return retries!.map(item => item.scheduledFor === scheduledFor && item.definitionHash === state.definitionHash
+    ? { ...item, startedAttempt: item.attempts } : item);
+}
+
+/** The retries a scheduler that died while running them left started; each is spent, never run again. */
+export function interruptedQuotaRetries(retries: QuotaRetry[] | undefined): QuotaRetry[] {
+  return (retries ?? []).filter(started);
 }
 
 /**

@@ -256,5 +256,84 @@ class TailTest(unittest.TestCase):
         self.assertEqual(self.tombstones(), [("usage_events", '["n1","cc","m2",""]')])
 
 
+    def test_declaration_evidence_and_session_pointers_are_reconciled(self):
+        """只记录不一致条数：每条记录按 call_id 核 wi_claims；每个会话核指针指向最新已落定的主线声明。"""
+        from datetime import datetime, timezone
+        from pulse_compute_cost import wi_evidence
+        declare = "mcp__pulse-request-purpose__declare_session_wi"
+        wi, other = "wi_20261127_089", "wi_20261127_090"
+        rows = [{"type": "user", "sessionId": SID, "promptId": "p1", "timestamp": "2026-11-20T01:00:00Z",
+                 "message": {"role": "user", "content": "做事"}}]
+        for call, value, second in (("toolu_a", wi, 1), ("toolu_b", "none", 3)):
+            rows += [{"type": "assistant", "sessionId": SID, "timestamp": f"2026-11-20T01:00:0{second}Z",
+                      "message": {"content": [{"type": "tool_use", "id": call, "name": declare, "input": {"wi": value}}]}},
+                     {"type": "user", "sessionId": SID, "promptId": "p1", "timestamp": f"2026-11-20T01:00:0{second + 1}Z",
+                      "message": {"content": [{"type": "tool_result", "tool_use_id": call, "content": "{}"}]}}]
+        self.file.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        evidence = Path(self.tmp.name) / "wi-evidence"
+
+        def record(call, value, at, agent=""):
+            self.assertTrue(wi_evidence.append(wi_evidence.record(
+                runtime="cc", session_id=SID, agent_id=agent, call_id=call, tool="declare", wi=value,
+                started_at=at, ended_at=at, ok=True), evidence))
+        record("toolu_a", wi, "2026-11-20T01:00:02.000000Z")
+        record("toolu_b", "none", "2026-11-20T01:00:04.000000Z")
+        self.assertNotIn("wi_evidence_checked", self.run_tail())
+        pointer = wi_evidence.current_path(evidence, "cc", SID)
+        latest = pointer.read_bytes()
+        conn = sqlite3.connect(self.db)
+        try:
+            def counts(at=datetime(2026, 11, 21, tzinfo=timezone.utc)):
+                found = tail.evidence_reconciliation(conn, "n1", evidence, now=at.timestamp())
+                return found["wi_evidence_checked"], found["wi_evidence_mismatched"]
+            self.assertEqual(counts(), (3, 0))                  # 两条记录、一个会话，都对上
+            pointer.write_bytes(latest.replace(b"toolu_b", b"toolu_a"))
+            self.assertEqual(counts(), (3, 1))                  # 指针落后于最新声明
+            pointer.unlink()
+            self.assertEqual(counts(), (3, 1))                  # 指针缺失
+            pointer.write_bytes(latest.replace(b'"wi": "none"', f'"wi": "{wi}"'.encode()))
+            self.assertIn(b'"call_id": "toolu_b"', pointer.read_bytes())
+            self.assertEqual(counts(), (3, 1))                  # 较新的 none 被改回旧 WI，call_id 照留
+            pointer.write_bytes(latest.replace(b"pulse_wi_current/v1", b"pulse_wi_current/v0"))
+            self.assertEqual(counts(), (3, 1))                  # schema 无效
+            pointer.write_bytes(latest.replace(b'"runtime": "cc"', b'"runtime": "codex"'))
+            self.assertEqual(counts(), (3, 1))                  # 运行时不对
+            for key in ("wi", "declared_at", "call_id", "session_id"):   # 字段类型坏：只记这个会话一条，不抛错
+                bad = json.loads(latest)
+                bad[key] = [bad[key]]
+                pointer.write_text(json.dumps(bad))
+                self.assertEqual(counts(), (3, 1), key)
+            pointer.write_text(json.dumps([1]))
+            self.assertEqual(counts(), (3, 1))
+            pointer.write_bytes(latest)
+            # 宽限期内又声明了一次：指针已指向它也算对上；这条记录本轮不核
+            record("toolu_c", wi, "2026-11-20T23:55:00.000000Z")
+            self.assertEqual(counts(), (3, 0))
+            pointer.write_bytes(latest)                         # 仍停在已落定的 toolu_b 也算对上
+            self.assertEqual(counts(), (3, 0))
+            record("toolu_s", other, "2026-11-20T01:00:05.000000Z", agent="sub1")   # 会话记录里没有
+            self.assertEqual(counts(), (4, 1))
+            self.assertEqual(wi_evidence.current_path(evidence, "cc", SID).read_bytes(), latest)  # 子代理不动指针
+            # 一个会话的指针类型坏，其余会话照常核：坏的记一条，好的对上（记录本身不在 wi_claims，各记一条）。
+            other_root = Path(self.tmp.name) / "wi-evidence-2"
+            sessions = ("00000000-0000-4000-8000-0000000000a1", "00000000-0000-4000-8000-0000000000a2")
+            for session in sessions:
+                self.assertTrue(wi_evidence.append(wi_evidence.record(
+                    runtime="cc", session_id=session, agent_id="", call_id=f"toolu_{session[-2:]}", tool="declare",
+                    wi=wi, started_at="2026-11-20T01:00:02.000000Z", ended_at="2026-11-20T01:00:02.000000Z", ok=True),
+                    other_root))
+            broken = wi_evidence.current_path(other_root, "cc", sessions[0])
+            bad = json.loads(broken.read_bytes())
+            bad["wi"] = [wi]
+            broken.write_text(json.dumps(bad))
+            found = tail.evidence_reconciliation(conn, "n1", other_root,
+                                                 now=datetime(2026, 11, 21, tzinfo=timezone.utc).timestamp())
+            self.assertEqual((found["wi_evidence_checked"], found["wi_evidence_mismatched"]), (4, 3))
+        finally:
+            conn.close()
+        out = self.run_tail(evidence_root=evidence)
+        self.assertIn("wi_evidence_mismatched", out)
+        self.assertEqual(self.run_tail(evidence_root=Path(self.tmp.name) / "absent")["wi_evidence_checked"], 0)
+
 if __name__ == "__main__":
     unittest.main()

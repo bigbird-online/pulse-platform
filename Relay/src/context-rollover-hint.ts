@@ -1,6 +1,10 @@
 /**
  * Tell an Agent that it should roll its WI over to a fresh session of itself:
- * the context is nearly full or has been compacted repeatedly. Compactions are
+ * the context has been compacted repeatedly and is full again. The rollover
+ * hint needs both: the configured compaction count (default 3) and committed
+ * occupancy past OCCUPANCY_HINT_TOKENS. Compactions alone, with the context
+ * since compacted down, prompt nothing; occupancy alone prompts only the
+ * occupancy line below; unknown occupancy prompts no rollover. Compactions are
  * counted per native CC session in print mode, the mode whose stream carries
  * `compact_boundary`. Two private files hold them: the rollover state, which
  * restores a resumed session's count after a Relay restart or a process kill
@@ -8,11 +12,19 @@
  * `pulse.stats.context_compactions/v1`, a bounded publication window. Each
  * compaction counts toward the WI the session had then, so a later declaration
  * relabels the session without moving earlier compactions; after a restart the
- * newer of the two copies restores the count. From the
- * configured compaction count on, every ordinary turn of that session carries
- * the hint, human or Host delivery alike, until the session is replaced. The
- * hint opens the message so that trailing provenance references stay last; the
- * Agent decides, and the core still checks the request.
+ * newer of the two copies restores the count. While both conditions hold,
+ * every ordinary turn of that session carries the hint, human or Host delivery
+ * alike, until the session is replaced. The hint opens the message so that
+ * trailing provenance references stay last; the Agent decides, and the core
+ * still checks the request.
+ *
+ * Separately, in CC print mode only, an ordinary turn of a session whose
+ * committed occupancy is past OCCUPANCY_HINT_TOKENS opens with the occupancy
+ * line instead, unless the rollover hint applies. The pool commits occupancy
+ * (`context-usage`) from the main-thread usage of a turn attempt that ended in
+ * its own successful result; a compaction clears it, and it is kept in memory
+ * only. The line names request_compact only when the receiving process
+ * registered it.
  */
 import { lstatSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -20,8 +32,9 @@ import type {StreamJsonMessage} from './types.js';
 import {bindHumanMessageProof,collaborationRef,humanMessageProof} from './collaboration-capture.js';
 import {writePrivateJson} from './cc-quota-observation.js';
 
-const DEFAULT_RATIO = 0.6;
 const DEFAULT_COMPACTIONS = 3;
+/** Committed occupancy above this many tokens: each ordinary turn names it, or asks for a rollover once compacted enough. */
+export const OCCUPANCY_HINT_TOKENS = 300_000;
 export const CONTEXT_COMPACTIONS_SCHEMA = 'pulse.stats.context_compactions/v1';
 export const CONTEXT_COMPACTIONS_PATH_ENV = 'PULSE_CONTEXT_COMPACTIONS_PATH';
 export const CONTEXT_ROLLOVER_STATE_SCHEMA = 'pulse.relay.context_rollover_sessions/v1';
@@ -176,17 +189,24 @@ export function readContextRolloverState(path: string): Map<string, RolloverStat
   return result;
 }
 
-type Seen = {tenant: string; ratio?: number; window?: number; tokens?: number; compactions: number; hinted: boolean;
+type Seen = {tenant: string; ratio?: number; window?: number; tokens?: number; occupied?: number; compactions: number;
   ref?: string; declared?: string; bound?: string; first?: string; last?: string; byWi: Map<string | null, number>};
 export type HintContext = {sessionId?: string; wi?: string};
 
 export function rolloverHintText(ratio: number | undefined, compactions: number): string {
-  const used = ratio === undefined ? undefined : `${Math.round(ratio * 100)}%`;
-  const state = compactions
-    ? `本会话已压缩 ${compactions} 次${used ? `（上下文约 ${used}）` : ''}`
-    : `本会话上下文已用约 ${used ?? '未知'}`;
-  return `[Host 上下文提醒，不是人类决定：${state}。若你持有仍有工作的 WI，现在先记 checkpoint（已完成、待办、下一步），`
-    + '再对该 WI 执行 request_rollover 并结束本轮；Host 会在新会话里接续。]';
+  const used = ratio === undefined ? '' : `（上下文约 ${Math.round(ratio * 100)}%）`;
+  return `[Host 上下文提醒，不是人类决定：本会话已压缩 ${compactions} 次${used}。若你持有仍有工作的 WI，现在照 pulse_work_item 说明的“换会话”交接。]`;
+}
+
+/** Committed occupancy past OCCUPANCY_HINT_TOKENS; unknown occupancy is not. */
+function full(occupied: number | undefined): occupied is number {
+  return occupied !== undefined && occupied > OCCUPANCY_HINT_TOKENS;
+}
+
+/** The occupancy line; it names request_compact only to a process that registered it (cc-compact.ts). */
+export function occupancyHintText(tokens: number, compactEntry = false): string {
+  return `[Relay] 上下文已用 ${Math.floor(tokens / 10_000)} 万 token（过 ${OCCUPANCY_HINT_TOKENS / 10_000} 万）。`
+    + (compactEntry ? '需要压缩时可调用 request_compact（note 填一行摘要要求），本轮结束后 Relay 压缩本会话。' : '');
 }
 
 /** The acknowledgements `declare_session_wi` returns on success (ComputeCost mcp_request_purpose). */
@@ -239,7 +259,7 @@ export class ContextRolloverHints {
     const key = JSON.stringify([tenantId, sessionId ?? null]);
     let row = this.seen.get(key);
     if (row) return row;
-    row = {tenant: tenantId, compactions: 0, hinted: false, byWi: new Map()};
+    row = {tenant: tenantId, compactions: 0, byWi: new Map()};
     if (sessionId) {
       row.ref = compactionSessionRef(sessionId);
       const saved = newer<CompactedSession | RolloverStateSession>(
@@ -317,6 +337,7 @@ export class ContextRolloverHints {
       const wi = row.declared ?? row.bound ?? null;
       row.byWi.set(wi, (row.byWi.get(wi) ?? 0) + 1);
       row.tokens = undefined;
+      row.occupied = undefined;
       row.last = this.now().toISOString();
       row.first ??= row.last;
       this.persist(row);
@@ -347,18 +368,34 @@ export class ContextRolloverHints {
   }
 
   /**
-   * The hint for this turn of the session: every turn once it reached the
-   * compaction threshold, otherwise once when the context passed the occupancy
-   * threshold.
+   * The WI the session last declared with a WI (a `none` declaration leaves it),
+   * as this Relay process observed it; after a restart, the WI the session's
+   * compaction record names, which may be the WI the session was bound to.
+   */
+  declared(tenantId: string, sessionId?: string): string | undefined {
+    return this.row(tenantId, sessionId).declared;
+  }
+
+  /** The session's occupancy as the pool committed it (CC print mode); in memory only. */
+  occupy(tenantId: string, tokens: number, sessionId?: string): void {
+    if (Number.isFinite(tokens) && tokens > 0) this.row(tenantId, sessionId).occupied = tokens;
+  }
+
+  /** The occupancy line for this turn of the session, past the threshold; it never asks for a handover. */
+  occupancyHint(tenantId: string, sessionId?: string, compactEntry = false): string | undefined {
+    const occupied = this.row(tenantId, sessionId).occupied;
+    return full(occupied) ? occupancyHintText(occupied, compactEntry) : undefined;
+  }
+
+  /**
+   * The rollover hint for this turn of the session: every turn while it has
+   * reached the compaction threshold and its committed occupancy is past
+   * OCCUPANCY_HINT_TOKENS; none while the occupancy is lower or unknown.
    */
   take(tenantId: string, sessionId?: string): string | undefined {
     const row = this.row(tenantId, sessionId);
-    const ratio = positive(this.env.RELAY_ROLLOVER_HINT_RATIO, DEFAULT_RATIO);
     const compactions = positive(this.env.RELAY_ROLLOVER_HINT_COMPACTIONS, DEFAULT_COMPACTIONS);
-    if (row.compactions >= compactions) return rolloverHintText(row.ratio, row.compactions);
-    if (row.hinted || (row.ratio ?? 0) < ratio) return undefined;
-    row.hinted = true;
-    return rolloverHintText(row.ratio, row.compactions);
+    return row.compactions >= compactions && full(row.occupied) ? rolloverHintText(row.ratio, row.compactions) : undefined;
   }
 
   /** Drop the tenant's in-memory facts; recorded compactions stay and return if the same session resumes. */
@@ -382,7 +419,13 @@ export function carriesRolloverHint(message: StreamJsonMessage): boolean {
   return !/^\s*(?:\/|<|SCL_HOST_)/.test(messageText(message));
 }
 
-const HINT_OPENING = /^\[Host 上下文提醒，不是人类决定：[^\]]*\]\n\n/;
+/**
+ * The message field naming the hint Relay opened this message with, set where
+ * the hint is written. It is a plain field, so it travels with the message
+ * into a persisted queue record; only the opening it names is ever removed.
+ * Text the human wrote is never taken for a hint, whatever it says.
+ */
+export const RELAY_OPENING_HINT = 'relay_opening_hint';
 
 function withProof(message: StreamJsonMessage, next: StreamJsonMessage): StreamJsonMessage {
   const proof = humanMessageProof(message);
@@ -392,25 +435,29 @@ function withProof(message: StreamJsonMessage, next: StreamJsonMessage): StreamJ
 
 /**
  * The same message, with its provenance, without the hint an earlier dispatch
- * of the same turn opened it with (a replay or a resumed record); unchanged
- * when it opens with none.
+ * of the same turn opened it with (a replay or a resumed record), as its
+ * RELAY_OPENING_HINT field names it; unchanged when it names none or the text
+ * no longer opens with it.
  */
 export function withoutRolloverHint(message: StreamJsonMessage): StreamJsonMessage {
+  const hint = message[RELAY_OPENING_HINT];
+  if (typeof hint !== 'string') return message;
+  const {[RELAY_OPENING_HINT]: _hint, ...unmarked} = message;
+  const opening = hint + '\n\n';
   const blocks = Array.isArray(message.content) ? message.content : undefined;
   if (blocks) {
-    const opening = blocks[0] as {type?: unknown; text?: unknown} | undefined;
-    if (opening?.type !== 'text' || typeof opening.text !== 'string' || !HINT_OPENING.test(opening.text)) return message;
-    const rest = opening.text.replace(HINT_OPENING, '');
-    return withProof(message, {...message, content: rest ? [{...opening, text: rest}, ...blocks.slice(1)] : blocks.slice(1)});
+    const first = blocks[0] as {type?: unknown; text?: unknown} | undefined;
+    if (first?.type !== 'text' || first.text !== opening) return message;
+    return withProof(message, {...unmarked, content: blocks.slice(1)});
   }
   const text = String(message.content ?? '');
-  return HINT_OPENING.test(text) ? withProof(message, {...message, content: text.replace(HINT_OPENING, '')}) : message;
+  return text.startsWith(opening) ? withProof(message, {...unmarked, content: text.slice(opening.length)}) : message;
 }
 
 /** The same message, with its provenance, and the one current hint opening its text. */
 export function withRolloverHint(message: StreamJsonMessage, hint: string): StreamJsonMessage {
   const base = withoutRolloverHint(message);
   return withProof(message, Array.isArray(base.content)
-    ? {...base, content: [{type: 'text', text: hint + '\n\n'}, ...base.content]}
-    : {...base, content: hint + '\n\n' + String(base.content ?? '')});
+    ? {...base, [RELAY_OPENING_HINT]: hint, content: [{type: 'text', text: hint + '\n\n'}, ...base.content]}
+    : {...base, [RELAY_OPENING_HINT]: hint, content: hint + '\n\n' + String(base.content ?? '')});
 }

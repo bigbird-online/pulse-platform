@@ -1,0 +1,604 @@
+{
+ "_comment": "One publication per case, read by both sides: test_query.py runs the pulse_stats query on it (cost: total, rows, group by agent, filter by agent, parent-WI family and PR cost; wi: the parent WI), CostDashboardTests decodes it in the App and renders the parent WI row's detail. Both must reach the same completeness verdict. attribution_unknown only says which WI the usage belongs to; it never makes an amount the priced part. A publication-level collection_backlog makes every amount in it incomplete.",
+ "cases": [
+  {
+   "name": "attribution gap only: every event priced, the amount is complete",
+   "collection_backlog": null,
+   "work_items": [
+    {
+     "id": "wi_20261127_089",
+     "title": "Stats 产出与成本",
+     "summary": null,
+     "status": "active"
+    },
+    {
+     "id": "wi_20261127_265",
+     "title": "Antigravity 计价",
+     "summary": null,
+     "status": "active",
+     "parent": "wi_20261127_089"
+    }
+   ],
+   "view": {
+    "period": "month",
+    "dimension": "activity",
+    "source_schema": "computecost_collaboration_query/v1",
+    "query": {
+     "from_date": "2026-12-01",
+     "to_date": "2026-12-03",
+     "timezone": "Asia/Shanghai",
+     "scope": "activity",
+     "group_by": [
+      "agent",
+      "wi",
+      "entrypoint",
+      "node",
+      "runtime",
+      "model"
+     ],
+     "watermark": 1
+    },
+    "watermark": 1,
+    "report_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "summary": {
+     "cost": {
+      "machine_cash_usd": null,
+      "partial_machine_cash_usd": "15.37",
+      "cash_basis": "openrouter_standard_token_cash",
+      "reasons": [
+       "attribution_unknown"
+      ],
+      "unpriced": [],
+      "anomalies": [
+       "attribution_unknown"
+      ],
+      "proof_gaps": [],
+      "priced_machine_cash_usd": "15.37",
+      "priced_event_count": 3
+     },
+     "usage": {
+      "known_total_tokens": 90,
+      "event_count": 3,
+      "source_coverage": "unknown",
+      "wi_inventory_coverage": "unknown"
+     }
+    },
+    "groups": [
+     {
+      "key": {
+       "agent": "amanda",
+       "wi": "wi_20261127_089",
+       "entrypoint": "telegram",
+       "node": "ownermac",
+       "runtime": "agy",
+       "model": "gemini-4-neon"
+      },
+      "cost": {
+       "machine_cash_usd": "10",
+       "partial_machine_cash_usd": null,
+       "cash_basis": "openrouter_standard_token_cash",
+       "reasons": [],
+       "unpriced": []
+      },
+      "usage": {
+       "tokens": {},
+       "event_count": 2,
+       "known_total_tokens": 60
+      }
+     },
+     {
+      "key": {
+       "agent": "amanda",
+       "wi": "unassigned",
+       "entrypoint": "telegram",
+       "node": "ownermac",
+       "runtime": "agy",
+       "model": "gemini-4-neon"
+      },
+      "cost": {
+       "machine_cash_usd": null,
+       "partial_machine_cash_usd": "5.37",
+       "cash_basis": "openrouter_standard_token_cash",
+       "reasons": [
+        "attribution_unknown"
+       ],
+       "unpriced": [],
+       "anomalies": [
+        "attribution_unknown"
+       ],
+       "proof_gaps": []
+      },
+      "usage": {
+       "tokens": {},
+       "event_count": 1,
+       "known_total_tokens": 30
+      }
+     }
+    ],
+    "work_item_families": [
+     {
+      "wi": "wi_20261127_089",
+      "children": [
+       "wi_20261127_265"
+      ],
+      "cost_usd": "10",
+      "cost_complete": true,
+      "pull_request_count": 1
+     }
+    ],
+    "pull_request_outputs": {
+     "status": "complete",
+     "reason": null,
+     "metric_scope": "wi_kernel_merged_pull_requests_in_period",
+     "count": 1,
+     "known_count": 1,
+     "work_items": [
+      {
+       "wi": "wi_20261127_089",
+       "count": 1,
+       "cost_usd": "10",
+       "cost_complete": true,
+       "cost_per_pull_request_usd": "10",
+       "pull_requests": [
+        {
+         "repository": "bigbird-online/PULSE",
+         "number": 1944,
+         "merge_commit": null,
+         "merged_at": "2026-12-02T03:00:00+00:00",
+         "score": 90,
+         "reviewed_rounds": 1,
+         "decision": "auto"
+        }
+       ]
+      }
+     ],
+     "unreadable_work_items": [],
+     "time_unknown_count": 0
+    }
+   },
+   "summary_complete": true,
+   "total_note": null,
+   "total_line": "按 API 报价折算 $15.37",
+   "rows_complete": [
+    true,
+    true
+   ],
+   "agent_complete": true,
+   "filtered_complete": true,
+   "family": {
+    "wi": "wi_20261127_089",
+    "complete": true,
+    "text": "含子 WI 合计（本 WI 与 1 个子 WI）：$10.00 · 1 个 PR",
+    "pull_request_cost_complete": true,
+    "pull_request_cost_text": "WI 本期 $10.00 · 每 PR $10.00",
+    "row_note": null
+   }
+  },
+  {
+   "name": "attribution gap and unpriced usage: the priced part",
+   "collection_backlog": null,
+   "work_items": [],
+   "view": {
+    "period": "month",
+    "dimension": "activity",
+    "source_schema": "computecost_collaboration_query/v1",
+    "query": {
+     "from_date": "2026-12-01",
+     "to_date": "2026-12-03",
+     "timezone": "Asia/Shanghai",
+     "scope": "activity",
+     "group_by": [
+      "agent",
+      "wi",
+      "entrypoint",
+      "node",
+      "runtime",
+      "model"
+     ],
+     "watermark": 1
+    },
+    "watermark": 1,
+    "report_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "summary": {
+     "cost": {
+      "machine_cash_usd": null,
+      "partial_machine_cash_usd": "15.37",
+      "cash_basis": "openrouter_standard_token_cash",
+      "reasons": [
+       "attribution_unknown",
+       "incomplete_price_or_quantity"
+      ],
+      "unpriced": [
+       {
+        "fact_ref": "ccf1_x",
+        "reason": "price_unavailable"
+       }
+      ],
+      "anomalies": [
+       "attribution_unknown",
+       "incomplete_price_or_quantity"
+      ],
+      "proof_gaps": [],
+      "priced_machine_cash_usd": "15.37",
+      "priced_event_count": 2
+     },
+     "usage": {
+      "known_total_tokens": 90,
+      "event_count": 3,
+      "source_coverage": "unknown",
+      "wi_inventory_coverage": "unknown"
+     }
+    },
+    "groups": [
+     {
+      "key": {
+       "agent": "amanda",
+       "wi": "wi_20261127_089",
+       "entrypoint": "telegram",
+       "node": "ownermac",
+       "runtime": "agy",
+       "model": "gemini-4-neon"
+      },
+      "cost": {
+       "machine_cash_usd": "10",
+       "partial_machine_cash_usd": null,
+       "cash_basis": "openrouter_standard_token_cash",
+       "reasons": [],
+       "unpriced": []
+      },
+      "usage": {
+       "tokens": {},
+       "event_count": 1,
+       "known_total_tokens": 30
+      }
+     },
+     {
+      "key": {
+       "agent": "amanda",
+       "wi": "unassigned",
+       "entrypoint": "telegram",
+       "node": "ownermac",
+       "runtime": "agy",
+       "model": "gemini-4-neon"
+      },
+      "cost": {
+       "machine_cash_usd": null,
+       "partial_machine_cash_usd": "5.37",
+       "cash_basis": "openrouter_standard_token_cash",
+       "reasons": [
+        "attribution_unknown",
+        "incomplete_price_or_quantity"
+       ],
+       "unpriced": [
+        {
+         "fact_ref": "ccf1_x",
+         "reason": "price_unavailable"
+        }
+       ],
+       "anomalies": [
+        "attribution_unknown",
+        "incomplete_price_or_quantity"
+       ],
+       "proof_gaps": []
+      },
+      "usage": {
+       "tokens": {},
+       "event_count": 2,
+       "known_total_tokens": 60
+      }
+     }
+    ]
+   },
+   "summary_complete": false,
+   "total_note": "已计价部分",
+   "total_line": "已计价部分 $15.37 · 完整成本未知",
+   "rows_complete": [
+    true,
+    false
+   ],
+   "agent_complete": false,
+   "filtered_complete": false,
+   "family": null
+  },
+  {
+   "name": "coverage gap only: completeness unproved",
+   "collection_backlog": null,
+   "work_items": [],
+   "view": {
+    "period": "month",
+    "dimension": "activity",
+    "source_schema": "computecost_collaboration_query/v1",
+    "query": {
+     "from_date": "2026-12-01",
+     "to_date": "2026-12-03",
+     "timezone": "Asia/Shanghai",
+     "scope": "activity",
+     "group_by": [
+      "agent",
+      "wi",
+      "entrypoint",
+      "node",
+      "runtime",
+      "model"
+     ],
+     "watermark": 1
+    },
+    "watermark": 1,
+    "report_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "summary": {
+     "cost": {
+      "machine_cash_usd": null,
+      "partial_machine_cash_usd": "15.37",
+      "cash_basis": "openrouter_standard_token_cash",
+      "reasons": [
+       "source_coverage_unknown"
+      ],
+      "unpriced": [],
+      "anomalies": [],
+      "proof_gaps": [
+       "source_coverage_unknown"
+      ],
+      "priced_machine_cash_usd": "15.37",
+      "priced_event_count": 3
+     },
+     "usage": {
+      "known_total_tokens": 90,
+      "event_count": 3,
+      "source_coverage": "unknown",
+      "wi_inventory_coverage": "unknown"
+     }
+    },
+    "groups": [
+     {
+      "key": {
+       "agent": "amanda",
+       "wi": "wi_20261127_089",
+       "entrypoint": "telegram",
+       "node": "ownermac",
+       "runtime": "agy",
+       "model": "gemini-4-neon"
+      },
+      "cost": {
+       "machine_cash_usd": null,
+       "partial_machine_cash_usd": "10",
+       "cash_basis": "openrouter_standard_token_cash",
+       "reasons": [
+        "source_coverage_unknown"
+       ],
+       "unpriced": [],
+       "anomalies": [],
+       "proof_gaps": [
+        "source_coverage_unknown"
+       ]
+      },
+      "usage": {
+       "tokens": {},
+       "event_count": 2,
+       "known_total_tokens": 60
+      }
+     },
+     {
+      "key": {
+       "agent": "amanda",
+       "wi": "unassigned",
+       "entrypoint": "telegram",
+       "node": "ownermac",
+       "runtime": "agy",
+       "model": "gemini-4-neon"
+      },
+      "cost": {
+       "machine_cash_usd": null,
+       "partial_machine_cash_usd": "5.37",
+       "cash_basis": "openrouter_standard_token_cash",
+       "reasons": [
+        "source_coverage_unknown"
+       ],
+       "unpriced": [],
+       "anomalies": [],
+       "proof_gaps": [
+        "source_coverage_unknown"
+       ]
+      },
+      "usage": {
+       "tokens": {},
+       "event_count": 1,
+       "known_total_tokens": 30
+      }
+     }
+    ]
+   },
+   "summary_complete": false,
+   "total_note": "完整性未证明",
+   "total_line": "按 API 报价折算 $15.37 · 完整性未证明",
+   "rows_complete": [
+    false,
+    false
+   ],
+   "agent_complete": false,
+   "filtered_complete": false,
+   "family": null
+  },
+  {
+   "name": "attribution gap only while observation bundles wait: the whole publication is incomplete",
+   "collection_backlog": {
+    "status": "partial",
+    "reason": "observation_backlog",
+    "peers": [
+     {
+      "id": "ownermac",
+      "deferred_bundles": 1
+     }
+    ]
+   },
+   "work_items": [
+    {
+     "id": "wi_20261127_089",
+     "title": "Stats 产出与成本",
+     "summary": null,
+     "status": "active"
+    },
+    {
+     "id": "wi_20261127_265",
+     "title": "Antigravity 计价",
+     "summary": null,
+     "status": "active",
+     "parent": "wi_20261127_089"
+    }
+   ],
+   "view": {
+    "period": "month",
+    "dimension": "activity",
+    "source_schema": "computecost_collaboration_query/v1",
+    "query": {
+     "from_date": "2026-12-01",
+     "to_date": "2026-12-03",
+     "timezone": "Asia/Shanghai",
+     "scope": "activity",
+     "group_by": [
+      "agent",
+      "wi",
+      "entrypoint",
+      "node",
+      "runtime",
+      "model"
+     ],
+     "watermark": 1
+    },
+    "watermark": 1,
+    "report_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "summary": {
+     "cost": {
+      "machine_cash_usd": null,
+      "partial_machine_cash_usd": "15.37",
+      "cash_basis": "openrouter_standard_token_cash",
+      "reasons": [
+       "attribution_unknown"
+      ],
+      "unpriced": [],
+      "anomalies": [
+       "attribution_unknown"
+      ],
+      "proof_gaps": [],
+      "priced_machine_cash_usd": "15.37",
+      "priced_event_count": 3
+     },
+     "usage": {
+      "known_total_tokens": 90,
+      "event_count": 3,
+      "source_coverage": "unknown",
+      "wi_inventory_coverage": "unknown"
+     }
+    },
+    "groups": [
+     {
+      "key": {
+       "agent": "amanda",
+       "wi": "wi_20261127_089",
+       "entrypoint": "telegram",
+       "node": "ownermac",
+       "runtime": "agy",
+       "model": "gemini-4-neon"
+      },
+      "cost": {
+       "machine_cash_usd": "10",
+       "partial_machine_cash_usd": null,
+       "cash_basis": "openrouter_standard_token_cash",
+       "reasons": [],
+       "unpriced": []
+      },
+      "usage": {
+       "tokens": {},
+       "event_count": 2,
+       "known_total_tokens": 60
+      }
+     },
+     {
+      "key": {
+       "agent": "amanda",
+       "wi": "unassigned",
+       "entrypoint": "telegram",
+       "node": "ownermac",
+       "runtime": "agy",
+       "model": "gemini-4-neon"
+      },
+      "cost": {
+       "machine_cash_usd": null,
+       "partial_machine_cash_usd": "5.37",
+       "cash_basis": "openrouter_standard_token_cash",
+       "reasons": [
+        "attribution_unknown"
+       ],
+       "unpriced": [],
+       "anomalies": [
+        "attribution_unknown"
+       ],
+       "proof_gaps": []
+      },
+      "usage": {
+       "tokens": {},
+       "event_count": 1,
+       "known_total_tokens": 30
+      }
+     }
+    ],
+    "work_item_families": [
+     {
+      "wi": "wi_20261127_089",
+      "children": [
+       "wi_20261127_265"
+      ],
+      "cost_usd": "10",
+      "cost_complete": true,
+      "pull_request_count": 1
+     }
+    ],
+    "pull_request_outputs": {
+     "status": "complete",
+     "reason": null,
+     "metric_scope": "wi_kernel_merged_pull_requests_in_period",
+     "count": 1,
+     "known_count": 1,
+     "work_items": [
+      {
+       "wi": "wi_20261127_089",
+       "count": 1,
+       "cost_usd": "10",
+       "cost_complete": true,
+       "cost_per_pull_request_usd": "10",
+       "pull_requests": [
+        {
+         "repository": "bigbird-online/PULSE",
+         "number": 1944,
+         "merge_commit": null,
+         "merged_at": "2026-12-02T03:00:00+00:00",
+         "score": 90,
+         "reviewed_rounds": 1,
+         "decision": "auto"
+        }
+       ]
+      }
+     ],
+     "unreadable_work_items": [],
+     "time_unknown_count": 0
+    }
+   },
+   "summary_complete": false,
+   "total_note": null,
+   "total_line": "未收齐 · 已收部分 $15.37",
+   "rows_complete": [
+    false,
+    false
+   ],
+   "agent_complete": false,
+   "filtered_complete": false,
+   "family": {
+    "wi": "wi_20261127_089",
+    "complete": false,
+    "text": "含子 WI 合计（本 WI 与 1 个子 WI）：$10.00（已收部分，数据未收齐） · 1 个 PR",
+    "pull_request_cost_complete": false,
+    "pull_request_cost_text": "WI 本期 $10.00 · 每 PR $10.00（已收部分，数据未收齐）",
+    "row_note": "数据未收齐：金额为已收部分"
+   }
+  }
+ ]
+}

@@ -363,3 +363,32 @@ def test_one_approval_registers_one_merge_authority_across_the_ledger(tmp_path):
     assert raced["error"]["code"] == "ledger_conflict" and raced["error"]["retryable"] is True
     assert g.grant(first, "grant-first")["error"]["code"] == "domain_conflict"
     assert g.grant(third, "grant-third")["error"]["code"] == "domain_conflict"
+
+
+def test_a_pull_request_closed_for_a_low_score_stays_closed_on_another_wi(tmp_path):
+    # Codex repro: after round two scored 59 and the PR was withdrawn, another WI
+    # restarted it from round one and a 90 requested the merge.
+    from tests_rewrite import test_pull_requests as gate
+
+    g = GateRig(tmp_path)
+    first, second = g.started("first"), g.started("second")
+
+    def submit(head, wi, request):
+        context = replace(gate.AUTHOR, pull_request_observation=gate.opened(head))
+        return g.run(context, "submit_pull_request",
+                     {"repository": gate.REPO, "number": 7, "head_sha": head}, wi, request)
+
+    reviewer = replace(gate.REVIEWER, session_compute={**gate.SOL, "declared_wis": [first]})
+    candidate = g.ok(submit(gate.HEAD, first, "submit-1"))["candidate_id"]
+    for index, score in enumerate((70, 59)):
+        g.ok(g.run(reviewer, "record_pull_request_review",
+                   {"candidate_id": candidate, "score": score, "reason": "Findings"},
+                   first, f"review-{index}"))
+        if not index:
+            candidate = g.ok(submit(gate.NEXT, first, "submit-2"))["candidate_id"]
+    g.ok(g.run(gate.GATE, "withdraw_pull_request",
+               {"repository": gate.REPO, "number": 7, "reason": "Closed below 60"},
+               first, "withdraw"))
+    refused = submit("c" * 40, second, "submit-elsewhere")
+    assert refused["error"]["code"] == "domain_conflict", refused
+    assert first in refused["error"]["reason"] and "below 60" in refused["error"]["reason"]

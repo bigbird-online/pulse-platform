@@ -5,6 +5,7 @@ import { persistQueuedTurns, replayPendingTurns } from '../src/shutdown-interrup
 import { createCollaborationCapture } from '../src/collaboration-capture.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { WORKTREE_DENIAL } from '../runtime/cc-agent-worktree-guard.mjs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   buildSdkEngineEnv,
@@ -14,6 +15,9 @@ import {
   type SdkQueryOptions,
   type SdkUserMessage,
 } from '../src/cc-sdk-conversation-runtime.js';
+import { CC_COMPACT_TOOL, CC_SESSION_WI_SERVER, CC_SESSION_WI_TOOL } from '../src/cc-session-wi-mcp.js';
+import { EVIDENCE_MATCHER } from '../src/session-wi-guard.js';
+import { CC_CHILD_SETTINGS } from '../src/cc-session-settings.js';
 import type { StateManager, StreamJsonMessage } from '../src/types.js';
 import { fencedInternalTurn, watchInternalTurn } from '../src/internal-turn-fence.js';
 
@@ -78,6 +82,7 @@ function createStateStub(): StateManager & { store: Map<string, Record<string, u
     removeSession: (poolKey: string) => { store.delete(poolKey); },
     getAllSessions: () => ({}),
     flush: () => { mgr.flushCount++; },
+    flushStrict: () => { mgr.flushCount++; },
     dispose: () => {},
   } as StateManager & { store: Map<string, Record<string, unknown>>; flushCount: number };
   return mgr;
@@ -141,9 +146,74 @@ describe('cc-sdk conversation runtime — provider env injection', () => {
       expect(env.GLM_ANTHROPIC_AUTH_TOKEN).toBeUndefined();
       expect(env.OPENROUTER_ANTHROPIC_BASE_URL).toBe('https://openrouter.ai/api');
       expect(buildSdkEngineEnv({ ANTHROPIC_BASE_URL: 'https://ok' }).ANTHROPIC_BASE_URL).toBe('https://ok');
+      // CC auto memory is off for every Agent, an override included.
+      expect(env.CLAUDE_CODE_DISABLE_AUTO_MEMORY).toBe('1');
+      expect(buildSdkEngineEnv({ CLAUDE_CODE_DISABLE_AUTO_MEMORY: '0' }).CLAUDE_CODE_DISABLE_AUTO_MEMORY).toBe('1');
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+
+  it('caps the auto-compact window of an SDK engine at 400k in its env and its settings env', async () => {
+    vi.stubEnv('CLAUDE_CODE_AUTO_COMPACT_WINDOW', '1000000');
+    const sdk = createMockSdk();
+    const adapter = createCcSdkConversationRuntime({ sdk, engineRoute: ROUTE });
+    try {
+      await adapter.spawn({ tenantId: 't-cap', workspace: '/tmp', sessionId: 's1', ccModel: 'claude-opus-5-5-20261101' });
+      await adapter.send('t-cap', humanMsg('hi'));
+      await waitFor(() => sdk.calls.length >= 1 && sdk.calls[0].turns.length >= 1);
+      expect(sdk.calls[0].options.env?.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe('400000');
+      expect(sdk.calls[0].options.settings).toEqual({ env: { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '400000' } });
+    } finally {
+      adapter.dispose();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('starts every SDK engine with the session WI declaration server, its tool and the WI evidence hook', async () => {
+    const sdk = createMockSdk();
+    const evidenceHook = "'/py' '/release/ComputeCost/runtime/cc-wi-evidence-hook.py'";
+    const server = { type: 'stdio' as const, command: '/py', args: ['/release/ComputeCost/runtime/codex-mcp-request-purpose.py', '--host', 'cc'] };
+    const compactServer = { ...server, args: [...server.args, '--request-compact'] };
+    const adapter = createCcSdkConversationRuntime({ sdk, engineRoute: ROUTE, sessionWiMcp: { server, compactServer, evidenceHook } });
+    try {
+      await adapter.spawn({ tenantId: 't-evidence', workspace: '/tmp', sessionId: 's1' });
+      await adapter.send('t-evidence', humanMsg('hi'));
+      await waitFor(() => sdk.calls.length >= 1 && sdk.calls[0].turns.length >= 1);
+      const options = sdk.calls[0].options;
+      // The plain server: the SDK cannot honour request_compact.
+      expect(options.mcpServers).toEqual({ [CC_SESSION_WI_SERVER]: server });
+      expect(options.allowedTools).toContain(CC_SESSION_WI_TOOL);
+      expect(options.allowedTools).not.toContain(CC_COMPACT_TOOL);
+      const group = [{ matcher: EVIDENCE_MATCHER, hooks: [{ type: 'command', command: evidenceHook, timeout: 10 }] }];
+      expect(options.settings).toEqual({ ...CC_CHILD_SETTINGS, hooks: { PostToolUse: group, PostToolUseFailure: group } });
+    } finally {
+      adapter.dispose();
+    }
+  });
+
+  it('starts an SDK engine without the declaration server when Relay resolved none', async () => {
+    const sdk = createMockSdk();
+    const adapter = createCcSdkConversationRuntime({ sdk, engineRoute: ROUTE });
+    try {
+      await adapter.spawn({ tenantId: 't-plain', workspace: '/tmp', sessionId: 's1' });
+      await adapter.send('t-plain', humanMsg('hi'));
+      await waitFor(() => sdk.calls.length >= 1 && sdk.calls[0].turns.length >= 1);
+      expect(sdk.calls[0].options.mcpServers).toBeUndefined();
+      expect(sdk.calls[0].options.settings).toEqual(CC_CHILD_SETTINGS);
+    } finally {
+      adapter.dispose();
+    }
+  });
+
+  it('a cc-sdk conversation offers no request_compact', async () => {
+    const sdk = createMockSdk();
+    const adapter = createCcSdkConversationRuntime({ sdk, engineRoute: ROUTE });
+    await adapter.spawn({ tenantId: 't-compact', workspace: '/tmp', sessionId: 's1' });
+    await adapter.send('t-compact', humanMsg('hi'));
+    await waitFor(() => sdk.calls.length >= 1 && sdk.calls[0].turns.length >= 1);
+    expect(JSON.stringify(sdk.calls[0].options)).not.toContain('request_compact');
+    expect(sdk.calls[0].options.allowedTools ?? []).not.toContain(CC_COMPACT_TOOL);
   });
 
   it('adapter passes the explicit engine route to the SDK at spawn', async () => {
@@ -153,6 +223,14 @@ describe('cc-sdk conversation runtime — provider env injection', () => {
     await adapter.send('t-route', humanMsg('hi'));
     await waitFor(() => sdk.calls.length >= 1 && sdk.calls[0].turns.length >= 1);
     expect(sdk.calls[0].options.env?.ANTHROPIC_BASE_URL).toBe(ROUTE.baseUrl);
+    expect(sdk.calls[0].options.disallowedTools).toEqual(expect.arrayContaining(['Workflow', 'CronCreate', 'Agent(statusline-setup)', 'EnterWorktree', 'PushNotification']));
+    // The worktree refusal is an in-process callback, not a command hook in the SDK's settings.
+    expect(sdk.calls[0].options.settings).not.toHaveProperty('hooks');
+    const [group] = (sdk.calls[0].options.hooks as { PreToolUse: Array<{ matcher: string; hooks: Array<(input: unknown) => Promise<unknown>> }> }).PreToolUse;
+    expect(group.matcher).toBe('Agent');
+    expect(await group.hooks[0]({ tool_name: 'Agent', tool_input: { isolation: 'worktree' } }))
+      .toMatchObject({ hookSpecificOutput: { permissionDecision: 'deny', permissionDecisionReason: WORKTREE_DENIAL } });
+    expect(await group.hooks[0]({ tool_name: 'Agent', tool_input: {} })).toEqual({});
     adapter.dispose();
   });
 
@@ -846,6 +924,45 @@ describe('cc-sdk conversation runtime — sends during a turn', () => {
     expect(pending().map(turn => [turn.seq, turn.message.content])).toEqual([[1_000, 'B'], [2_000, 'C']]);
     expect(sdk.engineTurns).toEqual(['A']);
     manager.dispose();
+  });
+
+  for(const command of ['kill','reset'] as const)it(`preserves acknowledged SDK held turns and attachments through ${command}`,async()=>{
+    const {createStateManager}=await import('../src/state.js');
+    const {handleKill,handleReset}=await import('../src/commands.js');
+    const dir=mkdtempSync(join(tmpdir(),'sdk-control-custody-')),image=join(dir,'queued.jpg'),key='owner:pulse';writeFileSync(image,'sdk retained');
+    const state=createStateManager(join(dir,'state.json'));state.updateSession(key,{poolKey:key,agentId:'pulse',runtime:'cc-sdk',sessionId:'s1',status:'active',lastActivity:Date.now(),turnCount:0,maxTurns:100});
+    const sdk=createGatedEchoSdk(),manager=createConversationRuntimeManager();manager.register(createCcSdkConversationRuntime({sdk,stateManager:state}));
+    const agent={id:'pulse',name:'Pulse',emoji:'P',workspace:'/tmp',sessionId:'s1',runtime:'cc-sdk'};
+    const router={getAgents:()=>[agent],getActiveAgent:()=>agent,poolKey:()=>key,resetSession:()=>{agent.sessionId='reset-session';return agent.sessionId;}};
+    try{
+      await manager.spawn({tenantId:key,runtime:'cc-sdk',workspace:'/tmp',sessionId:'s1'});
+      await manager.send(key,humanMsg('in flight'));await waitFor(()=>sdk.engineTurns.length===1);
+      let accepted=0;const held=manager.send(key,{type:'human',content:'queued with attachment',attachments:[{kind:'image',path:image,cleanup:true,cleanupRoot:dir}]},{seq:850,onAccepted:()=>{accepted++;}});void held.catch(()=>{});
+      await waitFor(()=>accepted===1);
+      const result=await (command==='kill'?handleKill:handleReset)('owner','pulse',{runtime:manager,router:router as never,stateManager:state});expect(result.text).not.toContain('失败');await expect(held).resolves.toBeUndefined();
+      state.flushStrict();const restarted=createStateManager(join(dir,'state.json'));restarted.load();const session=restarted.getSession(key)!;
+      const retained=command==='reset'?session.forcedSessionResets?.at(-1)?.pendingTurns:session.pendingMaintenanceTurns;
+      expect(retained?.map(turn=>[turn.seq,turn.message.content])).toEqual([[850,'queued with attachment']]);
+      expect(retained?.[0]?.message.attachments?.[0]?.path).toBe(image);expect(readFileSync(image,'utf8')).toBe('sdk retained');
+      if(command==='reset'){expect(session.sessionId).toBe('reset-session');expect(session.pendingMaintenanceTurns).toEqual([]);}
+      await manager.spawn({tenantId:key,runtime:'cc-sdk',workspace:'/tmp',sessionId:'replacement'});
+      await sdk.release();expect(manager.get(key)?.sessionId).toBe('replacement');restarted.dispose();
+    }finally{manager.dispose();state.dispose();rmSync(dir,{recursive:true,force:true});}
+  });
+
+  it('hands the SDK fault queue to manager fallback once instead of persisting a second replay copy',async()=>{
+    const {createStateManager}=await import('../src/state.js'),{EventEmitter}=await import('node:events');
+    const dir=mkdtempSync(join(tmpdir(),'sdk-fallback-custody-')),key='fixture:sdk',state=createStateManager(join(dir,'state.json'));state.updateSession(key,{poolKey:key,agentId:'sdk',runtime:'cc-sdk',sessionId:'s1',status:'active',lastActivity:1,turnCount:0,maxTurns:100});
+    let crash!:()=>void;const fault=new Promise<void>((_resolve,reject)=>{crash=()=>reject(new Error('SDK transport failed'));});void fault.catch(()=>{});
+    const sdk={query:(args:{prompt:AsyncIterable<SdkUserMessage>})=>({async *[Symbol.asyncIterator]():AsyncGenerator<SdkMessage>{for await(const _user of args.prompt){await fault;}}})};
+    const manager=createConversationRuntimeManager(),events=new EventEmitter(),sent:string[]=[];let replacement:any;manager.on('error',()=>{});
+    manager.register(createCcSdkConversationRuntime({sdk,stateManager:state}));manager.register({id:'codex',spawn:async(config:any)=>(replacement={tenantId:key,runtime:'codex',sessionId:config.sessionId,state:'ready'}),get:()=>replacement,getAll:()=>replacement?[replacement]:[],getStatus:()=>[],send:async(_key:string,message:any)=>{sent.push(message.content);},kill:async()=>{replacement=undefined;},killAll:async()=>{},on:events.on.bind(events),dispose:()=>{},emitShutdown:()=>new Set()} as never);
+    try{
+      await manager.spawn({tenantId:key,runtime:'cc-sdk',conversationRuntimePreference:['cc-sdk','codex'],workspace:'/tmp',sessionId:'s1'});
+      await manager.send(key,humanMsg('head'));let tailAccepted=false;const tail=manager.send(key,humanMsg('tail'),{onAccepted:()=>{tailAccepted=true;}});void tail.catch(()=>{});await waitFor(()=>tailAccepted);
+      crash();await waitFor(()=>sent.length===2);await tail;expect(sent).toEqual(['head','tail']);expect(state.getSession(key)?.pendingMaintenanceTurns??[]).toEqual([]);
+      expect(await replayPendingTurns(state,key,(message,submit)=>manager.send(key,message,submit))).toBe(0);expect(sent).toEqual(['head','tail']);
+    }finally{manager.dispose();state.dispose();rmSync(dir,{recursive:true,force:true});}
   });
 
   it('kill rejects held sends instead of leaving them pending', async () => {

@@ -509,6 +509,7 @@ def test_new_core_imports_no_old_lifecycle_or_dynamic_loader():
         "ctypes",  # OS ACL inspection through libc; no plugin/code loading.
         "errno",
         "pwd",  # The account HOME for gh and the Relay resolver; an Agent HOME differs.
+        "unicodedata",  # Compare sparse path spellings; paths stay as written.
     }
     for path in (ROOT / "harness_rewrite").glob("*.py"):
         tree = ast.parse(path.read_text())
@@ -526,8 +527,11 @@ def test_new_core_imports_no_old_lifecycle_or_dynamic_loader():
                     # Standard-library bounded pipe waits; no plugin/old core.
                     "git_objects.py": {"selectors", "time"},
                     "standalone.py": {"signal", "time"},  # Bounded original child shutdown only.
+                    # Bounded repack; a timeout terminates Git so it removes its own locks.
+                    "repository_maintenance.py": {"signal", "time"},
                     "effect_service.py": {"time"},  # Bounded account service pass; no dynamic imports.
                     "review_dispatch.py": {"time"},  # Bounded wait for the shared review gate lock.
+                    "collaboration_inbox.py": {"time"},  # Bounded wait for the shared inbox lock.
                     "external_entry.py": {"time"},  # Bounded wait for the owner's platform answer.
                     "production_install.py": {"time"},  # Bounded retry of the storage-contract probe.
                     "native_host.py": {"shlex"},  # Parse observed OS argv, never execute it.

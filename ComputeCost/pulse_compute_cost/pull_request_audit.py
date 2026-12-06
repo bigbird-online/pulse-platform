@@ -1,11 +1,12 @@
 """PR output anomalies: GitHub merges the core did not make, direct pushes to main.
 
-Collection reads GitHub only through the controlled ``pulse-gh session``
-(one preflight, then read-only repository GETs) and saves what it saw in a
-private cache; it runs beside the Stats refresh, at most once per
-``REFRESH_SECONDS``. The publisher joins the cache with the core's merge
-records (``pull_request_outputs.read_merged``). A repository, page or lookup
-that could not be read leaves its count unknown ("unverified"), never zero.
+Collection reads GitHub through the controlled ``pulse-gh session`` and
+saves what it saw in a private cache. It runs beside the Stats refresh,
+at most once per ``REFRESH_SECONDS``. The publisher joins the cache with the
+core's merge records (``pull_request_outputs.read_merged``). A repository,
+page or lookup that could not be read leaves its count unknown ("unverified").
+The Stats collector reads first-parent history from a private partial Git clone
+refreshed through the same authenticated session, with an undated API fallback.
 
 (a) ``unrecorded_merges``: PRs merged into main within the window that no WI's
 kernel merge record names, merged on or after the configured enforcement date
@@ -14,7 +15,11 @@ is set, are only a reference count (``unenforced_merges``). (b) ``direct_commits
 commits on main that came from no PR. The core's own ledger commits (``SCL:``
 in PULSE) are not changes. A GitHub squash or rebase merge is also a
 single-parent commit; its ``(#N)`` title suffix or GitHub's commit-to-PR
-association places it under (a) instead.
+association places it under (a) instead. PULSE's ledger writes thousands of
+commits a week, so a read stops at the main head of the previous complete read
+(``main_head``) once main's first-parent chain reaches it, and keeps that read's
+findings still inside the window; a head the chain does not reach (force push,
+an older or partial cache) means a full first-parent read to the root.
 
 (c) ``unregistered``: per published period (today, week, month), the merged PRs
 of that Asia/Shanghai period without a kernel merge record, beside the period's
@@ -34,7 +39,7 @@ import re
 import selectors
 import subprocess
 import time
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterator, Mapping
 from zoneinfo import ZoneInfo
 
 SCHEMA = 'pulse_stats_pull_request_audit/v1'
@@ -46,7 +51,7 @@ STALE_SECONDS = 12 * 3600
 # The enforcement date is a Beijing calendar day.
 ENFORCEMENT_ZONE = ZoneInfo("Asia/Shanghai")
 PAGE = 100
-PULL_PAGES, COMMIT_PAGES, LOOKUPS, BATCH = 10, 60, 60, 8
+PULL_PAGES, COMMIT_PAGES, LOOKUPS, BATCH = 10, 150, 60, 8
 ITEM_LIMIT = 20
 CALL_TIMEOUT = 60
 BUDGET_SECONDS = 300
@@ -96,6 +101,8 @@ class Session:
     """One ``pulse-gh session`` for one repository; provider text is never kept."""
 
     def __init__(self, command: list[str], env: Mapping[str, str]):
+        self.git_root: Path | None = None
+        self.main_mirror: Path | None = None
         try:
             self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                             stderr=subprocess.DEVNULL, env=dict(env), cwd='/')
@@ -106,13 +113,26 @@ class Session:
 
     def get_many(self, paths: list[str]) -> list[Any]:
         """Parsed JSON per path, or a GitHubUnavailable for a refused request."""
+        return self._requests([{'args': ['api', path]} for path in paths])
+
+    def refresh_main(self, head: str) -> Path | None:
+        if self.main_mirror is None:
+            return self.git_root
+        try:
+            deadline = self.deadline or (time.monotonic() + CALL_TIMEOUT)
+            answer, = self._requests([{'args': ['refresh-main', head], 'deadline': deadline}])
+        except GitHubUnavailable:
+            return None
+        return self.main_mirror if answer is True else None
+
+    def _requests(self, requests: list[dict[str, Any]]) -> list[Any]:
         stdin, stdout = self.process.stdin, self.process.stdout
         assert stdin is not None and stdout is not None
-        idents = list(range(self.sent, self.sent + len(paths)))
-        self.sent += len(paths)
+        idents = list(range(self.sent, self.sent + len(requests)))
+        self.sent += len(requests)
         try:
-            for ident, path in zip(idents, paths):
-                stdin.write((json.dumps({'id': ident, 'args': ['api', path]}) + '\n').encode())
+            for ident, request in zip(idents, requests):
+                stdin.write((json.dumps({'id': ident, **request}) + '\n').encode())
             stdin.flush()
         except OSError as exc:
             raise GitHubUnavailable('GitHub control plane unavailable') from exc
@@ -153,39 +173,159 @@ class Session:
             self.process.wait()
 
 
-def pulse_gh_session(script: Path, python: str) -> Callable[[str], Session]:
+def pulse_gh_session(script: Path, python: str, *, mirror_dir: Path | None = None) -> Callable[[str], Session]:
     """Sessions through the repository's own pulse-gh, with the account's HOME."""
     def start(repository: str) -> Session:
         env = {**os.environ, 'HOME': pwd.getpwuid(os.getuid()).pw_dir, 'GH_PROMPT_DISABLED': '1'}
         env['PATH'] = '/opt/homebrew/bin:/usr/local/bin:' + env.get('PATH', '/usr/bin:/bin')
-        return Session([python, '-I', '-B', str(script), '--transport', 'local',
-                        '--repository', repository, 'session'], env)
+        command = [python, '-I', '-B', str(script), '--transport', 'local',
+                   '--repository', repository, 'session']
+        if mirror_dir is not None:
+            owner, name = repository.split('/')
+            mirror = mirror_dir.absolute() / f'{owner}__{name}.git'
+            session = Session([*command, '--main-mirror', str(mirror)], env)
+            session.main_mirror = mirror
+            return session
+        session = Session(command, env)
+        if repository == LEDGER_REPOSITORY:
+            root = script.resolve().parents[1]
+            if not (root / '.git').exists() and env.get('PULSE_GH_CREDENTIAL_ROOT'):
+                # Archived releases can use the checkout already registered with pulse-gh.
+                root = Path(env['PULSE_GH_CREDENTIAL_ROOT'])
+            if root.is_absolute() and (root / '.git').exists():
+                session.git_root = root
+        return session
     return start
+
+
+def _page_batches(session: Session, path: str, limit: int) -> Iterator[list]:
+    for page in range(1, limit + 1, BATCH):
+        batch = range(page, min(page + BATCH, limit + 1))
+        for answer in session.get_many([f'{path}&per_page={PAGE}&page={n}' for n in batch]):
+            if not isinstance(answer, list):
+                raise GitHubUnavailable('GitHub page unreadable')
+            yield answer
 
 
 def _pages(session: Session, path: str, limit: int, more: Callable[[list], bool]) -> tuple[list, bool]:
     """Fetch pages in concurrent batches until a short page or ``more`` is false."""
     rows: list = []
-    page = 1
-    while page <= limit:
-        batch = list(range(page, min(page + BATCH, limit + 1)))
-        answers = session.get_many([f'{path}&per_page={PAGE}&page={n}' for n in batch])
-        for answer in answers:
-            if isinstance(answer, Exception) or not isinstance(answer, list):
-                raise GitHubUnavailable('GitHub page unreadable')
-            rows.extend(answer)
-            if len(answer) < PAGE or not more(answer):
-                return rows, True
-        page = batch[-1] + 1
+    for answer in _page_batches(session, path, limit):
+        rows.extend(answer)
+        if len(answer) < PAGE or not more(answer):
+            return rows, True
     return rows, False
 
 
+def _local_history(session: Session, head: str) -> list[dict] | None:
+    """Read first parents from the Git object store at the pinned head."""
+    refresh = getattr(session, 'refresh_main', None)
+    root = refresh(head) if refresh else getattr(session, 'git_root', None)
+    if root is None:
+        return None
+    deadline = session.deadline or (time.monotonic() + CALL_TIMEOUT)
+    env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+    env.update(GIT_GRAFT_FILE=os.devnull, GIT_NO_LAZY_FETCH='1', GIT_ALLOW_PROTOCOL='')
+    git = ['git', '--no-replace-objects', '-C', str(root)]
+    try:
+        def run(*args):
+            return subprocess.check_output(git + list(args), env=env, stderr=subprocess.DEVNULL,
+                                           timeout=max(0, deadline - time.monotonic()))
+
+        if run('rev-parse', '--is-shallow-repository').strip() != b'false':
+            return None
+        raw = run('log', '--first-parent', '--no-notes', '--no-show-signature',
+                  '-z', '--format=%H%x00%P%x00%ct%x00%B', head, '--')
+        fields = raw.decode('utf-8', errors='replace').removesuffix('\0').split('\0')
+        if len(fields) % 4:
+            return None
+        return [{'sha': sha, 'parents': [{'sha': parent} for parent in parents.split()],
+                 'commit': {'message': message, 'committer': {'date': _utc(
+                     datetime.fromtimestamp(int(stamp), timezone.utc))}}}
+                for sha, parents, stamp, message in zip(fields[::4], fields[1::4], fields[2::4], fields[3::4])]
+    except (OSError, subprocess.SubprocessError, ValueError, OverflowError):
+        return None
+
+
+def _commit_candidates(session: Session, repository: str, head: Mapping[str, Any],
+                       base: str | None, stamp: str) -> tuple[list, bool, str | None]:
+    """Follow the pinned first-parent chain to a root or a previously verified base."""
+    sha = head['sha']
+    known = {sha: head}
+    seen, eligible = set(), []
+
+    def more(page):
+        nonlocal sha
+        known.update((commit['sha'], commit) for commit in page)
+        while sha is not None and sha != base and sha in known:
+            if sha in seen:
+                raise ValueError('cyclic commit history')
+            seen.add(sha)
+            commit = known.pop(sha)
+            parents = commit['parents']
+            if not isinstance(parents, list):
+                raise ValueError('invalid commit parents')
+            message = (commit.get('commit') or {}).get('message') or ''
+            if len(parents) == 1 and not (repository == LEDGER_REPOSITORY and message.startswith(LEDGER_PREFIX)):
+                eligible.append(commit)
+            sha = parents[0]['sha'] if parents else None
+            if parents and not _SHA.fullmatch(str(sha)):
+                raise ValueError('invalid first parent')
+        return sha is not None and sha != base
+
+    if more([]):
+        local = _local_history(session, head['sha'])
+        if local is not None:
+            more(local)
+        else:
+            # Filtering the listing by date can hide links in the first-parent chain.
+            path = f'repos/{repository}/commits?sha={head["sha"]}'
+            for page in _page_batches(session, path, COMMIT_PAGES):
+                if not more(page) or len(page) < PAGE:
+                    break
+            else:
+                return [], False, 'commit_pages_exceeded'
+    if sha is not None and sha != base:
+        return [], False, 'commit_history_incomplete'
+    candidates = []
+    for commit in eligible:
+        committed = _committed(commit)
+        if committed is None:
+            raise ValueError('missing commit timestamp')
+        if committed >= stamp:
+            candidates.append(commit)
+    return candidates, base is not None and sha == base, None
+
+
+def _read_commit(session: Session, repository: str, ref: str) -> Mapping[str, Any]:
+    commit, = session.get_many([f'repos/{repository}/commits/{ref}'])
+    if not isinstance(commit, Mapping) or not _SHA.fullmatch(str(commit.get('sha'))):
+        raise GitHubUnavailable('GitHub commit unreadable')
+    if ref != 'main' and commit['sha'] != ref:
+        raise GitHubUnavailable('GitHub returned the wrong commit')
+    return commit
+
+
+def _base(previous: Mapping[str, Any] | None, stamp: str) -> str | None:
+    """The main head of the previous read of this repository, when that read was complete."""
+    if (not isinstance(previous, Mapping) or previous.get('commits') != 'read'
+            or previous.get('main_head_verified') is not True):
+        return None
+    # Older caches did not verify the chain, and a wider window needs a fresh read.
+    covered = previous.get('commit_chain_since')
+    if not isinstance(covered, str) or covered > stamp:
+        return None
+    head = previous.get('main_head')
+    return head if isinstance(head, str) and _SHA.fullmatch(head) else None
+
+
 def collect_repository(session: Session, repository: str, since: datetime,
-                       pulls_since: datetime | None = None) -> dict[str, Any]:
+                       pulls_since: datetime | None = None,
+                       previous: Mapping[str, Any] | None = None) -> dict[str, Any]:
     stamp, pulls_since = _utc(since), min(since, pulls_since or since)
     result: dict[str, Any] = {'repository': repository, 'merges': 'unverified', 'commits': 'unverified',
                               'reason': None, 'merged_pull_requests': [], 'pr_commits': [],
-                              'direct_commits': []}
+                              'direct_commits': [], 'main_head': None}
     try:
         pulls, complete = _pages(session, f'repos/{repository}/pulls?state=closed&base=main'
                                  '&sort=updated&direction=desc', PULL_PAGES,
@@ -198,20 +338,16 @@ def collect_repository(session: Session, repository: str, since: datetime,
             and (p.get('base') or {}).get('ref') == 'main'), key=lambda r: r['number'])
         result['merges'] = 'read' if complete else 'unverified'
         result['reason'] = None if complete else 'pull_request_pages_exceeded'
-        commits, complete = _pages(session, f'repos/{repository}/commits?sha=main&since={stamp}',
-                                   COMMIT_PAGES, lambda page: True)
-        if not complete:
-            result['reason'] = 'commit_pages_exceeded'
+        head = _read_commit(session, repository, 'main')
+        candidates, reused, reason = _commit_candidates(session, repository, head, _base(previous, stamp), stamp)
+        if reason:
+            result['reason'] = reason
             return result
-        known = {c['sha']: c for c in commits}
-        candidates, sha = [], commits[0]['sha'] if commits else None
-        while sha in known:
-            commit = known[sha]
-            parents = [p['sha'] for p in commit.get('parents') or []]
-            message = (commit.get('commit') or {}).get('message') or ''
-            if len(parents) == 1 and not (repository == LEDGER_REPOSITORY and message.startswith(LEDGER_PREFIX)):
-                candidates.append(commit)
-            sha = parents[0] if parents else None
+        if reused:
+            # The previous complete read's findings below the old head, still inside the window.
+            for key in ('pr_commits', 'direct_commits'):
+                result[key] = [dict(c) for c in previous[key]
+                               if c.get('committed_at') is None or c['committed_at'] >= stamp]
         lookups = []
         for commit in candidates:
             title = _title((commit.get('commit') or {}).get('message'))
@@ -224,6 +360,7 @@ def collect_repository(session: Session, repository: str, since: datetime,
             result['reason'] = 'commit_lookups_exceeded'
             return result
         answers = session.get_many([f'repos/{repository}/commits/{c["sha"]}/pulls' for c in lookups]) if lookups else []
+        direct = []
         for commit, answer in zip(lookups, answers):
             if isinstance(answer, Exception) or not isinstance(answer, list):
                 raise GitHubUnavailable('GitHub commit association unreadable')
@@ -231,23 +368,41 @@ def collect_repository(session: Session, repository: str, since: datetime,
             if merged:
                 result['pr_commits'].append({'sha': commit['sha'], 'number': merged[0]['number'], 'committed_at': _committed(commit)})
                 continue
+            direct.append(commit)
+        missing_authors = [commit for commit in direct if 'author' not in commit]
+        if missing_authors:
+            details = session.get_many([f'repos/{repository}/commits/{c["sha"]}' for c in missing_authors])
+            for commit, detail in zip(missing_authors, details, strict=True):
+                if not isinstance(detail, Mapping) or detail.get('sha') != commit['sha']:
+                    raise GitHubUnavailable('GitHub commit unreadable')
+                commit['author'] = detail.get('author')
+        for commit in direct:
             data = commit.get('commit') or {}
             result['direct_commits'].append({
                 'sha': commit['sha'], 'committed_at': _utc(_instant((data.get('committer') or {})['date'])),
                 'title': _title(data.get('message')), 'author': (commit.get('author') or {}).get('login')})
+        result['main_head'] = head['sha']
+        result['commit_chain_since'] = stamp
+        result['main_head_verified'] = True
         result['commits'] = 'read'
     except (GitHubUnavailable, KeyError, TypeError, ValueError, IndexError):
         result['reason'] = result['reason'] or 'github_unavailable'
         if result['merges'] != 'read':
             result['merged_pull_requests'] = []
-        result['pr_commits'], result['direct_commits'] = [], []
+        result['pr_commits'], result['direct_commits'], result['main_head'] = [], [], None
         result['commits'] = 'unverified'
     return result
 
 
 def collect(start: Callable[[str], Session], now: datetime, *,
-            repositories=REPOSITORIES, window_days: int = WINDOW_DAYS) -> dict[str, Any]:
+            repositories=REPOSITORIES, window_days: int = WINDOW_DAYS,
+            previous: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """``previous``: the last saved cache (``load``); a repository it read completely is read only down to
+    its old main head."""
     since = now - timedelta(days=window_days)
+    earlier = {}
+    if isinstance(previous, Mapping) and isinstance(previous.get('repositories'), list):
+        earlier = {r.get('repository'): r for r in previous['repositories'] if isinstance(r, Mapping)}
     pulls_since = pulls_start(now, since)
     rows = []
     # One budget for the whole read: a slow GitHub cannot hold the refresh cycle.
@@ -261,10 +416,10 @@ def collect(start: Callable[[str], Session], now: datetime, *,
         except GitHubUnavailable:
             rows.append({'repository': repository, 'merges': 'unverified', 'commits': 'unverified',
                          'reason': 'github_unavailable', 'merged_pull_requests': [], 'pr_commits': [],
-                         'direct_commits': []})
+                         'direct_commits': [], 'main_head': None})
             continue
         try:
-            rows.append(collect_repository(session, repository, since, pulls_since))
+            rows.append(collect_repository(session, repository, since, pulls_since, earlier.get(repository)))
         finally:
             session.close()
     return {'schema': SCHEMA, 'observed_at': _utc(now), 'since': _utc(since),

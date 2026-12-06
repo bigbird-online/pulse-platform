@@ -531,7 +531,7 @@ export function internalDeliveryPrompt(prompt: string, runtime: 'cc' | 'codex', 
     .update(JSON.stringify(['internal_delivery_input', runtime, nativeId, at, randomUUID()])).digest('hex');
   const scope = collaborationRef('native_session', [runtime, nativeId]);
   capture.internalDelivery(collaborationRef('internal_delivery', [token, scope]), at);
-  return `${prompt}\n\n[Host internal delivery reference: ${token}. Relay delivery, not a human message.]`;
+  return `${prompt}\n\n[Host internal delivery reference: ${token}.]`;
 }
 
 const JOB_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;

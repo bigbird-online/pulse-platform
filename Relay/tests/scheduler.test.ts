@@ -20,6 +20,7 @@ import { PassThrough } from 'node:stream';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
+import { CC_GIT_RULES } from '../src/cc-session-settings.js';
 
 // These legacy scheduling contracts explicitly authorize their synthetic AI
 // entrants. Dedicated control tests cover the persistent denied/allowed gate.
@@ -435,6 +436,95 @@ describe('P0-002: executeJob [P0-002]', () => {
     scheduler.stop();
     consoleSpy.mockRestore();
     scheduleSpy.mockRestore();
+  });
+
+  it('logs a non-zero runtime exit with its stdout and stderr redacted', async () => {
+    const cronMod = await import('node-cron');
+    const scheduleSpy = vi.spyOn(cronMod, 'schedule').mockReturnValue({
+      stop: vi.fn(), start: vi.fn(), destroy: vi.fn(), getStatus: vi.fn(),
+    } as unknown as ReturnType<typeof cronMod.schedule>);
+    const { spawn } = await import('node:child_process');
+    vi.mocked(spawn).mockReset();
+    const runtimeProc = createMockProc(2772);
+    vi.mocked(spawn).mockReturnValueOnce(runtimeProc as unknown as ReturnType<typeof spawn>);
+    const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const secret = ['Zq8rTvYwXpLmNkJh', 'QsWdEfRgTyHu'].join('');
+    const { createScheduler } = await import('../src/scheduler.js');
+    const scheduler = createScheduler(makeBotMock(), makeTmpJobsFile([makeJob({ id: 'redacted-exit' })]));
+    scheduler.start();
+
+    const resultPromise = scheduler.runJob('redacted-exit');
+    setImmediate(() => {
+      runtimeProc.stdout.push(`tool crashed; Authorization: Bearer ${secret} see https://auth.example.com/cb?code=${secret}\n`);
+      runtimeProc.stdout.push(null);
+      runtimeProc.stderr.push(`tool crashed; token=${secret}\n`);
+      runtimeProc.stderr.push(null);
+      runtimeProc.emit('exit', 1, null);
+    });
+    const result = await resultPromise;
+    expect(result.status).toBe('error');
+    const entry = consoleSpy.mock.calls.map(([logged]) => logged as Record<string, unknown>)
+      .find((logged) => logged?.msg === 'batch runtime non-zero exit');
+    expect(entry).toBeDefined();
+    expect(String(entry!.stdout)).toContain('tool crashed');
+    expect(JSON.stringify(entry)).not.toContain(secret);
+
+    scheduler.stop();
+    consoleSpy.mockRestore();
+    scheduleSpy.mockRestore();
+  });
+
+  it('redacts runtime output whole before bounding it, across the clip edge, in both failure logs', async () => {
+    const cronMod = await import('node-cron');
+    const scheduleSpy = vi.spyOn(cronMod, 'schedule').mockReturnValue({
+      stop: vi.fn(), start: vi.fn(), destroy: vi.fn(), getStatus: vi.fn(),
+    } as unknown as ReturnType<typeof cronMod.schedule>);
+    const { spawn } = await import('node:child_process');
+    vi.mocked(spawn).mockReset();
+    const runtimeProc = createMockProc(2773);
+    vi.mocked(spawn).mockReturnValueOnce(runtimeProc as unknown as ReturnType<typeof spawn>);
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    // A bare credential is recognized only as a whole environment value: a clipped piece would not be.
+    const secret = ['Zq8rTvYwXpLmNkJh', 'QsWdEfRgTyHu'].join('');
+    const oldToken = process.env['RELAY_TEST_EDGE_API_TOKEN'];
+    process.env['RELAY_TEST_EDGE_API_TOKEN'] = secret;
+    // clipStderr keeps the first 200 and the last 300 characters: the tail starts inside the secret.
+    const stderrText = `${'A'.repeat(722)}${secret} ${'B'.repeat(290)}`;
+    // The stdout log keeps 500 characters: its edge falls inside the secret.
+    const stdoutText = `${'C'.repeat(486)}${secret} tail`;
+    const { createScheduler } = await import('../src/scheduler.js');
+    const job = makeJob({ id: 'redacted-edge', runtimeStrict: true,
+      agent: { workspace: '/tmp/ws-redacted-edge', prompt: 'nightly', timeout: 60, runtimePreference: ['cc'] } });
+    const scheduler = createScheduler(makeBotMock(), makeTmpJobsFile([job]));
+    scheduler.start();
+    try {
+      const resultPromise = scheduler.runJob('redacted-edge');
+      setImmediate(() => {
+        runtimeProc.stdout.push(`${stdoutText}\n`);
+        runtimeProc.stdout.push(null);
+        runtimeProc.stderr.push(stderrText);
+        runtimeProc.stderr.push(null);
+        runtimeProc.emit('exit', 1, null);
+      });
+      const result = await resultPromise;
+      expect(result.status).toBe('error');
+      const exitEntry = errorSpy.mock.calls.map(([logged]) => logged as Record<string, unknown>)
+        .find((logged) => logged?.msg === 'batch runtime non-zero exit');
+      const finishedEntry = logSpy.mock.calls.map(([logged]) => logged as Record<string, unknown>)
+        .find((logged) => logged?.msg === 'job finished' && logged?.job === 'redacted-edge');
+      expect(exitEntry).toBeDefined();
+      expect(finishedEntry?.stderrHead).toBeDefined();
+      const logged = JSON.stringify([exitEntry, finishedEntry]);
+      for (let i = 0; i + 8 <= secret.length; i++) expect(logged).not.toContain(secret.slice(i, i + 8));
+    } finally {
+      if (oldToken === undefined) delete process.env['RELAY_TEST_EDGE_API_TOKEN'];
+      else process.env['RELAY_TEST_EDGE_API_TOKEN'] = oldToken;
+      scheduler.stop();
+      errorSpy.mockRestore();
+      logSpy.mockRestore();
+      scheduleSpy.mockRestore();
+    }
   });
 
   it('refuses an agy job whose owner Agent is isolated under its own Linux user, without another runtime', async () => {
@@ -899,7 +989,8 @@ describe('P0-002: Integration Tests [P0-002]', () => {
     // Sunday 07:00 Asia/Shanghai; the notice resets at 09:50Z the same day.
     const SLOT = '2026-11-14T23:00:00.000Z';
 
-    async function limitedSlot(retry: 'ok' | 'limited' | 'none', firstOutput = LIMIT) {
+    /** `codexReply`: the first run is a Codex job that exits 0 with this last reply but never writes its artifact. */
+    async function limitedSlot(retry: 'ok' | 'limited' | 'none', firstOutput = LIMIT, codexReply?: string) {
       vi.useFakeTimers();
       vi.setSystemTime(new Date('2026-11-14T22:30:00.000Z'));
       refreshTestCodexModelCatalogTime();
@@ -910,11 +1001,16 @@ describe('P0-002: Integration Tests [P0-002]', () => {
       const { spawn } = await import('node:child_process');
       vi.mocked(spawn).mockReset();
       const outputs = [firstOutput, retry === 'limited' ? LIMIT : ''];
-      vi.mocked(spawn).mockImplementation(() => {
+      vi.mocked(spawn).mockImplementation((_cmd, args) => {
         const proc = createMockProc(4500 + vi.mocked(spawn).mock.calls.length);
         const stderr = outputs.shift() ?? '';
+        const argv = (args ?? []) as string[];
+        const outputPath = argv[argv.indexOf('--output-last-message') + 1];
         setTimeout(() => {
-          if (stderr) { proc.stderr.push(stderr); proc.stderr.push(null); proc.stdout.push(null); proc.emit('exit', 1, null); }
+          if (codexReply !== undefined && outputPath) {
+            fs.writeFileSync(outputPath, codexReply, 'utf-8');
+            proc.stdout.push(codexReply); proc.stdout.push(null); proc.emit('exit', 0, null);
+          } else if (stderr) { proc.stderr.push(stderr); proc.stderr.push(null); proc.stdout.push(null); proc.emit('exit', 1, null); }
           else { proc.stdout.push('周报已写\n'); proc.stdout.push(null); proc.emit('exit', 0, null); }
         }, 0);
         return proc as unknown as ReturnType<typeof spawn>;
@@ -926,7 +1022,10 @@ describe('P0-002: Integration Tests [P0-002]', () => {
       const { createScheduler } = await import('../src/scheduler.js');
       const file = makeTmpJobsFile([makeJob({ id: 'weekly-health', runtimeStrict: true,
         schedule: { expr: '0 7 * * 0', tz: 'Asia/Shanghai' },
-        agent: { workspace: '/tmp/ws-weekly-health', prompt: 'weekly', timeout: 60, runtimePreference: ['cc'] },
+        agent: { workspace: '/tmp/ws-weekly-health', prompt: 'weekly', timeout: 60,
+          ...(codexReply !== undefined
+            ? { runtimePreference: ['codex'], expectArtifact: { path: 'never-written-weekly-health.md' } }
+            : { runtimePreference: ['cc'] }) },
         delivery: { mode: 'none', feishuOpenId: 'ou_owner' } })]);
       const options = { missedRunReconcileIntervalMs: 30_000, missedRunLookbackMs: 3 * 60 * 60 * 1000,
         runtimePolicy: { primary: 'cc' as const, fallbacks: [] } };
@@ -993,6 +1092,15 @@ describe('P0-002: Integration Tests [P0-002]', () => {
       expect(final.quotaRetries).toBeUndefined();
       expect(final.unresolvedResults?.map(item => item.runId)).toEqual([final.lastResult!.runId]);
       expect(first.lastResult!.runId).not.toBe(final.lastResult!.runId);
+      expect(alerts).toBe(1);
+    });
+
+    it('a run that exits 0 but misses its artifact never waits for a reset its reply quotes', async () => {
+      const { first, runs, alerts } = await limitedSlot('none', '', `The dashboard banner, verbatim:\n${LIMIT}`);
+      expect(runs).toBe(1);
+      expect(first.lastResult).toMatchObject({ scheduledFor: SLOT, status: 'error', deferred: false });
+      expect(first.consecutiveErrors).toBe(1);
+      expect(first.quotaRetries).toBeUndefined();
       expect(alerts).toBe(1);
     });
 
@@ -2077,17 +2185,59 @@ describe('T2: Scheduler CRUD', () => {
       scheduler.stop();
     });
 
+    it("a gate runs with this run's id, so what it writes binds to the round", async () => {
+      const { spawn } = await import('node:child_process');
+      vi.mocked(spawn).mockReset();
+      const gateProc = createMockProc(6102);
+      vi.mocked(spawn).mockReturnValueOnce(gateProc as unknown as ReturnType<typeof spawn>);
+      const { createScheduler } = await import('../src/scheduler.js');
+      const job = makeJob({
+        id: 'gate-stamped',
+        agent: { ...makeJob().agent, gate: { command: '/fake/gate', skipExitCode: 3 } },
+      });
+      const scheduler = createScheduler(makeBotMock(), makeTmpJobsFile([job]), {
+        registerCronTasks: false,
+        deliveryEnabled: false,
+        runtimePolicy: { primary: 'cc', fallbacks: [] },
+      });
+      scheduler.start();
+      const resultPromise = scheduler.runJob('gate-stamped');
+      setImmediate(() => {
+        gateProc.stdout.push('converged\n');
+        gateProc.stdout.push(null);
+        gateProc.emit('exit', 3, null);
+      });
+      const result = await resultPromise;
+      const env = (vi.mocked(spawn).mock.calls[0][2] as { env: NodeJS.ProcessEnv }).env;
+      expect(result.skipped).toBe(true);
+      expect(env.RELAY_JOB_ID).toBe('gate-stamped');
+      expect(env.RELAY_JOB_RUN_ID).toBe(result.runId);
+      expect(Number.isNaN(Date.parse(env.RELAY_JOB_STARTED_AT ?? ''))).toBe(false);
+      scheduler.stop();
+    });
+
     it('a wake job never starts a runtime and reminds the human when nobody holds the WI', async () => {
       const { spawn } = await import('node:child_process');
-      const { createScheduler } = await import('../src/scheduler.js');
+      const { createScheduler, WAKE_CONFIRM_MS, WAKE_LATE_REFUSAL_MS } = await import('../src/scheduler.js');
       const job = makeJob({
         id: 'ken-wake', name: 'Ken 早班', wake: { workItemId: 'wi_20261022_664' },
         delivery: { mode: 'none', to: '1000000001' },
         agent: { ...makeJob().agent, gate: { command: '/fake/gate', skipExitCode: 3 } },
       });
       const bot = makeBotMock();
+      // Relay's answer for the wake each run sent, by run ID; a second read is the late one.
+      const outcomes: Array<'consumed' | 'refused' | 'pending' | 'untracked'> = [];
+      const asked: Array<[string, number]> = [];
+      let late: (outcome: 'refused' | 'consumed') => void = () => {};
+      let confirmDelayMs = 0;
+      const wakeOutcome = vi.fn(async (runId: string, waitMs: number) => {
+        asked.push([runId, waitMs]);
+        if (waitMs === WAKE_LATE_REFUSAL_MS) return new Promise<'refused' | 'consumed'>(done => { late = done; });
+        if (confirmDelayMs) await new Promise(done => setTimeout(done, confirmDelayMs));
+        return outcomes.shift() ?? 'untracked';
+      });
       const scheduler = createScheduler(bot, makeTmpJobsFile([job]), {
-        registerCronTasks: false, deliveryEnabled: true, runtimePolicy: { primary: 'cc', fallbacks: [] },
+        registerCronTasks: false, deliveryEnabled: true, runtimePolicy: { primary: 'cc', fallbacks: [] }, wakeOutcome,
       });
       scheduler.start();
       async function run(output: string, code = 3) {
@@ -2100,9 +2250,46 @@ describe('T2: Scheduler CRUD', () => {
         expect(vi.mocked(spawn)).toHaveBeenCalledTimes(1);
         return result;
       }
-      const delivered = await run('WAKE_DELIVERED queued');
+      // Taken by Relay is not yet woken: the run asks for its own wake's outcome, and finishes once it is confirmed.
+      outcomes.push('consumed');
+      confirmDelayMs = 60;
+      const logSpy = vi.spyOn(console, 'log');
+      const delivered = await run('WAKE_DELIVERED accepted');
+      confirmDelayMs = 0;
       expect([delivered.status, delivered.reasonCode, delivered.deliveryStatus]).toEqual(['ok', 'wake_delivered', 'skipped']);
+      expect(asked).toEqual([[delivered.runId, WAKE_CONFIRM_MS]]);
+      expect(delivered.durationMs).toBeGreaterThanOrEqual(50);
+      const logged = logSpy.mock.calls.map(([entry]) => entry as Record<string, unknown>)
+        .filter(entry => entry?.runId === delivered.runId);
+      logSpy.mockRestore();
+      const gateDone = logged.findIndex(entry => entry.msg === 'wake gate finished');
+      const runDone = logged.findIndex(entry => entry.msg === 'job finished');
+      expect(gateDone).toBeGreaterThanOrEqual(0);
+      expect(runDone).toBeGreaterThan(gateDone);
+      expect(logged[runDone]).toMatchObject({ reasonCode: 'wake_delivered', durationMs: delivered.durationMs });
+      expect(Number(logged[gateDone]!.gateDurationMs)).toBeLessThan(delivered.durationMs);
+      expect((await run('WAKE_DELIVERED duplicate')).reasonCode).toBe('wake_delivered');
+      expect(asked).toHaveLength(1);
       expect(bot.api.sendMessage).not.toHaveBeenCalled();
+      // Sent but unanswered, and Relay has nothing under this run: the human is not told it did not arrive.
+      const unknown = await run('WAKE_UNKNOWN relay_no_answer');
+      expect([unknown.status, unknown.reasonCode, unknown.deliveryStatus]).toEqual(['ok', 'wake_unknown', 'skipped']);
+      expect(bot.api.sendMessage).not.toHaveBeenCalled();
+      // Taken, then refused where the turn would start (the channel's session changed): reminded.
+      outcomes.push('refused');
+      const refused = await run('WAKE_DELIVERED accepted');
+      expect([refused.reasonCode, refused.deliveryStatus]).toEqual(['wake_not_delivered', 'sent']);
+      expect(String(vi.mocked(bot.api.sendMessage).mock.calls[0]?.[1])).toContain('没有接下');
+      vi.mocked(bot.api.sendMessage).mockClear();
+      // Not settled in time: unknown now, and a refusal that follows still reminds the human.
+      outcomes.push('pending');
+      const pending = await run('WAKE_DELIVERED queued');
+      expect([pending.reasonCode, pending.deliveryStatus]).toEqual(['wake_unknown', 'skipped']);
+      expect(asked.at(-1)).toEqual([pending.runId, WAKE_LATE_REFUSAL_MS]);
+      expect(bot.api.sendMessage).not.toHaveBeenCalled();
+      late('refused');
+      await vi.waitFor(() => expect(bot.api.sendMessage).toHaveBeenCalledTimes(1));
+      vi.mocked(bot.api.sendMessage).mockClear();
       const missed = await run('WAKE_NOT_DELIVERED not_held_by_ken');
       expect([missed.reasonCode, missed.deliveryStatus]).toEqual(['wake_not_delivered', 'sent']);
       expect(vi.mocked(bot.api.sendMessage).mock.calls[0]?.[0]).toBe(1000000001);
@@ -2371,6 +2558,115 @@ describe('T2: Scheduler CRUD', () => {
 
       scheduler.stop();
     }, 10_000); // bumped: runtime.ts INTERACTIVE_WARMUP_MS=5000 pushes total above default 5000ms
+
+    it('gives the owner\'s ccPrompt to the CC run a failed Codex falls back to', async () => {
+      const cronMod = await import('node-cron');
+      vi.spyOn(cronMod, 'schedule').mockReturnValue({
+        stop: vi.fn(), start: vi.fn(), destroy: vi.fn(), getStatus: vi.fn(),
+      } as unknown as ReturnType<typeof cronMod.schedule>);
+      const { spawn } = await import('node:child_process');
+      vi.mocked(spawn).mockReset();
+      const codexProc = createMockProc(4447);
+      const ccProc = createMockProc(4448);
+      vi.mocked(spawn)
+        .mockImplementationOnce(() => {
+          setImmediate(() => codexProc.emit('error', Object.assign(new Error('codex not found'), { code: 'ENOENT' })));
+          return codexProc as unknown as ReturnType<typeof spawn>;
+        })
+        .mockImplementationOnce(() => {
+          setImmediate(() => {
+            ccProc.stdout.push('{"type":"result","subtype":"success","result":"cc output"}\n');
+            ccProc.stdout.push(null);
+            ccProc.emit('exit', 0, null);
+          });
+          return ccProc as unknown as ReturnType<typeof spawn>;
+        });
+      const { createScheduler } = await import('../src/scheduler.js');
+      const job = makeJob({ id: 'codex-to-cc-prompt', owner: 'hypnos',
+        agent: { workspace: '/tmp', prompt: 'echo hello', timeout: 10, runtimePreference: ['codex', 'cc'] } });
+      const ccPromptFor = vi.fn((owner: string) => owner === 'hypnos' ? { gitStatus: false } : undefined);
+      const scheduler = createScheduler(makeBotMock(), makeTmpJobsFile([job]), { ccPromptFor });
+      scheduler.start();
+      try {
+        const result = await scheduler.runJob('codex-to-cc-prompt');
+        expect(result.attemptedRuntimes).toEqual(['codex', 'cc']);
+        expect(result.runtime).toBe('cc');
+        expect(ccPromptFor).toHaveBeenCalledWith('hypnos');
+        const ccArgs = vi.mocked(spawn).mock.calls[1][1] as string[];
+        expect(ccArgs).toContain('-p');
+        expect(ccArgs[ccArgs.indexOf('--append-system-prompt') + 1]).toBe(CC_GIT_RULES);
+        expect(ccArgs.filter(arg => arg === '--settings')).toHaveLength(1);
+        expect(JSON.parse(ccArgs[ccArgs.indexOf('--settings') + 1])).toMatchObject({ includeGitInstructions: false });
+      } finally {
+        scheduler.stop();
+      }
+    });
+
+    async function runCodexThenCc(job: ScheduledJob): Promise<NodeJS.ProcessEnv[]> {
+      const cronMod = await import('node-cron');
+      vi.spyOn(cronMod, 'schedule').mockReturnValue({
+        stop: vi.fn(), start: vi.fn(), destroy: vi.fn(), getStatus: vi.fn(),
+      } as unknown as ReturnType<typeof cronMod.schedule>);
+      const { spawn } = await import('node:child_process');
+      vi.mocked(spawn).mockReset();
+      const codexProc = createMockProc(4460);
+      const ccProc = createMockProc(4461);
+      vi.mocked(spawn)
+        .mockImplementationOnce(() => {
+          setImmediate(() => codexProc.emit('error', Object.assign(new Error('codex not found'), { code: 'ENOENT' })));
+          return codexProc as unknown as ReturnType<typeof spawn>;
+        })
+        .mockImplementationOnce(() => {
+          setImmediate(() => {
+            ccProc.stdout.push('{"type":"result","subtype":"success","result":"cc output"}\n');
+            ccProc.stdout.push(null);
+            ccProc.emit('exit', 0, null);
+          });
+          return ccProc as unknown as ReturnType<typeof spawn>;
+        });
+      const { createScheduler } = await import('../src/scheduler.js');
+      const scheduler = createScheduler(makeBotMock(), makeTmpJobsFile([job]));
+      scheduler.start();
+      try {
+        const result = await scheduler.runJob(job.id);
+        expect(result.attemptedRuntimes).toEqual(['codex', 'cc']);
+        expect(result.runtime).toBe('cc');
+        return vi.mocked(spawn).mock.calls.map(call => (call[2] as { env?: NodeJS.ProcessEnv }).env ?? {});
+      } finally {
+        scheduler.stop();
+      }
+    }
+
+    it('review jobs forbid lazy fetch in both Codex and the CC it falls back to', async () => {
+      const modelsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-sched-relay-models-'));
+      const catalogPath = path.join(modelsDir, 'models.json');
+      fs.writeFileSync(catalogPath, JSON.stringify({ providers: {}, models: [{ id: 'claude-opus-5-5' }] }));
+      process.env['RELAY_MODEL_CATALOG_PATH'] = catalogPath;
+      // The review profile needs a Sol at high; afterEach removes this cache's directory.
+      fs.writeFileSync(process.env['PULSE_CODEX_MODELS_CACHE_PATH']!, JSON.stringify({
+        fetched_at: new Date().toISOString(),
+        models: [{ slug: 'gpt-5.6-sol', visibility: 'list', supported_reasoning_levels: [{ effort: 'high' }] }],
+      }));
+      try {
+        const envs = await runCodexThenCc(makeJob({ id: 'pulse-pr-review-test',
+          agent: { workspace: '/tmp', prompt: 'review', timeout: 10, computeProfile: 'review', runtimePreference: ['codex', 'cc'] } }));
+        expect(envs).toHaveLength(2);
+        for (const env of envs) expect(env['GIT_NO_LAZY_FETCH']).toBe('1');
+      } finally {
+        delete process.env['RELAY_MODEL_CATALOG_PATH'];
+        fs.rmSync(modelsDir, { recursive: true, force: true });
+      }
+    });
+
+    it('jobs on other compute profiles keep lazy fetch', async () => {
+      const envs = await runCodexThenCc(makeJob({ id: 'media-job',
+        agent: { workspace: '/tmp', prompt: 'echo hello', timeout: 10, computeProfile: 'media', runtimePreference: ['codex', 'cc'] } }));
+      expect(envs).toHaveLength(2);
+      for (const env of envs) {
+        expect(env['RELAY_JOB_TERMINAL_CONTRACT']).toBe('v1');
+        expect(env).not.toHaveProperty('GIT_NO_LAZY_FETCH');
+      }
+    });
 
     it('falls back from cc-interactive when the session jsonl stops progressing', async () => {
       vi.useFakeTimers();
@@ -3694,6 +3990,96 @@ describe('workspace-relative document delivery', () => {
     expect(result.errorMessage).toContain('captionPath delivery failed (document already sent): Error: feishu text rejected');
   });
 
+  it('records the Feishu template caption as sent with the document', async () => {
+    const workspace = makeWorkspace();
+    fs.writeFileSync(path.join(workspace, 'doc.epub'), 'epub', 'utf-8');
+    const { client, messageCreate } = makeFeishuClientMock();
+    const result = await runDocumentJob(
+      feishuJob(workspace, { documentPath: 'doc.epub', caption: '早报 ${DATE}' }), { feishu: client }, 7409);
+    expect(result.status).toBe('ok');
+    expect(result.deliveryStatus).toBe('sent');
+    expect(result.captionStatus).toBe('sent');
+    expect(sentMessages(messageCreate).map(message => message.msg_type)).toEqual(['file', 'text']);
+    const plain = await runDocumentJob(feishuJob(workspace, { documentPath: 'doc.epub' }), { feishu: client }, 7410);
+    expect(plain.deliveryStatus).toBe('sent');
+    expect(plain.captionStatus).toBeUndefined();
+  });
+
+  it('fails the delivery when the Feishu template caption cannot be sent after the document', async () => {
+    const workspace = makeWorkspace();
+    fs.writeFileSync(path.join(workspace, 'doc.epub'), 'epub', 'utf-8');
+    const { client, fileCreate, messageCreate } = makeFeishuClientMock();
+    messageCreate.mockImplementation(async (arg: { data: { msg_type: string } }) => {
+      if (arg.data.msg_type === 'text') throw new Error('feishu text rejected');
+      return { data: { message_id: 'om_test' } };
+    });
+    const result = await runDocumentJob(
+      feishuJob(workspace, { documentPath: 'doc.epub', caption: '伴读 ${DATE}' }), { feishu: client }, 7411);
+    expect(fileCreate).toHaveBeenCalledTimes(1);
+    expect(result.status).toBe('error');
+    expect(result.deliveryStatus).toBe('failed');
+    expect(result.captionStatus).toBe('failed');
+    expect(result.errorMessage).toContain('caption delivery failed (document already sent): Error: feishu text rejected');
+  });
+
+  it('still sends the captionPath text when the Feishu template caption fails, and fails the delivery', async () => {
+    const workspace = makeWorkspace();
+    fs.writeFileSync(path.join(workspace, 'doc.epub'), 'epub', 'utf-8');
+    fs.writeFileSync(path.join(workspace, 'caption.txt'), '导语', 'utf-8');
+    const { client, messageCreate } = makeFeishuClientMock();
+    messageCreate.mockImplementation(async (arg: { data: { msg_type: string; content: string } }) => {
+      if (arg.data.msg_type === 'text' && JSON.parse(arg.data.content).text.startsWith('早报')) throw new Error('template rejected');
+      return { data: { message_id: 'om_test' } };
+    });
+    const result = await runDocumentJob(feishuJob(workspace,
+      { documentPath: 'doc.epub', caption: '早报 ${DATE}', captionPath: 'caption.txt' }), { feishu: client }, 7412);
+    // Document, template caption, caption file; the failure alert follows them.
+    const texts = sentMessages(messageCreate).slice(1, 3).map(message => JSON.parse(message.content).text);
+    expect(sentMessages(messageCreate)[0].msg_type).toBe('file');
+    expect(texts[0]).toMatch(/^早报 /);
+    expect(texts[1]).toBe('导语');
+    expect(result.status).toBe('error');
+    expect(result.deliveryStatus).toBe('failed');
+    expect(result.captionStatus).toBe('failed');
+    expect(result.errorMessage).toContain('caption delivery failed (document already sent): Error: template rejected');
+    expect(result.errorMessage).not.toContain('captionPath delivery failed');
+  });
+
+  it('keeps the template caption receipt when only the captionPath text fails', async () => {
+    const workspace = makeWorkspace();
+    fs.writeFileSync(path.join(workspace, 'doc.epub'), 'epub', 'utf-8');
+    fs.writeFileSync(path.join(workspace, 'caption.txt'), '导语', 'utf-8');
+    const { client, messageCreate } = makeFeishuClientMock();
+    messageCreate.mockImplementation(async (arg: { data: { msg_type: string; content: string } }) => {
+      if (arg.data.msg_type === 'text' && JSON.parse(arg.data.content).text === '导语') throw new Error('file text rejected');
+      return { data: { message_id: 'om_test' } };
+    });
+    const result = await runDocumentJob(feishuJob(workspace,
+      { documentPath: 'doc.epub', caption: '早报 ${DATE}', captionPath: 'caption.txt' }), { feishu: client }, 7413);
+    expect(result.deliveryStatus).toBe('failed');
+    expect(result.captionStatus).toBe('sent');
+    expect(result.errorMessage).toContain('captionPath delivery failed (document already sent): Error: file text rejected');
+  });
+
+  it('keeps both caption errors when the template caption and the captionPath text both fail', async () => {
+    const workspace = makeWorkspace();
+    fs.writeFileSync(path.join(workspace, 'doc.epub'), 'epub', 'utf-8');
+    fs.writeFileSync(path.join(workspace, 'caption.txt'), '导语', 'utf-8');
+    const { client, fileCreate, messageCreate } = makeFeishuClientMock();
+    messageCreate.mockImplementation(async (arg: { data: { msg_type: string; content: string } }) => {
+      if (arg.data.msg_type !== 'text') return { data: { message_id: 'om_test' } };
+      throw new Error(JSON.parse(arg.data.content).text === '导语' ? 'file text rejected' : 'template rejected');
+    });
+    const result = await runDocumentJob(feishuJob(workspace,
+      { documentPath: 'doc.epub', caption: '早报 ${DATE}', captionPath: 'caption.txt' }), { feishu: client }, 7414);
+    expect(fileCreate).toHaveBeenCalledTimes(1);
+    expect(result.status).toBe('error');
+    expect(result.deliveryStatus).toBe('failed');
+    expect(result.captionStatus).toBe('failed');
+    expect(result.errorMessage).toContain('feishu_document caption delivery failed (document already sent): Error: template rejected');
+    expect(result.errorMessage).toContain('feishu_document captionPath delivery failed (document already sent): Error: file text rejected');
+  });
+
   it('skips a job whose captionPath is absolute or set on a non-document mode', async () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const { loadJobs } = await import('../src/scheduler.js');
@@ -4565,6 +4951,54 @@ describe('Per-job concurrency [wi_20261107_236]', () => {
     scheduler.stop();
     warnSpy.mockRestore();
     errorSpy.mockRestore();
+  });
+
+  it.each([
+    ['a model turn quoting a reset notice, then another failure', 'claude-opus-5-5', undefined],
+    ['CC reporting the reset in its own synthetic turn', '<synthetic>', /T\d{2}:20:00\.000Z$/],
+  ])('reads a CC quota reset only from what CC reported (%s)', async (_label, model, expected) => {
+    const cronMod = await import('node-cron');
+    vi.spyOn(cronMod, 'schedule').mockReturnValue({
+      stop: vi.fn(), start: vi.fn(), destroy: vi.fn(), getStatus: vi.fn(),
+    } as unknown as ReturnType<typeof cronMod.schedule>);
+    const { spawn } = await import('node:child_process');
+    const procs: Array<ReturnType<typeof createMockProc>> = [];
+    vi.mocked(spawn).mockImplementation((() => {
+      const proc = createMockProc(4400 + procs.length);
+      procs.push(proc);
+      return proc as unknown as ReturnType<typeof spawn>;
+    }) as unknown as typeof spawn);
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { createScheduler } = await import('../src/scheduler.js');
+    const job = makeJob({ id: `quota-source-${procs.length}-${model.length}`, runtimeStrict: true,
+      agent: { workspace: '/tmp/ws-quota-source', prompt: 'nightly', timeout: 60, runtimePreference: ['cc'] } });
+    const scheduler = createScheduler(makeBotMock(), makeTmpJobsFile([job]));
+    scheduler.start();
+    try {
+      const run = scheduler.runJob(job.id);
+      await new Promise(r => setTimeout(r, 30));
+      const proc = procs[0]!;
+      const notice = ["You've hit your", 'session limit · resets 5:20pm (Asia/Taipei)'].join(' ');
+      const text = model === '<synthetic>' ? notice : `复盘：昨天 15:46 收到 "${notice}"`;
+      proc.stdout.push(`${JSON.stringify({ type: 'assistant', parent_tool_use_id: null,
+        message: { model, content: [{ type: 'text', text }] } })}\n`);
+      proc.stdout.push(null);
+      proc.stderr.push('tool crashed\n');
+      proc.stderr.push(null);
+      proc.emit('exit', 2, null);
+      const result = await run;
+      expect(result.status).toBe('error');
+      if (expected) expect(result.quotaResetAt).toMatch(expected);
+      else {
+        expect(result.quotaResetAt).toBeUndefined();
+        expect(result.deferred).toBeFalsy();
+      }
+    } finally {
+      scheduler.stop();
+      warnSpy.mockRestore();
+      errorSpy.mockRestore();
+    }
   });
 
   it.each([

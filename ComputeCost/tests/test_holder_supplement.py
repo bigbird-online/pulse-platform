@@ -207,6 +207,21 @@ class SessionAndQueryTests(unittest.TestCase):
         path.write_text(json.dumps(bad)); os.chmod(path, 0o600)
         with self.assertRaises(ReceiptError):
             read_session_writes(path)
+        # Newer exports add the write's request_id and submitted_via (a string, or null); any other extra
+        # field is still refused.
+        for value, accepted in (('tool.abc', True), (None, True), (7, False)):
+            doc = facts_document({WI: [('n', AT)]})
+            doc['items'][0]['session_writes'][0].update(request_id=value, submitted_via=value)
+            path.write_text(json.dumps(doc)); os.chmod(path, 0o600)
+            if accepted:
+                self.assertEqual(read_session_writes(path)[1], writes)
+            else:
+                with self.assertRaises(ReceiptError):
+                    read_session_writes(path)
+        doc = facts_document({WI: [('n', AT)]}); doc['items'][0]['session_writes'][0]['path'] = '/x'
+        path.write_text(json.dumps(doc)); os.chmod(path, 0o600)
+        with self.assertRaises(ReceiptError):
+            read_session_writes(path)
 
 
 if __name__ == '__main__':

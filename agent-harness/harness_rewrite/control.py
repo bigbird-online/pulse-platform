@@ -205,7 +205,12 @@ def apply_event(state: Json, kind: str, data: Json) -> bool:
             "owner": data["principal"]["actor"],
         }
         state["generation"] = data["generation"]
-        active = state["profile"] == "lightweight" or state["graph"] is not None
+        # Started exploratory work resumes active; a never-started draft stays a draft.
+        active = (
+            state["profile"] == "lightweight"
+            or state["graph"] is not None
+            or "start_source" in (state.get("exploratory") or {})
+        )
         state["status"] = "active" if active else "draft"
         state["holder"] = data["principal"] if active else None
         if kind == "WorkReopened":

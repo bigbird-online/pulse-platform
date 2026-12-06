@@ -93,95 +93,6 @@ struct ConcernList: View {
     }
 }
 
-/// Two side-by-side figures with a caption each (input vs output).
-struct DualFigure: View {
-    let leftTitle: String
-    let leftValue: String
-    let leftCaption: String
-    let rightTitle: String
-    let rightValue: String
-    let rightCaption: String
-
-    var body: some View {
-        HStack(spacing: 8) {
-            figure(leftTitle, leftValue, leftCaption, tint: .primary)
-            figure(rightTitle, rightValue, rightCaption, tint: .teal)
-        }
-    }
-
-    private func figure(_ title: String, _ value: String, _ caption: String, tint: Color) -> some View {
-        VStack(alignment: .leading, spacing: 1) {
-            Text(title)
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
-            Text(value)
-                .font(.title3.weight(.semibold))
-                .monospacedDigit()
-                .foregroundStyle(tint)
-            Text(caption)
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
-                .lineLimit(2)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
-    }
-}
-
-/// The four small tiles under the input/output pair.
-struct QuadStats: View {
-    struct Item: Identifiable, Equatable {
-        let id: String
-        let value: String
-        let caption: String
-        var isBad: Bool = false
-    }
-
-    let items: [Item]
-
-    var body: some View {
-        HStack(spacing: 6) {
-            ForEach(items) { item in
-                VStack(spacing: 1) {
-                    Text(item.value)
-                        .font(.body.weight(.semibold))
-                        .monospacedDigit()
-                        .foregroundStyle(item.isBad ? Color.red : Color.primary)
-                    Text(item.caption)
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 6)
-                .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 7))
-            }
-        }
-    }
-}
-
-/// Horizontal quota / share bar.
-struct MeterBar: View {
-    let fraction: Double?
-    let lamp: StatusLamp
-
-    var body: some View {
-        GeometryReader { geometry in
-            ZStack(alignment: .leading) {
-                Capsule().fill(.quaternary)
-                if let fraction {
-                    Capsule()
-                        .fill(lamp.color)
-                        .frame(width: max(0, min(1, fraction)) * geometry.size.width)
-                }
-            }
-        }
-        .frame(height: 4)
-    }
-}
-
 /// Sparkline for the 24-hour output curve.
 ///
 /// Draws nothing and says so when `values` is `nil` — this is the v2-B seam.
@@ -238,69 +149,6 @@ struct Sparkline: View {
                     )
             }
         }
-    }
-}
-
-/// One row of the "谁在烧" leaderboard.
-struct UsageBarRow: View {
-    let name: String
-    let value: String
-    let trailing: String
-    let fraction: Double
-    var isSub: Bool = false
-    var badge: String?
-
-    var body: some View {
-        HStack(spacing: 7) {
-            HStack(spacing: 3) {
-                Text(name)
-                    .font(isSub ? .caption2 : .caption)
-                    .foregroundStyle(isSub ? .tertiary : .secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                if let badge {
-                    Text(badge)
-                        .font(.system(size: 9))
-                        .foregroundStyle(.orange)
-                        .padding(.horizontal, 3)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 3)
-                                .stroke(Color.orange.opacity(0.4), lineWidth: 0.5)
-                        )
-                }
-            }
-            .frame(width: isSub ? 104 : 92, alignment: .leading)
-
-            GeometryReader { geometry in
-                ZStack(alignment: .leading) {
-                    RoundedRectangle(cornerRadius: 3).fill(.quaternary.opacity(0.4))
-                    RoundedRectangle(cornerRadius: 3)
-                        .fill(
-                            isSub
-                                ? AnyShapeStyle(Color.secondary.opacity(0.35))
-                                : AnyShapeStyle(
-                                    LinearGradient(
-                                        colors: [.blue, .teal],
-                                        startPoint: .leading,
-                                        endPoint: .trailing
-                                    )
-                                )
-                        )
-                        .frame(width: max(2, min(1, fraction) * geometry.size.width))
-                }
-            }
-            .frame(height: 13)
-
-            Text(value)
-                .font(.caption)
-                .monospacedDigit()
-                .frame(width: 54, alignment: .trailing)
-            Text(trailing)
-                .font(.system(size: 10))
-                .foregroundStyle(.tertiary)
-                .frame(width: 34, alignment: .trailing)
-        }
-        .accessibilityElement(children: .combine)
     }
 }
 
@@ -370,13 +218,14 @@ enum PanelStatusText {
 
 /// Shared with the unchanged incident/action/in-flight section headings.
 struct StatsSectionHeading: View {
-    let lamp: StatusLamp
+    /// No lamp when the heading has no state to show.
+    let lamp: StatusLamp?
     let title: String
     var count: String? = nil
     var hint: String = ""
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
-            LampDot(lamp: lamp, size: 7)
+            if let lamp { LampDot(lamp: lamp, size: 7) }
             Text(title).font(.system(size: 13, weight: .semibold)).foregroundStyle(.primary)
             if let count { Text(count).font(.caption).foregroundStyle(.secondary) }
             Spacer()

@@ -86,7 +86,7 @@ telegram.ts (Bot command routing)
                           └── 内部: persistJobs()     → 写 cron-jobs.json
 
 src/relay-jobs.ts run
-  └── createScheduler(registerCronTasks=false, deliveryEnabled=false)
+  └── localRunScheduler(): createScheduler(registerCronTasks=false, deliveryEnabled=false, ownsRunState=false)
         └── scheduler.runJob(id)
               └── 同上：executeJob() → runtime.ts orchestrator
 ```
@@ -111,12 +111,13 @@ Cron、Telegram `/job_run`、CLI `relay-jobs run` 必须共享同一套 batch jo
 | Cron | `scheduler.registerCronTask -> executeJob -> runtime.ts` | 按 `job.delivery` 投递 |
 | Telegram `/job_run` | `job-commands.ts -> scheduler.runJob -> executeJob -> runtime.ts` | 按 `job.delivery` 投递 |
 | CLI `relay-jobs run` | `src/relay-jobs.ts -> POST /internal/jobs/run -> 常驻 scheduler.runJob -> executeJob -> runtime.ts` | 按 `job.delivery` 投递；认领后即返回 202 |
-| CLI `relay-jobs run --local` | `src/relay-jobs.ts -> createScheduler({ registerCronTasks:false, deliveryEnabled:false }) -> scheduler.runJob -> executeJob -> runtime.ts` | 输出到 CLI；不投递 |
+| CLI `relay-jobs run --local` | `src/relay-jobs.ts -> localRunScheduler() = createScheduler({ registerCronTasks:false, deliveryEnabled:false, ownsRunState:false }) -> scheduler.runJob -> executeJob -> runtime.ts` | 输出到 CLI；不投递；不写运行状态 |
 
-入口契约见 `../../relay-scheduler-jobs.md` §4d。`--local` 的两个差异是显式的：
+入口契约见 `../../relay-scheduler-jobs.md` §4d。`--local` 的三个差异是显式的：
 
 - `registerCronTasks=false`：加载 job store 但不注册 cron callback，避免一次性 CLI 进程意外参与调度。
 - `deliveryEnabled=false`：复用 execution/runtime/inject_file/workspace queue 语义，但不向 Telegram 投递，避免 CLI 需要 Bot token 或产生重复外部通知。
+- `ownsRunState=false`：读运行状态但不写回，试跑结果只在 CLI 输出里。运行状态文件由常驻调度器独占：它每次整份写回内存快照，CLI 进程若也写，会用试跑开始时读到的旧快照盖掉常驻进程其间落盘的认领（一次性任务的 `onceFiredFor`、额度补跑的 `startedAttempt`），常驻进程重启后同一时刻或同一次补跑就会再启动。
 
 ### Workspace Serialization Contract
 

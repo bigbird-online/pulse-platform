@@ -20,6 +20,7 @@ HELP = {
         "/wi cancel [WI] REASON",
         "/wi reinit [WI] REASON",
         "/wi label [WI] 主身|自动 [REASON]",
+        "/wi decide WI vN STONE CONCLUSION",
     ],
     "other_operations": "Use the installed native lifecycle skill and execute interface",
     "continue_semantics": (
@@ -47,7 +48,8 @@ def parse(text: str) -> Json:
             raise Rejected("invalid_input", "This command accepts no arguments")
         return {"action": command}
     if command not in {
-        "status", "watch", "continue", "checkpoint", "cancel", "reinit", "rollover", "label", "switch"
+        "status", "watch", "continue", "checkpoint", "cancel", "reinit", "rollover", "label", "switch",
+        "decide",
     }:
         raise Rejected(
             "invalid_input",
@@ -58,6 +60,10 @@ def parse(text: str) -> Json:
     if parts and parts[0].startswith("wi_"):
         wi = parts[0]
         if not re.fullmatch(r"wi_[A-Za-z0-9_]+", wi):
+            if command == "decide":
+                from .stone_decision import USAGE
+
+                raise Rejected("invalid_input", USAGE)
             raise Rejected("invalid_input", "Invalid work item identity")
         rest = parts[1].strip() if len(parts) == 2 else ""
     if command in {"status", "watch", "continue"}:
@@ -76,6 +82,15 @@ def parse(text: str) -> Json:
         reason = words[1].strip() if len(words) == 2 else "Explicit human /wi label command"
         return {"action": "execute", "wi": wi, "command": "label", "text": reason,
                 "main_only": labels[words[0]]}
+    if command == "decide":
+        # The human's decision on a goal-map stone; the kernel parses the message again.
+        from .stone_decision import USAGE, arguments
+
+        if wi is None:
+            # The WI is written in the message itself, fixed when Relay received it.
+            raise Rejected("invalid_input", USAGE)
+        arguments(rest)
+        return {"action": "execute", "wi": wi, "command": "decide", "text": rest}
     if command == "switch":
         if wi is None or rest:
             raise Rejected("invalid_input", "Expected /wi switch WI")
@@ -103,6 +118,10 @@ def envelope(parsed: Json, ref: str, wi: str, observation: Json) -> Json:
         intent, data = "terminate_work", {"kind": "cancelled", "reason": text}
     elif command == "label":
         intent, data = "set_main_only", {"main_only": parsed["main_only"], "reason": text}
+    elif command == "decide":
+        from .stone_decision import INTENT, arguments
+
+        intent, data = INTENT, arguments(text)
     else:
         intent, data = "assume_control", {"reason": text}
     return {
@@ -138,10 +157,13 @@ def start_envelope(ref: str, wi: str, observation: Json) -> Json | None:
     """`/wi WI` on a startable draft starts it; the slash input is the human consent.
 
     Standard work without an adopted plan stays read-only: the Agent drafts the plan.
-    The kernel still checks the designated owner and the current plan revision.
+    An exploratory draft stays read-only on every slash entry (/wi WI, /wi continue,
+    /wi switch, an Agent's switch): it starts only by start_work with the human's
+    latest message approving it. The kernel still checks the designated owner and
+    the current plan revision.
     """
     current = (observation.get("result") or {}).get("current_observation") or {}
-    if current.get("business_progress") != "draft":
+    if current.get("business_progress") != "draft" or current.get("profile") == "exploratory":
         return None
     data: Json = {}
     if current.get("profile") == "standard":

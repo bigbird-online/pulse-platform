@@ -52,6 +52,7 @@ tags: ["compute-cost", "openrouter", "stats", "duke", "feedback-control"]
 ### 计价、质量与 ROI
 
 - 唯一机器标准成本沿用实际模型的 flat OpenRouter 标准 Token 价：uncached input、cache read、cache write、output 互斥计价，reasoning 已包含在 output 时不重复计入。不是订阅/API 实际扣款，不采用 native cash、阶梯 overrides 或月费分摊替代。
+- 事件模型名到价表 id 只做拼写映射（`wi_pricing._or_model_id`），各 Runtime 同一规则：`gpt-`、`o1`/`o3`/`o4` 前加 `openai/`，`gemini-` 前加 `google/`，`claude-` 前加 `anthropic/` 并把版本写成点号；Antigravity（agy）表示思考档位的后缀 `-low`、`-medium`、`-high`、`-xhigh` 先去掉，同一模型各档位同价（`gemini-4-neon-xhigh` → `google/gemini-4-neon`）。agy 不单列缓存写入：它的 `input_tokens` 不含缓存读、含本步写入缓存的部分（Gemini 不写缓存；Claude 一步的 input 会成为下一步的缓存读，`cache_read[n+1] = input[n] + cache_read[n]`），所以缓存写一类记已知 0，写入量随 input 按输入单价计。Claude 经 agy 的金额因此按输入价而非缓存写价算这部分，略低于 Anthropic 直连口径。账本里按旧规则记成缓存写未知的 agy 用量（含已定稿的 Host 回合），重读时若实体、生产者、时间、模型与原始计数都相同、只有缓存写从未知变 0，新收据以 `supersedes` 取代旧收据，不另立一个头；旧规则的收据之后再到，不再生效。
 - 默认 WI、通用 query 与 Stats 共用 `catalog_source.py`：显式快照 > registry 快照 > 正式安装对应的托管快照。任意 registry 或裸 ledger 不借用另一数据集的价表；显式无效输入必须报错。来源/价表摘要、原观察时间及政策随结果保留。
 - 四类 Token 均明确为 0 的记录，其标准 Token 成本为 0，即使模型不在价表中；活动行仍保留。任一数量未知不能补 0，非零数量缺价仍未计价；此规则不推断请求固定费或实际账单。未计价原因先判数量：任一类数量未知记 `unknown_token_quantity`，数量齐全而缺模型或价表才记 `missing_price_or_model`。
 - `partial_machine_cash_usd` 只报告已计价部分；完整 `machine_cash_usd` 仍需独立 WI 执行库存、数量/价格覆盖与无未决冲突。归属全部已知不等于全量完整；进行中 WI 的最终成本不可用可以是正常结果。

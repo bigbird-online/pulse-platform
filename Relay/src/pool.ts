@@ -1,3 +1,4 @@
+import {TurnCustodyTransferred,type RuntimeKillOptions,type CustodyBatch,type CustodyIntent} from './turn-custody.js';
 import { relayChildEnv, stripRelaySecrets } from './relay-secrets.js';
 import { managedRelayPath } from './managed-paths.js';
 import { resolveSharedRepoRoots, sharedAccessPromptLines, standingAccessPromptLine } from './config-paths.js';
@@ -34,6 +35,8 @@ import type {
   TokenTier,
   PoolExitMeta,
   ConversationTurnContext,
+  CompactDoneEvent,
+  CompactRequestEvent,
 } from './types.js';
 import { writeMessage, createStreamReader } from './stream.js';
 import { resolveVisionConfig, describeImages, extractImageBlocks, replaceImagesWithText } from './vision-proxy.js';
@@ -54,16 +57,19 @@ import { resolveToolFileOutboxPath, scanToolFileOutbox } from './tool-file-outbo
 import { relayHostSessionRef } from './session-identity.js';
 import { CC_RUNTIME_USAGE_ENV_KEYS, ccRuntimeUsageEnvironment } from './cc-usage-measurement.js';
 import { ccHostMcp } from './cc-session-wi-mcp.js';
-import { addSessionWiGuardSettings, mergeCcSettingsArg, withSessionWiReminder } from './session-wi-guard.js';
-import { ccSessionSettings, ccSystemPromptArgs } from './cc-session-settings.js';
+import { compactRequestState, compactTurnBoundaries, compactTurnSession, isCompactContinueTurn, isCompactHostTurn, isCompactTurn,
+  observeCompactRequest, takeCompactRequest, warnCompactContinueDropped, warnCompactDropped, type CompactRequestState } from './cc-compact.js';
+import { addCcHostHookSettings, mergeCcSettingsArg, withSessionWiReminder } from './session-wi-guard.js';
+import { CC_CHILD_ENV, CC_DISALLOWED_TOOL_ARGS, ccSessionSettings, ccSystemPromptArgs } from './cc-session-settings.js';
 import { ccPromptForSession } from './cc-prompt-record.js';
 import { nextTurnSeq } from './maintenance-barrier.js';
-import { addCcWriteBoundarySettings, ccPiStateRoot, ccWriteDenials, ccWriteRoots, type PiAgentLease } from './cc-write-boundary.js';
+import { addCcWriteBoundarySettings, ccPiStateRoot, ccWriteDenials, ccWriteGitData, ccWriteRoots, type PiAgentLease } from './cc-write-boundary.js';
 import { isRateLimitFailureMessage, observeCcRateLimitEvent } from './cc-quota-observation.js';
 import { ccToolUses, publicWorkEvents, toolTurnEffect } from './work-process-events.js';
 import { BackgroundTaskTracker, RUNTIME_NOTIFICATION_TURN, isTurnContentRecord, resolveBackgroundWorkHardCapMs, shouldReclaimIdleRuntime, tagRuntimeNotificationTurn } from './runtime-background-work.js';
 import { reasoningControl } from './reasoning-control.js';
-import { refuseMisroutedTurn, refusedTurnResult, settleInternalTurn } from './internal-turn-fence.js';
+import { refencedToProcess, refuseMisroutedTurn, refusedTurnResult, settleInternalTurn } from './internal-turn-fence.js';
+import { sessionCurrentWi, wiEvidenceRoot as defaultWiEvidenceRoot } from '../runtime/session-wi-current.mjs';
 
 /** Resolve a workspace path through realpath, falling back to the literal path if it
  *  doesn't exist (e.g., agent configured but not yet provisioned). */
@@ -102,6 +108,7 @@ export const CC_LINUX_USER_PRESERVED_ENV_KEYS = [
   'SHELL',
   'NODE_EXTRA_CA_CERTS',
   'CLAUDE_CODE_MAX_OUTPUT_TOKENS',
+  'CLAUDE_CODE_DISABLE_AUTO_MEMORY', 'CLAUDE_CODE_AUTO_COMPACT_WINDOW',  // CC_CHILD_ENV
   'SCL_SESSION_REF', 'SCL_RELAY_HOST_CONTEXT', 'HARNESS_SURFACE_ID', 'HARNESS_RUNTIME_CLASS',
 ] as const;
 
@@ -164,6 +171,11 @@ const INTERACTIVE_PROMPT_NEWLINE_RE = /\n/;
 const INTERACTIVE_PTY_SNIFFER_MAX = 4096;
 const DEFAULT_ALLOWED_TOOLS = ['Read', 'Write', 'Edit', 'NotebookEdit', 'Glob', 'Grep', 'Bash', 'WebSearch', 'WebFetch', 'Agent', 'Task', 'AskUserQuestion'];
 
+/** A slash command as one PTY line: each line break, with the blanks around it, becomes one space. */
+export function interactiveCommandLine(prompt: string): string {
+  return prompt.replace(/[ \t]*[\r\n]+[ \t]*/g, ' ').trim();
+}
+
 /** CC TUI inserts cursor-forward sequences instead of ASCII spaces between words. */
 function normalizePtyTextForMatch(text: string): string {
   return stripAnsiEscapes(text)
@@ -196,10 +208,9 @@ function isRootTrustDialog(text: string): boolean {
   );
 }
 const SUBAGENT_TOOLS = ['Agent', 'Task'];
-// AskUserQuestion is now intercepted by the Feishu channel and rendered as
-// an interactive card (A' approach: user click → new text prompt → new CC turn).
-// No longer globally disallowed. See specs/features/interactive-question-card/.
-const DISALLOWED_TOOLS: string[] = [];
+// AskUserQuestion is intercepted by the Feishu channel and rendered as an
+// interactive card (user click → new text prompt → new CC turn), so it is not
+// disallowed (specs/features/interactive-question-card/); CC_DISALLOWED_TOOLS are.
 const ANTHROPIC_ENV_KEYS = [
   'ANTHROPIC_BASE_URL',
   'ANTHROPIC_AUTH_TOKEN',
@@ -1667,6 +1678,7 @@ export function createPool(options?: PoolOptions): Pool {
   const idleTimeoutMs = options?.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
   const backgroundWorkHardCapMs = options?.backgroundWorkHardCapMs ?? resolveBackgroundWorkHardCapMs();
   const cleanupIntervalMs = options?.cleanupIntervalMs ?? DEFAULT_CLEANUP_INTERVAL_MS;
+  const wiEvidenceRoot = options?.wiEvidenceRoot ?? defaultWiEvidenceRoot();
   const maxRestartsPerHour = options?.maxRestartsPerHour ?? DEFAULT_MAX_RESTARTS_PER_HOUR;
   const maxInteractiveAcceptRetriesPerMessage = options?.maxInteractiveAcceptRetriesPerMessage ?? DEFAULT_MAX_INTERACTIVE_ACCEPT_RETRIES_PER_MESSAGE;
   // rateLimitRestartDelayMs 仅供测试覆盖退避序列（缩短到 ms 级）；生产走 RATE_LIMIT_BACKOFF_SCHEDULE_MS。
@@ -1858,11 +1870,63 @@ export function createPool(options?: PoolOptions): Pool {
   const pendingMessages = new Map<string, Array<{ message: StreamJsonMessage; turn?: ConversationTurnContext; queuedAt: number; seq: number; resolve: () => void; reject: (err: Error) => void }>>();
   // A send between its idle check and its write (the access readback). The
   // shutdown hands it over with the queued turns; the send then stops.
-  const preparingSends = new Map<string, { message: StreamJsonMessage; queuedAt: number; seq: number; handedOver: boolean }>();
+  const preparingSends = new Map<string, { message: StreamJsonMessage; queuedAt: number; seq: number; handedOver: boolean; failed?: Error;owner?:'durable-pending'|'fallback-runtime';outcome:{promise:Promise<'durable-pending'|'fallback-runtime'>;resolve(owner:'durable-pending'|'fallback-runtime'):void};turn?:ConversationTurnContext }>();
   // Set by emitShutdown: from then on every arriving turn is handed over.
   let shuttingDown = false;
   // Tenants whose send passed the idle check and is still reading session access.
   const dispatchingSends = new Set<string>();
+  let custodyFrozen=false;
+  const frozenCustodyKeys=new Map<string,{confirmed:boolean}>();
+  type Continuation={active:boolean;head?:StreamJsonMessage;isCurrent():boolean};
+  const continuingSends=new Map<string,Set<Continuation>>();
+  function beginContinuation(tenantId:string):Continuation{
+    const fence=spawnConfigs.get(tenantId)?.adoptionFence;
+    const operation:Continuation={active:true,head:lastInFlight.get(tenantId),isCurrent:()=>operation.active&&!custodyFrozen&&!frozenCustodyKeys.has(tenantId)&&(!fence||fence.isCurrent())};
+    const held=continuingSends.get(tenantId)??new Set<Continuation>();held.add(operation);continuingSends.set(tenantId,held);return operation;
+  }
+  function continuationHeld(tenantId:string):boolean{return [...(continuingSends.get(tenantId)??[])].some(operation=>operation.isCurrent());}
+  function retireContinuations(tenantId:string):void{for(const operation of continuingSends.get(tenantId)??[])operation.active=false;}
+  function endContinuation(tenantId:string,operation:Continuation):void{
+    const held=continuingSends.get(tenantId);held?.delete(operation);if(held?.size===0)continuingSends.delete(tenantId);
+    void drainQueue(tenantId).catch(()=>{});
+  }
+
+  function custodyKeys():string[]{
+    return [...new Set([...pendingMessages].filter(([,rows])=>rows.length).map(([key])=>key)
+      .concat([...preparingSends].filter(([,row])=>!row.handedOver).map(([key])=>key))
+      .concat([...continuingSends].filter(([,rows])=>[...rows].some(row=>row.active&&row.head)).map(([key])=>key)))];
+  }
+  function prepareCustody(tenantId?:string,intent:CustodyIntent='cancel'):CustodyBatch[]{
+    if(tenantId===undefined)custodyFrozen=true;
+    const keys=tenantId===undefined?new Set([...processes.keys(),...custodyKeys()]):new Set([tenantId]);
+    const result:CustodyBatch[]=[];
+    for(const key of keys){
+      const frozen={confirmed:false};frozenCustodyKeys.set(key,frozen);
+      const queued=[...(pendingMessages.get(key)??[])],preparing=preparingSends.get(key),heads=[...(continuingSends.get(key)??[])];
+      const proc=processes.get(key),head=lastInFlight.get(key)??heads.find(row=>row.active&&row.head)?.head;
+      const turns=[...queued,...(preparing&&!preparing.handedOver?[preparing]:[])].map(row=>({message:row.message,seq:row.seq,queuedAt:row.queuedAt,turn:row.turn}));
+      const publication=spawnConfigs.get(key)?.adoptionFence;
+      const batch:CustodyBatch={tenantId:key,runtime:'cc',turns,
+        ...(proc?{binding:{isCurrent:()=>publication
+          ?spawnConfigs.get(key)?.adoptionFence===publication&&(!processes.get(key)||processes.get(key)?.sessionId===proc.sessionId)
+          :processes.get(key)===proc,sessionId:()=>proc.sessionId}}:{}),
+        // A compact turn or its continuation in flight is Relay's own: the user turn before it already ended, nobody waits on it.
+        ...(intent==='resume'&&(head?!isCompactHostTurn(head):proc?.state==='busy')?{interruption:{messageText:extractMessageText(head)}}:{}),
+        confirm(){
+          if(!onShutdownQueued&&(turns.some(row=>row.turn?.arrival)||batch.interruption))throw new Error('CC custody persistence unavailable');
+          if(batch.interruption)onShutdownInterrupt?.(key,{messageText:batch.interruption.messageText??''});
+          onShutdownQueued?.(key,turns.map(({message,seq,queuedAt})=>({message,seq,queuedAt})));
+        },
+        commit(owner){
+          if(frozenCustodyKeys.get(key)===frozen)frozen.confirmed=true;
+          const current=pendingMessages.get(key);if(current){for(const row of queued){const index=current.indexOf(row);if(index>=0)current.splice(index,1);}if(!current.length)pendingMessages.delete(key);}
+          for(const row of queued)row.reject(owner==='cancelled'?new Error('CC killed before ownership transfer'):new TurnCustodyTransferred(owner));
+          if(preparing&&preparingSends.get(key)===preparing){preparing.handedOver=true;preparing.owner=owner==='cancelled'?undefined:owner;if(owner==='cancelled')preparing.failed=new Error('CC killed before ownership transfer');preparing.outcome.resolve(owner==='cancelled'?'durable-pending':owner);preparingSends.delete(key);dispatchingSends.delete(key);}
+          for(const operation of heads){operation.active=false;operation.head=undefined;}
+        }};result.push(batch);
+    }
+    return result;
+  }
 
   // Turn counter per tenant — tracks how many turns CC has used
   const turnCounters = new Map<string, { count: number; maxTurns: number; warned: boolean }>();
@@ -1903,9 +1967,140 @@ export function createPool(options?: PoolOptions): Pool {
   // was active. `announced` flips when the first visible output is emitted.
   const runtimeNotificationTurns = new Map<string, { announced: boolean }>();
 
+  /**
+   * Print mode: the main-thread context of the turn attempt now running in a
+   * tenant's process, staged until that attempt's own successful result
+   * commits it as the session's occupancy (`context-usage`); that result must
+   * be fully parsed, `subtype:'success'` with `is_error` explicitly false. A new attempt (a
+   * turn written to CC, a retry or replay included, or CC's own notification
+   * turn) replaces it; a compaction, a result that is not a success, the
+   * tool-call leak guard abandoning the attempt and the process's exit drop it.
+   * Read before any filter, so a tool-only record counts; a subagent's record
+   * (`parent_tool_use_id`) is its own context.
+   *
+   * Once the leak guard abandons an attempt, the process's occupancy is not
+   * trusted for its next two results: the abandoned turn's own, which CC still
+   * writes after the nudge is on stdin, and the nudge's. Each further takeover
+   * before those results are in adds one more, for its own nudge. Each such
+   * result commits nothing and clears what was staged; the pool cannot tell
+   * them apart, so if one never comes, a later turn's result is passed over
+   * instead (never a wrong commit). Attempts after them count again.
+   */
+  const UNTRUSTED_RESULTS_AFTER_LEAK = 2;
+  const contextAttempts = new Map<string, {process: CCProcess['process']; tokens?: number}>();
+  const untrustedResults = new Map<string, {process: CCProcess['process']; remaining: number}>();
+  function beginContextAttempt(tenantId: string, proc: CCProcess): void {
+    contextAttempts.set(tenantId, {process: proc.process});
+    clearCompactRequest(proc);
+  }
+  function abandonContextAttempt(tenantId: string, proc: CCProcess): void {
+    contextAttempts.delete(tenantId);
+    clearCompactRequest(proc, 'turn_abandoned');
+    const pending = untrustedResults.get(tenantId);
+    if (pending?.process === proc.process) pending.remaining += 1;
+    else untrustedResults.set(tenantId, {process: proc.process, remaining: UNTRUSTED_RESULTS_AFTER_LEAK});
+  }
+  /** Whether this result is one the leak guard made untrusted for this process; consumes it. Read once per result. */
+  function consumeUntrustedResult(tenantId: string, child: CCProcess['process'], msg: StreamJsonMessage): boolean {
+    const untrusted = untrustedResults.get(tenantId);
+    if (msg.type !== 'result' || untrusted?.process !== child) return false;
+    if (--untrusted.remaining <= 0) untrustedResults.delete(tenantId);
+    return true;
+  }
+  /** `untrusted`: this result was consumed as untrusted (consumeUntrustedResult); it commits nothing. */
+  function observeContextAttempt(tenantId: string, child: CCProcess['process'], msg: StreamJsonMessage, untrusted: boolean): void {
+    if (untrusted) {
+      contextAttempts.delete(tenantId);
+      return;
+    }
+    const attempt = contextAttempts.get(tenantId);
+    if (!attempt || attempt.process !== child) return;
+    if (msg.type === 'assistant') {
+      if ((msg as {parent_tool_use_id?: unknown}).parent_tool_use_id) return;
+      const usage = (msg.message as {usage?: Record<string, unknown>} | undefined)?.usage;
+      const tokens = ['input_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens']
+        .reduce((sum, name) => sum + (Number.isFinite(Number(usage?.[name])) ? Number(usage?.[name]) : 0), 0);
+      if (tokens > 0) attempt.tokens = tokens;
+    } else if (msg.type === 'system' && msg.subtype === 'compact_boundary') {
+      attempt.tokens = undefined;
+    } else if (msg.type === 'result') {
+      contextAttempts.delete(tenantId);
+      // Only a fully parsed success: a salvaged line (stream.ts) closes the turn but lost is_error.
+      if (attempt.tokens === undefined || msg.salvaged === true || msg.subtype !== 'success' || msg.is_error !== false) return;
+      emitter.emit('context-usage', tenantId, {tokens: attempt.tokens,
+        ...(typeof msg.session_id === 'string' && msg.session_id ? {sessionId: msg.session_id} : {})});
+    }
+  }
+
+  /**
+   * Print mode, a process that registered request_compact (cc-compact.ts):
+   * its request state, its compactions, and the session its init named. Read
+   * before any filter, like the occupancy above, since CC writes the call as a
+   * tool-only record. A turn attempt beginning, or one the leak guard
+   * abandons, clears the request; the attempt's own successful result hands it
+   * over, for this process and session only. A confirmed request dropped
+   * anywhere on its way to `/compact` is logged as a warn with its reason.
+   */
+  const compactStates = new WeakMap<CCProcess, CompactRequestState & {boundaries: number; native?: string}>();
+  function compactState(proc: CCProcess): CompactRequestState & {boundaries: number; native?: string} {
+    let state = compactStates.get(proc);
+    if (!state) { state = {...compactRequestState(), boundaries: 0}; compactStates.set(proc, state); }
+    return state;
+  }
+  /** `reason`: given where the drop abandons a confirmed request, so it is logged. */
+  function clearCompactRequest(proc: CCProcess, reason?: string): void {
+    const state = compactStates.get(proc);
+    if (!state) return;
+    if (reason && state.confirmed) warnCompactDropped(proc.tenantId, proc.sessionId, reason);
+    state.calls.clear(); state.confirmed = undefined;
+  }
+  /** `untrusted`: the same leak-guard judgment as the occupancy's; such a result clears the request and honours nothing. */
+  function observeCompact(proc: CCProcess, msg: StreamJsonMessage, untrusted: boolean): CompactRequestEvent | undefined {
+    if (!proc.compactEntry || !proc.instance) return undefined;
+    if (untrusted) { clearCompactRequest(proc, 'turn_untrusted'); return undefined; }
+    const state = compactState(proc);
+    const named = typeof msg.session_id === 'string' && msg.session_id ? msg.session_id : undefined;
+    if (msg.type === 'system' && msg.subtype === 'init' && named) state.native = named;
+    if (msg.type === 'system' && msg.subtype === 'compact_boundary') {
+      state.boundaries++;
+      if (state.confirmed) warnCompactDropped(proc.tenantId, proc.sessionId, 'compacted_since');
+    }
+    if (msg.type !== 'result') { observeCompactRequest(state, msg); return undefined; }
+    const confirmed = state.confirmed;
+    const request = takeCompactRequest(state, msg);
+    if (!request) {
+      if (confirmed) warnCompactDropped(proc.tenantId, proc.sessionId, 'turn_not_success');
+      return undefined;
+    }
+    // Every session this process named (its init, the call, the result) must be the one it was spawned with.
+    if ([state.native, request.sessionId, named].some(id => id !== undefined && id !== proc.sessionId)) {
+      warnCompactDropped(proc.tenantId, proc.sessionId, 'session_changed');
+      return undefined;
+    }
+    return {sessionId: proc.sessionId, instance: proc.instance, note: request.note, boundaries: state.boundaries};
+  }
+  /**
+   * At a result: the compaction a compact turn (cc-compact.ts compactTurn) asked for is done when
+   * that turn is the one in flight, a `compact_boundary` came after it was written (the count it
+   * was fenced to grew), and its own result is a full success in the session the process was
+   * spawned with: one report per compact turn, at its one result. A human `/compact` or CC's own
+   * compaction is not a compact turn and is never reported.
+   */
+  function observeCompactDone(proc: CCProcess, msg: StreamJsonMessage, untrusted: boolean): CompactDoneEvent | undefined {
+    if (msg.type !== 'result' || untrusted || !proc.compactEntry || !proc.instance) return undefined;
+    const fenced = compactTurnBoundaries(lastInFlight.get(proc.tenantId));
+    const state = compactStates.get(proc);
+    if (fenced === undefined || !state || state.boundaries <= fenced) return undefined;
+    if (msg.salvaged === true || msg.subtype !== 'success' || msg.is_error !== false) return undefined;
+    const named = typeof msg.session_id === 'string' && msg.session_id ? msg.session_id : undefined;
+    if ([state.native, named].some(id => id !== undefined && id !== proc.sessionId)) return undefined;
+    return {sessionId: proc.sessionId, instance: proc.instance};
+  }
+
   /** CC woke without a Relay send: hold the process busy so human messages
    *  queue behind this turn, and let its result settle it via finishTurn. */
   function beginRuntimeNotificationTurn(tenantId: string, proc: CCProcess): void {
+    beginContextAttempt(tenantId, proc);
     proc.state = 'busy';
     proc.lastActivity = Date.now();
     runtimeNotificationTurns.set(tenantId, { announced: false });
@@ -2609,6 +2804,9 @@ export function createPool(options?: PoolOptions): Pool {
       return false;
     }
 
+    // The guard abandons this attempt (a nudge or a restart follows): whatever it staged,
+    // and the next result CC writes, for it or for the nudge, is not the session's occupancy.
+    abandonContextAttempt(tenantId, proc);
     const stopReason = (msg.message as { stop_reason?: string } | undefined)?.stop_reason;
     // 本 turn 见过泄漏：即便这条降解块带 end_turn 触发 result，也不许它清零 leak 计数。
     leakSeenThisTurn.add(tenantId);
@@ -2828,8 +3026,9 @@ export function createPool(options?: PoolOptions): Pool {
     return 'print';
   }
 
-  function appendHostTool(args: string[]): void {
-    const host = ccHostMcp(sessionWiMcp);
+  /** `compact`: a print conversation, the one mode that can honour request_compact (cc-compact.ts). */
+  function appendHostTool(args: string[], compact = false): void {
+    const host = ccHostMcp(sessionWiMcp, { compact });
     args.push(...host.args);
     const index = args.indexOf('--allowed-tools');
     if (index < 0) return;
@@ -2858,14 +3057,14 @@ export function createPool(options?: PoolOptions): Pool {
     appendModelArg(args, config.ccModel);
     appendEffortArg(args, config.reasoningLevel);
     args.push('--allowed-tools', resolveAllowedTools(config.allowedTools).join(','));
-    if (DISALLOWED_TOOLS.length > 0) args.push('--disallowed-tools', ...DISALLOWED_TOOLS);
+    args.push(...CC_DISALLOWED_TOOL_ARGS);
     args.push(...ccSystemPromptArgs(residentSystemPrompt(config), config.ccPrompt));
     // Under the write boundary a working directory is a sandbox write root, so read grants stay prompt-only.
     for (const row of config.sessionAccess ?? []) {
       if (existsSync(row.path) && (!config.ccWriteBoundary || row.mode === 'write')) args.push('--add-dir', row.path);
     }
     for (const row of config.allocatedWorkspaces ?? []) if (existsSync(row.path)) args.push('--add-dir', row.path);
-    appendHostTool(args);
+    appendHostTool(args, true);
 
     return args;
   }
@@ -2887,21 +3086,25 @@ export function createPool(options?: PoolOptions): Pool {
     appendModelArg(args, config.ccModel);
     appendEffortArg(args, config.reasoningLevel);
     args.push('--allowed-tools', resolveAllowedTools(config.allowedTools).join(','));
-    if (DISALLOWED_TOOLS.length > 0) args.push('--disallowed-tools', ...DISALLOWED_TOOLS);
+    args.push(...CC_DISALLOWED_TOOL_ARGS);
     args.push(...ccSystemPromptArgs(residentSystemPrompt(config), config.ccPrompt));
     appendHostTool(args);
 
     return args;
   }
 
+  function textOfBlocks(content: unknown[]): string {
+    return content
+      .filter((block): block is { type?: string; text?: string } => typeof block === 'object' && block !== null)
+      .filter((block) => block.type === 'text' && typeof block.text === 'string')
+      .map((block) => block.text ?? '')
+      .join('\n');
+  }
+
   function buildInteractivePrompt(message: StreamJsonMessage): string {
     const content = message.content;
     if (Array.isArray(content)) {
-      const text = content
-        .filter((block): block is { type?: string; text?: string } => typeof block === 'object' && block !== null)
-        .filter((block) => block.type === 'text' && typeof block.text === 'string')
-        .map((block) => block.text ?? '')
-        .join('\n');
+      const text = textOfBlocks(content);
       if (!text.trim()) {
         throw new Error('Interactive CC mode currently supports text-only messages');
       }
@@ -3057,6 +3260,9 @@ export function createPool(options?: PoolOptions): Pool {
   }
 
   async function handleInteractiveAcceptRestart(tenantId: string): Promise<void> {
+    const continuation=beginContinuation(tenantId);
+    try {
+    if(!continuation.isCurrent())return;
     const lost = lastInFlight.get(tenantId);
     const config = spawnConfigs.get(tenantId);
     const retryCount = (interactiveAcceptRetries.get(tenantId) ?? 0) + 1;
@@ -3075,6 +3281,7 @@ export function createPool(options?: PoolOptions): Pool {
     clearInteractivePromptTracking(tenantId);
 
     await killProcess(tenantId).catch(() => {});
+    if(!continuation.isCurrent())return;
 
     if (!lost || !config || retryCount > maxInteractiveAcceptRetriesPerMessage) {
       lastInFlight.delete(tenantId);
@@ -3087,6 +3294,7 @@ export function createPool(options?: PoolOptions): Pool {
     }
 
     try {
+      if(!continuation.isCurrent())return;
       await spawnProcess({ ...config, resume: true });
       console.log({
         ts: new Date().toISOString(),
@@ -3095,17 +3303,22 @@ export function createPool(options?: PoolOptions): Pool {
         msg: 'Replaying in-flight message after interactive accept timeout',
         retryCount,
       });
+      if(!continuation.isCurrent())return;
       const newProc = processes.get(tenantId);
       if (newProc && newProc.state === 'ready') {
         await doSend(newProc, tenantId, lost, { isReplay: true });
       }
     } catch {
+      if(!continuation.isCurrent())return;
       lastInFlight.delete(tenantId);
       interactiveAcceptRetries.delete(tenantId);
       emitter.emit('session-end', tenantId, {
         type: 'timeout',
         timeoutMs: interactiveAcceptTimeoutMs,
       } satisfies SessionEndReason);
+    }
+    }finally{
+      endContinuation(tenantId,continuation);
     }
   }
 
@@ -3226,7 +3439,7 @@ export function createPool(options?: PoolOptions): Pool {
 
   /**
    * Interactive prompt delivery:
-   * - Slash commands → direct PTY write
+   * - Slash commands → direct PTY write, folded to one line by the caller
    * - Single-line prompts (no \n) → direct PTY write
    * - Multi-line prompts (contains \n) → temp file in workspace/.relay/ + meta-prompt
    *
@@ -3329,6 +3542,9 @@ export function createPool(options?: PoolOptions): Pool {
     interactivePromptSentAt.set(tenantId, Date.now());
     interactivePromptAccepted.delete(tenantId);
     const isSlashCommand = isInteractiveSlashCommand(prompt);
+    // A line break in the PTY is Enter: a multi-line argument would submit the
+    // command early and its rest as further input. One line, one submission.
+    if (isSlashCommand) prompt = interactiveCommandLine(prompt);
     if (isSlashCommand) {
       interactivePromptText.set(tenantId, normalizeInteractiveText(prompt));
       acceptInteractivePrompt(tenantId);
@@ -3952,6 +4168,9 @@ export function createPool(options?: PoolOptions): Pool {
 
   /** Switch to fallback token and respawn. Does NOT consume restart quota. */
   async function handleTokenFallback(tenantId: string): Promise<void> {
+    const continuation=beginContinuation(tenantId);
+    try {
+    if(!continuation.isCurrent())return;
     if (!fallbackToken || !primaryToken) return;
     const currentTier = tokenState.get(tenantId) ?? 'primary';
     if (currentTier !== 'primary') return; // already on fallback, nothing to switch to
@@ -3970,18 +4189,28 @@ export function createPool(options?: PoolOptions): Pool {
       to: `${fallbackToken.slice(0, 8)}...`,
     });
 
+    const lost=lastInFlight.get(tenantId);
     // Kill the current process (suppress exit handler's crash-restart)
     const proc = processes.get(tenantId);
     if (proc) proc.state = 'dead'; // prevent handleCrashRestart from firing
     await killProcess(tenantId);
+    if(!continuation.isCurrent())return;
 
     tokenState.set(tenantId, 'fallback');
     fallbackInProgress.delete(tenantId);
 
     try {
+      if(!continuation.isCurrent())return;
       await spawnProcess({ ...config, resume: true });
+      if(!continuation.isCurrent())return;
+      const replacement=processes.get(tenantId);
+      if(lost&&replacement&&replacement.state==='ready')await doSend(replacement,tenantId,lost,{isReplay:true});
     } catch {
+      if(!continuation.isCurrent())return;
       // fallback spawn failed — leave dead, normal crash flow will handle
+    }
+    }finally{
+      endContinuation(tenantId,continuation);
     }
   }
 
@@ -4105,6 +4334,10 @@ export function createPool(options?: PoolOptions): Pool {
           if ((proc.state === 'idle' || proc.state === 'ready') && isTurnContentRecord(msg)) {
             beginRuntimeNotificationTurn(tenantId, proc);
           }
+          const untrustedResult = consumeUntrustedResult(tenantId, childProc, msg);
+          observeContextAttempt(tenantId, childProc, msg, untrustedResult);
+          const compactDone = observeCompactDone(proc, msg, untrustedResult);
+          const compactRequest = observeCompact(proc, msg, untrustedResult);
           observeCcRateLimitEvent(msg);
           const isRateLimitRetry = isRateLimitFailureMessage(msg);
 
@@ -4337,6 +4570,9 @@ export function createPool(options?: PoolOptions): Pool {
           if (msg.type === 'result' && activeTurnContexts.get(tenantId) === completedContext) {
             activeTurnContexts.delete(tenantId);
           }
+          // After the turn's own result: turns queued ahead still go first (conversation-runtime.ts).
+          if (compactRequest) emitter.emit('compact-request', tenantId, compactRequest);
+          if (compactDone) emitter.emit('compact-done', tenantId, compactDone);
           if (drainAfterResult) drainQueue(tenantId).catch(() => {});
         },
         (err: Error) => {
@@ -4352,6 +4588,7 @@ export function createPool(options?: PoolOptions): Pool {
 
     // Handle process exit
     childProc.on('exit', (code: number | null, signal: string | null) => {
+      if(processes.get(tenantId)!==proc)return;
       console.log({ ts: new Date().toISOString(), level: 'debug', tenant: tenantId, msg: 'CC exited', code, signal, wasState: proc.state });
       const wasState = proc.state;
       const wasRateLimitAbort = rateLimitAbortInProgress.has(tenantId);
@@ -4372,6 +4609,9 @@ export function createPool(options?: PoolOptions): Pool {
         backgroundWork.delete(tenantId);
         runtimeNotificationTurns.delete(tenantId);
       }
+      if (contextAttempts.get(tenantId)?.process === childProc) contextAttempts.delete(tenantId);
+      clearCompactRequest(proc, 'process_exited');
+      if (untrustedResults.get(tenantId)?.process === childProc) untrustedResults.delete(tenantId);
       if (proc.apiKeyFilePath) {
         try { unlinkSync(proc.apiKeyFilePath); } catch { /* already absent */ }
         proc.apiKeyFilePath = undefined;
@@ -4426,27 +4666,31 @@ export function createPool(options?: PoolOptions): Pool {
         return;
       }
 
-      // SIGTERM while busy: CC was interrupted mid-turn (e.g. relay restart killed it).
-      // Reject pending messages to prevent unhandled rejections that would crash Relay.
+      // SIGTERM while busy: CC was interrupted mid-turn by a stop from outside the pool (Relay's
+      // own kills mark the process dead first), i.e. a Relay shutdown. Turns still waiting are
+      // recorded for the resume path as emitShutdown records them; a record that fails leaves them
+      // waiting for the shutdown custody (prepareCustody) to take over. Without a recorder they are
+      // rejected, so no unhandled rejection crashes Relay.
       // session-end(relay-shutdown) is emitted by emitShutdown() before SIGTERM is sent;
       // only emit here if emitShutdown() didn't already cover this tenant (e.g. manual kill).
       if (wasState === 'busy' && code === 143) {
-        const queue = pendingMessages.get(tenantId);
-        if (queue) {
-          for (const item of queue) {
-            item.reject(new Error('CC interrupted by SIGTERM while busy'));
+        if (onShutdownQueued) {
+          try { recordWaitingTurns(tenantId, onShutdownQueued); } catch (error) {
+            console.warn({ ts: new Date().toISOString(), level: 'warn', tenant: tenantId,
+              msg: 'Waiting turns not recorded at SIGTERM; kept for the shutdown custody', error: String(error) });
           }
-          pendingMessages.delete(tenantId);
-        }
+        } else failWaitingTurns(tenantId, new Error('CC interrupted by SIGTERM while busy'));
         if (!shutdownEmitted.has(tenantId)) {
-          if (onShutdownInterrupt) {
-            const inFlight = lastInFlight.get(tenantId);
+          const inFlight = lastInFlight.get(tenantId);
+          // A compact turn or its continuation in flight is Relay's own: no user turn was interrupted.
+          const userTurn = !isCompactHostTurn(inFlight);
+          if (onShutdownInterrupt && userTurn) {
             const text = extractMessageText(inFlight);
             // wasBusy is true here by guard above; always fire so state.json
             // records wasBusyAtShutdown even if lastInFlight already cleared.
             onShutdownInterrupt(tenantId, { messageText: text });
           }
-          emitter.emit('session-end', tenantId, { type: 'relay-shutdown', wasBusy: true } satisfies SessionEndReason);
+          emitter.emit('session-end', tenantId, { type: 'relay-shutdown', wasBusy: userTurn } satisfies SessionEndReason);
         }
         shutdownEmitted.delete(tenantId);
         lastInFlight.delete(tenantId);
@@ -4501,13 +4745,7 @@ export function createPool(options?: PoolOptions): Pool {
   const restartTracking = new Map<string, { count: number; windowStart: number }>();
 
   function finalizeSessionInUseConflict(tenantId: string): void {
-    const queue = pendingMessages.get(tenantId);
-    if (queue) {
-      for (const item of queue) {
-        item.reject(new Error('CC session already in use by another process'));
-      }
-      pendingMessages.delete(tenantId);
-    }
+    failWaitingTurns(tenantId, new Error('CC session already in use by another process'));
     lastInFlight.delete(tenantId);
     rateLimitRetries.delete(tenantId);
     rateLimitNotifiedSet.delete(tenantId);
@@ -4522,6 +4760,9 @@ export function createPool(options?: PoolOptions): Pool {
   }
 
   async function handleSessionInUseRetry(tenantId: string, config: SpawnConfig): Promise<void> {
+    const continuation=beginContinuation(tenantId);
+    try {
+    if(!continuation.isCurrent())return;
     console.log({
       ts: new Date().toISOString(),
       level: 'info',
@@ -4530,16 +4771,19 @@ export function createPool(options?: PoolOptions): Pool {
     });
     // Brief delay to allow the old CC process to fully exit and release its session lock.
     await new Promise((r) => setTimeout(r, 2000));
-    processes.delete(tenantId);
+    if(!continuation.isCurrent())return;
+      processes.delete(tenantId);
     processModes.delete(tenantId);
     clearInteractiveWatcher(tenantId);
     clearInteractivePromptTracking(tenantId);
     clearBusyTimer(tenantId);
     try {
+      if(!continuation.isCurrent())return;
       await spawnProcess({ ...config, resume: true });
       const lost = lastInFlight.get(tenantId);
       if (lost) {
-        const newProc = processes.get(tenantId);
+        if(!continuation.isCurrent())return;
+      const newProc = processes.get(tenantId);
         if (newProc && (newProc.state === 'ready' || newProc.state === 'idle')) {
           await doSend(newProc, tenantId, lost, { isReplay: true });
         }
@@ -4551,6 +4795,7 @@ export function createPool(options?: PoolOptions): Pool {
         msg: 'Session-in-use retry succeeded',
       });
     } catch (retryErr) {
+      if(!continuation.isCurrent())return;
       console.error({
         ts: new Date().toISOString(),
         level: 'error',
@@ -4558,394 +4803,127 @@ export function createPool(options?: PoolOptions): Pool {
         msg: 'Session-in-use retry also failed, finalizing conflict',
         error: String(retryErr),
       });
+      if(!continuation.isCurrent())return;
       finalizeSessionInUseConflict(tenantId);
+    }
+    }finally{
+      endContinuation(tenantId,continuation);
     }
   }
 
   async function handleRateLimitRestart(tenantId: string, errorText?: string): Promise<void> {
-    // Clear sticky key so next spawn picks a different key from the pool
-    const poolKey = resolvePoolKey(tenantId);
-    const stickyEnvVar = stickyKeyMap.get(poolKey);
-    if (stickyEnvVar) {
-      clearStickyKey(poolKey, stickyEnvVar, errorText);
-    }
+    const continuation = beginContinuation(tenantId);
+    try {
+      if (!continuation.isCurrent()) return;
+      // Clear sticky key so next spawn picks a different key from the pool
+      const poolKey = resolvePoolKey(tenantId);
+      const stickyEnvVar = stickyKeyMap.get(poolKey);
+      if (stickyEnvVar) {
+        clearStickyKey(poolKey, stickyEnvVar, errorText);
+      }
 
-    console.log({
-      ts: new Date().toISOString(),
-      level: 'info',
-      tenant: tenantId,
-      msg: 'handleRateLimitRestart invoked',
-      hasLostMessage: !!lastInFlight.get(tenantId),
-      hasSpawnConfig: !!spawnConfigs.get(tenantId),
-    });
-
-    const lost = lastInFlight.get(tenantId);
-    const config = spawnConfigs.get(tenantId);
-    if (!config) {
-      console.log({ ts: new Date().toISOString(), level: 'warn', tenant: tenantId, msg: 'handleRateLimitRestart: no spawnConfig found, returning' });
-      return;
-    }
-
-    const retryCount = (rateLimitRetries.get(tenantId) ?? 0) + 1;
-    rateLimitRetries.set(tenantId, retryCount);
-
-    // maxRetry 兜底：超过上限后停止 backoff+respawn，避免无终止循环。
-    // 触发场景：Anthropic opus 配额持续紧 + lost 始终非空（CC 反复吐 synthetic 应答未真收尾）。
-    // 处置：reject 排队任务、清状态、emit session-end('rate-limit-exhausted')，由 channel 通知用户。
-    if (retryCount > RATE_LIMIT_MAX_RETRY) {
       console.log({
         ts: new Date().toISOString(),
-        level: 'warn',
+        level: 'info',
         tenant: tenantId,
-        msg: 'Rate limit retries exhausted, aborting respawn loop',
-        retryCount,
-        maxRetry: RATE_LIMIT_MAX_RETRY,
+        msg: 'handleRateLimitRestart invoked',
+        hasLostMessage: !!lastInFlight.get(tenantId),
+        hasSpawnConfig: !!spawnConfigs.get(tenantId),
       });
-      const queue = pendingMessages.get(tenantId);
-      if (queue) {
-        for (const item of queue) {
-          item.reject(new Error('CC rate limit retries exhausted'));
-        }
-        pendingMessages.delete(tenantId);
-      }
-      lastInFlight.delete(tenantId);
-      rateLimitRetries.delete(tenantId);
-      rateLimitNotifiedSet.delete(tenantId);
-      interactiveAcceptRetries.delete(tenantId);
-      processes.delete(tenantId);
-      processModes.delete(tenantId);
-      clearInteractiveWatcher(tenantId);
-      clearInteractivePromptTracking(tenantId);
-      clearBusyTimer(tenantId);
-      emitter.emit('session-end', tenantId, {
-        type: 'rate-limited',
-        retryCount,
-      } satisfies SessionEndReason);
-      return;
-    }
 
-    // 没有待重放消息时无需退避：直接 reject 排队任务并清状态。
-    if (!lost) {
-      const queue = pendingMessages.get(tenantId);
-      if (queue) {
-        for (const item of queue) {
-          item.reject(new Error('CC request rate limited'));
-        }
-        pendingMessages.delete(tenantId);
+      const lost = lastInFlight.get(tenantId);
+      const config = spawnConfigs.get(tenantId);
+      if (!config) {
+        console.log({ ts: new Date().toISOString(), level: 'warn', tenant: tenantId, msg: 'handleRateLimitRestart: no spawnConfig found, returning' });
+        return;
       }
-      lastInFlight.delete(tenantId);
-      rateLimitRetries.delete(tenantId);
-      rateLimitNotifiedSet.delete(tenantId);
-      interactiveAcceptRetries.delete(tenantId);
-      processes.delete(tenantId);
-      processModes.delete(tenantId);
-      clearInteractiveWatcher(tenantId);
-      clearInteractivePromptTracking(tenantId);
-      clearBusyTimer(tenantId);
-      emitter.emit('session-end', tenantId, {
-        type: 'rate-limited',
-        retryCount,
-      } satisfies SessionEndReason);
-      return;
-    }
 
-    // When all keys in the pool are in 429 cooldown, exponential backoff is
-    // pointless. Two strategies:
-    // 1. If another provider with higher/lower priority is available, switch
-    //    to it immediately (no sleep, no wasted retries).
-    // 2. If no other provider is available, sleep until the earliest resetAt
-    //    then retry once.
-    const ccModel = config?.ccModel === 'auto'
-      ? autoResolvedModels.get(tenantId) ?? config?.ccModel
-      : config?.ccModel;
-    const currentProviderName = ccModel && modelCatalog
-      ? modelCatalog.findById(ccModel)?.provider ?? ''
-      : '';
-    const provider = ccModel && modelCatalog
-      ? modelCatalog.findProvider(currentProviderName)
-      : undefined;
-    const skipped = skippedKeysMap.get(poolKey);
-    // Only consider keys that actually have a value in process.env.
-    // Keys may be declared in the pool but unset —
-    // they can never be used, so they shouldn't affect the cooldown check.
-    const activeKeys = provider ? provider.api_key_pool.filter(envVar => !!process.env[envVar]) : [];
-    const allKeysInCooldown = skipped && skipped.size > 0 && activeKeys.length > 0
-      ? activeKeys.every(envVar => {
+      const retryCount = (rateLimitRetries.get(tenantId) ?? 0) + 1;
+      rateLimitRetries.set(tenantId, retryCount);
+
+      // maxRetry 兜底：超过上限后停止 backoff+respawn，避免无终止循环。
+      // 触发场景：Anthropic opus 配额持续紧 + lost 始终非空（CC 反复吐 synthetic 应答未真收尾）。
+      // 处置：reject 排队任务、清状态、emit session-end('rate-limit-exhausted')，由 channel 通知用户。
+      if (retryCount > RATE_LIMIT_MAX_RETRY) {
+        console.log({
+          ts: new Date().toISOString(),
+          level: 'warn',
+          tenant: tenantId,
+          msg: 'Rate limit retries exhausted, aborting respawn loop',
+          retryCount,
+          maxRetry: RATE_LIMIT_MAX_RETRY,
+        });
+        failWaitingTurns(tenantId, new Error('CC rate limit retries exhausted'));
+        lastInFlight.delete(tenantId);
+        rateLimitRetries.delete(tenantId);
+        rateLimitNotifiedSet.delete(tenantId);
+        interactiveAcceptRetries.delete(tenantId);
+        if (!continuation.isCurrent()) return;
+        processes.delete(tenantId);
+        processModes.delete(tenantId);
+        clearInteractiveWatcher(tenantId);
+        clearInteractivePromptTracking(tenantId);
+        clearBusyTimer(tenantId);
+        emitter.emit('session-end', tenantId, {
+          type: 'rate-limited',
+          retryCount,
+        } satisfies SessionEndReason);
+        return;
+      }
+
+      // 没有待重放消息时无需退避：直接 reject 排队任务并清状态。
+      if (!lost) {
+        failWaitingTurns(tenantId, new Error('CC request rate limited'));
+        lastInFlight.delete(tenantId);
+        rateLimitRetries.delete(tenantId);
+        rateLimitNotifiedSet.delete(tenantId);
+        interactiveAcceptRetries.delete(tenantId);
+        if (!continuation.isCurrent()) return;
+        processes.delete(tenantId);
+        processModes.delete(tenantId);
+        clearInteractiveWatcher(tenantId);
+        clearInteractivePromptTracking(tenantId);
+        clearBusyTimer(tenantId);
+        emitter.emit('session-end', tenantId, {
+          type: 'rate-limited',
+          retryCount,
+        } satisfies SessionEndReason);
+        return;
+      }
+
+      // When all keys in the pool are in 429 cooldown, exponential backoff is
+      // pointless. Two strategies:
+      // 1. If another provider with higher/lower priority is available, switch
+      //    to it immediately (no sleep, no wasted retries).
+      // 2. If no other provider is available, sleep until the earliest resetAt
+      //    then retry once.
+      const ccModel = config?.ccModel === 'auto'
+        ? autoResolvedModels.get(tenantId) ?? config?.ccModel
+        : config?.ccModel;
+      const currentProviderName = ccModel && modelCatalog
+        ? modelCatalog.findById(ccModel)?.provider ?? ''
+        : '';
+      const provider = ccModel && modelCatalog
+        ? modelCatalog.findProvider(currentProviderName)
+        : undefined;
+      const skipped = skippedKeysMap.get(poolKey);
+      // Only consider keys that actually have a value in process.env.
+      // Keys may be declared in the pool but unset —
+      // they can never be used, so they shouldn't affect the cooldown check.
+      const activeKeys = provider ? provider.api_key_pool.filter(envVar => !!process.env[envVar]) : [];
+      const allKeysInCooldown = skipped && skipped.size > 0 && activeKeys.length > 0
+        ? activeKeys.every(envVar => {
           const resetAt = skipped.get(envVar);
           return resetAt !== undefined && Date.now() < resetAt;
         })
-      : false;
+        : false;
 
-    if (allKeysInCooldown) {
-      // Strategy 1: try to switch to the next available provider by priority
-      const isProviderCoolingDown = (provName: string): boolean => {
-        const pPoolKey = `${tenantId}:${provName}`;
-        const pSkipped = skippedKeysMap.get(pPoolKey);
-        const pDef = modelCatalog?.findProvider(provName);
-        if (!pDef || !pSkipped) return false;
-        // Only check keys that have a value in process.env
-        const pActive = pDef.api_key_pool.filter(envVar => !!process.env[envVar]);
-        if (pActive.length === 0) return false;
-        return pActive.every(envVar => {
-          const resetAt = pSkipped.get(envVar);
-          return resetAt !== undefined && Date.now() < resetAt;
-        });
-      };
-
-      const nextProvider = modelCatalog?.findNextAvailableModel(ccModel ?? '', isProviderCoolingDown);
-
-      if (nextProvider) {
-        console.log({
-          ts: new Date().toISOString(),
-          level: 'info',
-          tenant: tenantId,
-          msg: 'All keys rate-limited, switching to next available provider by priority',
-          fromProvider: currentProviderName,
-          toProvider: nextProvider.providerName,
-          toModel: nextProvider.model.id,
-        });
-
-        emitter.emit('provider-fallback', {
-          tenantId,
-          fromModel: ccModel ?? 'unknown',
-          toModel: nextProvider.model.id,
-          reason: `所有 ${currentProviderName} key 限流，按优先级切换`,
-        });
-
-        const proc = processes.get(tenantId);
-        if (proc) proc.state = 'dead';
-        await killProcess(tenantId).catch(() => {});
-        rateLimitRetries.delete(tenantId);
-
-        const previousSessionJsonlPath = resolvePreviousSessionJsonlPath(tenantId) ?? 'unknown';
-        const newSessionId = randomUUID();
-
-        try {
-          await spawnProcess({
-            ...config,
-            sessionId: newSessionId,
-            resume: false,  // new provider = fresh session
-            ccModel: nextProvider.model.id,
-            fallbackContext: {
-              previousSessionJsonlPath,
-              previousModel: ccModel ?? 'unknown',
-              reason: `所有 ${currentProviderName} key 限流，按优先级切换到 ${nextProvider.providerName}`,
-            },
-          });
-
-          const newProc = processes.get(tenantId);
-          if (lost && newProc && newProc.state === 'ready') {
-            await doSend(newProc, tenantId, lost, { isReplay: true });
-          }
-        } catch {
-          processes.delete(tenantId);
-          clearBusyTimer(tenantId);
-        }
-        return;
-      }
-
-      // Strategy 2: no alternative provider — sleep until earliest resetAt
-      let earliestResetAt = Infinity;
-      for (const resetAt of (skipped?.values() ?? [])) {
-        if (resetAt < earliestResetAt) earliestResetAt = resetAt;
-      }
-      const waitMs = Math.max(0, earliestResetAt - Date.now());
-      const resetAtISO = new Date(earliestResetAt).toISOString();
-
-      console.log({
-        ts: new Date().toISOString(),
-        level: 'info',
-        tenant: tenantId,
-        msg: 'All API keys rate-limited, no alternative provider, sleeping until earliest reset',
-        waitMs,
-        resetAtISO,
-        poolKey,
-        currentProviderName,
-      });
-
-      emitter.emit('rate-limit-notice', tenantId, {
-        retryCount,
-        nextDelayMs: waitMs,
-        allKeysExhausted: true,
-        resetAtISO,
-        noAlternativeProvider: true,
-      });
-
-      await new Promise((r) => setTimeout(r, waitMs + 5_000)); // +5s margin
-
-      skippedKeysMap.delete(poolKey);
-      rateLimitRetries.delete(tenantId);
-
-      processes.delete(tenantId);
-      processModes.delete(tenantId);
-      clearInteractiveWatcher(tenantId);
-      clearInteractivePromptTracking(tenantId);
-      clearBusyTimer(tenantId);
-
-      try {
-        await spawnProcess({ ...config, resume: true });
-        console.log({ ts: new Date().toISOString(), level: 'info', tenant: tenantId, msg: 'Replaying in-flight message after waiting for quota reset' });
-        const newProc = processes.get(tenantId);
-        if (newProc && newProc.state === 'ready') {
-          await doSend(newProc, tenantId, lost!, { isReplay: true });
-        }
-      } catch {
-        processes.delete(tenantId);
-        clearBusyTimer(tenantId);
-      }
-      return;
-    }
-
-    // 指数退避：按 retryCount 取序列（1-indexed），超出长度按最后一项封顶。
-    // 测试可通过 rateLimitTestDelayOverrideMs 把所有等待压缩到 ms 级。
-    const scheduleIdx = Math.min(retryCount - 1, RATE_LIMIT_BACKOFF_SCHEDULE_MS.length - 1);
-    const delayMs = rateLimitTestDelayOverrideMs ?? RATE_LIMIT_BACKOFF_SCHEDULE_MS[scheduleIdx]!;
-
-    console.log({
-      ts: new Date().toISOString(),
-      level: 'info',
-      tenant: tenantId,
-      msg: 'Rate limit detected, exponential backoff',
-      delayMs,
-      retryCount,
-      scheduleIdx,
-    });
-
-    // 第 NOTIFY 次冷却时（0-indexed → retryCount === NOTIFY+1）发一次用户提示，之后不再发。
-    if (retryCount === RATE_LIMIT_NOTIFY_AFTER_RETRY_INDEX + 1 && !rateLimitNotifiedSet.has(tenantId)) {
-      rateLimitNotifiedSet.add(tenantId);
-      emitter.emit('rate-limit-notice', tenantId, { retryCount, nextDelayMs: delayMs });
-    }
-
-    // Cancellable backoff: a fresh handleRateLimitRestart for the same tenant,
-    // a new user message landing in doSend, or any direct spawnProcess call
-    // will abort this controller and the wait resolves early. We then check
-    // signal.aborted before doing any state mutation / respawn — preventing
-    // a stale backoff from spawning a duplicate (orphan) CC process.
-    const previousController = pendingRateLimitRestarts.get(tenantId);
-    if (previousController) {
-      try { previousController.abort(); } catch { /* no-op */ }
-    }
-    const controller = new AbortController();
-    pendingRateLimitRestarts.set(tenantId, controller);
-
-    await new Promise<void>((resolve) => {
-      const timer = setTimeout(() => {
-        controller.signal.removeEventListener('abort', onAbort);
-        resolve();
-      }, delayMs);
-      const onAbort = (): void => {
-        clearTimeout(timer);
-        resolve();
-      };
-      if (controller.signal.aborted) {
-        clearTimeout(timer);
-        resolve();
-        return;
-      }
-      controller.signal.addEventListener('abort', onAbort, { once: true });
-    });
-
-    // Only clear the registry entry if it's still us — a superseding
-    // handleRateLimitRestart may have replaced us already, and we must not
-    // wipe the *new* controller.
-    if (pendingRateLimitRestarts.get(tenantId) === controller) {
-      pendingRateLimitRestarts.delete(tenantId);
-    }
-
-    if (controller.signal.aborted) {
-      console.log({
-        ts: new Date().toISOString(),
-        level: 'info',
-        tenant: tenantId,
-        msg: 'Rate-limit backoff aborted, skipping spawn (newer activity took over)',
-        retryCount,
-      });
-      return;
-    }
-
-    processes.delete(tenantId);
-    processModes.delete(tenantId);
-    clearInteractiveWatcher(tenantId);
-    clearInteractivePromptTracking(tenantId);
-    clearBusyTimer(tenantId);
-
-    try {
-      await spawnProcess({ ...config, resume: true });
-
-      console.log({ ts: new Date().toISOString(), level: 'info', tenant: tenantId, msg: 'Replaying in-flight message after rate-limit restart', retryCount });
-      const newProc = processes.get(tenantId);
-      if (newProc && newProc.state === 'ready') {
-        await doSend(newProc, tenantId, lost, { isReplay: true });
-      }
-    } catch {
-      // spawn 失败时不清 lastInFlight/rateLimitRetries——保留状态，让 crash-restart 路径
-      // 或下一次 429 触发的 handleRateLimitRestart 继续退避循环。仅清进程引用。
-      processes.delete(tenantId);
-      clearBusyTimer(tenantId);
-    }
-  }
-
-  async function handleCrashRestart(tenantId: string): Promise<void> {
-    // Clear sticky key on crash — the crash may be caused by a 429'd key
-    // that wasn't detected as a rate-limit (e.g., "Session ID already in use"
-    // in interactive mode where the root cause was actually a quota error).
-    const poolKey = resolvePoolKey(tenantId);
-    const stickyEnvVar = stickyKeyMap.get(poolKey);
-    if (stickyEnvVar) {
-      clearStickyKey(poolKey, stickyEnvVar, lastStdoutSignal.get(tenantId) ?? lastStderr.get(tenantId));
-    }
-
-    const proc = processes.get(tenantId);
-    if (!proc) return;
-
-    const now = Date.now();
-    const oneHour = 60 * 60 * 1000;
-
-    // Get or init tracking
-    let tracking = restartTracking.get(tenantId);
-    if (!tracking || now - tracking.windowStart > oneHour) {
-      tracking = { count: 0, windowStart: now };
-      restartTracking.set(tenantId, tracking);
-    }
-
-    if (tracking.count >= maxRestartsPerHour) {
-      // Too many restarts — leave as dead, reject pending messages
-      const queue = pendingMessages.get(tenantId);
-      if (queue) {
-        for (const item of queue) {
-          item.reject(new Error('CC process crashed unrecoverably'));
-        }
-        pendingMessages.delete(tenantId);
-      }
-      lastInFlight.delete(tenantId);
-      emitter.emit('session-end', tenantId, { type: 'crash-unrecoverable', exitCode: 1 } satisfies SessionEndReason);
-      processes.delete(tenantId);
-      processModes.delete(tenantId);
-      clearInteractiveWatcher(tenantId);
-      clearInteractivePromptTracking(tenantId);
-      clearBusyTimer(tenantId);
-      return;
-    }
-
-    tracking.count++;
-
-    // Check if crash was caused by a provider-side API error (500, model-not-found, etc.)
-    // If so, try to switch to the next available provider by priority before retrying
-    // the same broken provider. This prevents infinite crash loops on broken providers.
-    const crashText = lastStdoutSignal.get(tenantId) ?? lastStderr.get(tenantId) ?? '';
-    if (isProviderErrorSignal(crashText) && modelCatalog) {
-      const config = spawnConfigs.get(tenantId);
-      if (config) {
-        const ccModel = config.ccModel === 'auto'
-          ? autoResolvedModels.get(tenantId) ?? config.ccModel
-          : config.ccModel;
-        const currentProviderName = ccModel ? modelCatalog.findById(ccModel)?.provider ?? '' : '';
-
+      if (allKeysInCooldown) {
+        // Strategy 1: try to switch to the next available provider by priority
         const isProviderCoolingDown = (provName: string): boolean => {
           const pPoolKey = `${tenantId}:${provName}`;
           const pSkipped = skippedKeysMap.get(pPoolKey);
-          const pDef = modelCatalog.findProvider(provName);
+          const pDef = modelCatalog?.findProvider(provName);
           if (!pDef || !pSkipped) return false;
           // Only check keys that have a value in process.env
           const pActive = pDef.api_key_pool.filter(envVar => !!process.env[envVar]);
@@ -4956,42 +4934,37 @@ export function createPool(options?: PoolOptions): Pool {
           });
         };
 
-        const nextProvider = modelCatalog.findNextAvailableModel(ccModel ?? '', isProviderCoolingDown);
+        const nextProvider = modelCatalog?.findNextAvailableModel(ccModel ?? '', isProviderCoolingDown);
 
-        if (nextProvider && nextProvider.providerName !== currentProviderName) {
+        if (nextProvider) {
           console.log({
             ts: new Date().toISOString(),
             level: 'info',
             tenant: tenantId,
-            msg: 'Provider API error detected, switching to next available provider by priority',
+            msg: 'All keys rate-limited, switching to next available provider by priority',
             fromProvider: currentProviderName,
             toProvider: nextProvider.providerName,
             toModel: nextProvider.model.id,
-            errorPreview: crashText.slice(0, 200),
           });
 
           emitter.emit('provider-fallback', {
             tenantId,
             fromModel: ccModel ?? 'unknown',
             toModel: nextProvider.model.id,
-            reason: `${currentProviderName} API 错误（500），按优先级切换`,
+            reason: `所有 ${currentProviderName} key 限流，按优先级切换`,
           });
 
-          const lost = lastInFlight.get(tenantId);
+          const proc = processes.get(tenantId);
           if (proc) proc.state = 'dead';
-          await killProcess(tenantId).catch(() => {});
+          await killProcess(tenantId).catch(() => { });
+          if (!continuation.isCurrent()) return;
           rateLimitRetries.delete(tenantId);
 
           const previousSessionJsonlPath = resolvePreviousSessionJsonlPath(tenantId) ?? 'unknown';
           const newSessionId = randomUUID();
 
-          processes.delete(tenantId);
-          processModes.delete(tenantId);
-          clearInteractiveWatcher(tenantId);
-          clearInteractivePromptTracking(tenantId);
-          clearBusyTimer(tenantId);
-
           try {
+            if (!continuation.isCurrent()) return;
             await spawnProcess({
               ...config,
               sessionId: newSessionId,
@@ -5000,55 +4973,342 @@ export function createPool(options?: PoolOptions): Pool {
               fallbackContext: {
                 previousSessionJsonlPath,
                 previousModel: ccModel ?? 'unknown',
-                reason: `${currentProviderName} API 错误，按优先级切换到 ${nextProvider.providerName}`,
+                reason: `所有 ${currentProviderName} key 限流，按优先级切换到 ${nextProvider.providerName}`,
               },
             });
 
+            if (!continuation.isCurrent()) return;
             const newProc = processes.get(tenantId);
             if (lost && newProc && newProc.state === 'ready') {
               await doSend(newProc, tenantId, lost, { isReplay: true });
             }
           } catch {
+            if (!continuation.isCurrent()) return;
             processes.delete(tenantId);
             clearBusyTimer(tenantId);
           }
           return;
         }
+
+        // Strategy 2: no alternative provider — sleep until earliest resetAt
+        let earliestResetAt = Infinity;
+        for (const resetAt of (skipped?.values() ?? [])) {
+          if (resetAt < earliestResetAt) earliestResetAt = resetAt;
+        }
+        const waitMs = Math.max(0, earliestResetAt - Date.now());
+        const resetAtISO = new Date(earliestResetAt).toISOString();
+
+        console.log({
+          ts: new Date().toISOString(),
+          level: 'info',
+          tenant: tenantId,
+          msg: 'All API keys rate-limited, no alternative provider, sleeping until earliest reset',
+          waitMs,
+          resetAtISO,
+          poolKey,
+          currentProviderName,
+        });
+
+        emitter.emit('rate-limit-notice', tenantId, {
+          retryCount,
+          nextDelayMs: waitMs,
+          allKeysExhausted: true,
+          resetAtISO,
+          noAlternativeProvider: true,
+        });
+
+        await new Promise((r) => setTimeout(r, waitMs + 5_000)); // +5s margin
+        if (!continuation.isCurrent()) return;
+
+        skippedKeysMap.delete(poolKey);
+        rateLimitRetries.delete(tenantId);
+
+        processes.delete(tenantId);
+        processModes.delete(tenantId);
+        clearInteractiveWatcher(tenantId);
+        clearInteractivePromptTracking(tenantId);
+        clearBusyTimer(tenantId);
+
+        try {
+          if (!continuation.isCurrent()) return;
+          await spawnProcess({ ...config, resume: true });
+          console.log({ ts: new Date().toISOString(), level: 'info', tenant: tenantId, msg: 'Replaying in-flight message after waiting for quota reset' });
+          if (!continuation.isCurrent()) return;
+          const newProc = processes.get(tenantId);
+          if (newProc && newProc.state === 'ready') {
+            await doSend(newProc, tenantId, lost!, { isReplay: true });
+          }
+        } catch {
+          if (!continuation.isCurrent()) return;
+          processes.delete(tenantId);
+          clearBusyTimer(tenantId);
+        }
+        return;
       }
-    }
 
-    // Attempt restart with resume
-    const config = spawnConfigs.get(tenantId);
-    if (!config) return;
+      // 指数退避：按 retryCount 取序列（1-indexed），超出长度按最后一项封顶。
+      // 测试可通过 rateLimitTestDelayOverrideMs 把所有等待压缩到 ms 级。
+      const scheduleIdx = Math.min(retryCount - 1, RATE_LIMIT_BACKOFF_SCHEDULE_MS.length - 1);
+      const delayMs = rateLimitTestDelayOverrideMs ?? RATE_LIMIT_BACKOFF_SCHEDULE_MS[scheduleIdx]!;
 
-    processes.delete(tenantId);
-    processModes.delete(tenantId);
-    clearInteractiveWatcher(tenantId);
-    clearInteractivePromptTracking(tenantId);
-    clearBusyTimer(tenantId);
+      console.log({
+        ts: new Date().toISOString(),
+        level: 'info',
+        tenant: tenantId,
+        msg: 'Rate limit detected, exponential backoff',
+        delayMs,
+        retryCount,
+        scheduleIdx,
+      });
 
-    try {
-      await spawnProcess({ ...config, resume: true });
+      // 第 NOTIFY 次冷却时（0-indexed → retryCount === NOTIFY+1）发一次用户提示，之后不再发。
+      if (retryCount === RATE_LIMIT_NOTIFY_AFTER_RETRY_INDEX + 1 && !rateLimitNotifiedSet.has(tenantId)) {
+        rateLimitNotifiedSet.add(tenantId);
+        emitter.emit('rate-limit-notice', tenantId, { retryCount, nextDelayMs: delayMs });
+      }
 
-      // Replay in-flight message that was lost in the crash
-      const lost = lastInFlight.get(tenantId);
-      if (lost) {
-        console.log({ ts: new Date().toISOString(), level: 'info', tenant: tenantId, msg: 'Replaying in-flight message after crash restart' });
-        emitter.emit('crash-retry', tenantId);
+      // Cancellable backoff: a fresh handleRateLimitRestart for the same tenant,
+      // a new user message landing in doSend, or any direct spawnProcess call
+      // will abort this controller and the wait resolves early. We then check
+      // signal.aborted before doing any state mutation / respawn — preventing
+      // a stale backoff from spawning a duplicate (orphan) CC process.
+      pendingRateLimitRestarts.get(tenantId)?.abort();
+      if (!continuation.isCurrent()) return;
+      const controller = new AbortController();
+      pendingRateLimitRestarts.set(tenantId, controller);
+
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          controller.signal.removeEventListener('abort', onAbort);
+          resolve();
+        }, delayMs);
+        const onAbort = (): void => {
+          clearTimeout(timer);
+          resolve();
+        };
+        if (controller.signal.aborted) {
+          clearTimeout(timer);
+          resolve();
+          return;
+        }
+        controller.signal.addEventListener('abort', onAbort, { once: true });
+      });
+
+      // Only clear the registry entry if it's still us — a superseding
+      // handleRateLimitRestart may have replaced us already, and we must not
+      // wipe the *new* controller.
+      if (pendingRateLimitRestarts.get(tenantId) === controller) {
+        pendingRateLimitRestarts.delete(tenantId);
+      }
+
+      if (controller.signal.aborted) {
+        console.log({
+          ts: new Date().toISOString(),
+          level: 'info',
+          tenant: tenantId,
+          msg: 'Rate-limit backoff aborted, skipping spawn (newer activity took over)',
+          retryCount,
+        });
+        return;
+      }
+
+      if (!continuation.isCurrent()) return;
+      processes.delete(tenantId);
+      processModes.delete(tenantId);
+      clearInteractiveWatcher(tenantId);
+      clearInteractivePromptTracking(tenantId);
+      clearBusyTimer(tenantId);
+
+      try {
+        if (!continuation.isCurrent()) return;
+        await spawnProcess({ ...config, resume: true });
+
+        console.log({ ts: new Date().toISOString(), level: 'info', tenant: tenantId, msg: 'Replaying in-flight message after rate-limit restart', retryCount });
+        if (!continuation.isCurrent()) return;
         const newProc = processes.get(tenantId);
         if (newProc && newProc.state === 'ready') {
           await doSend(newProc, tenantId, lost, { isReplay: true });
         }
+      } catch {
+        if (!continuation.isCurrent()) return;
+        // spawn 失败时不清 lastInFlight/rateLimitRetries——保留状态，让 crash-restart 路径
+        // 或下一次 429 触发的 handleRateLimitRestart 继续退避循环。仅清进程引用。
+        processes.delete(tenantId);
+        clearBusyTimer(tenantId);
       }
-    } catch {
-      // Restart failed — stay dead, reject pending queue
-      const queue = pendingMessages.get(tenantId);
-      if (queue) {
-        for (const item of queue) {
-          item.reject(new Error('CC restart failed after crash'));
+    } finally {
+      endContinuation(tenantId, continuation);
+    }
+  }
+
+  async function handleCrashRestart(tenantId: string): Promise<void> {
+    const continuation = beginContinuation(tenantId);
+    try {
+      if (!continuation.isCurrent()) return;
+      // Clear sticky key on crash — the crash may be caused by a 429'd key
+      // that wasn't detected as a rate-limit (e.g., "Session ID already in use"
+      // in interactive mode where the root cause was actually a quota error).
+      const poolKey = resolvePoolKey(tenantId);
+      const stickyEnvVar = stickyKeyMap.get(poolKey);
+      if (stickyEnvVar) {
+        clearStickyKey(poolKey, stickyEnvVar, lastStdoutSignal.get(tenantId) ?? lastStderr.get(tenantId));
+      }
+
+      const proc = processes.get(tenantId);
+      if (!proc) return;
+
+      const now = Date.now();
+      const oneHour = 60 * 60 * 1000;
+
+      // Get or init tracking
+      let tracking = restartTracking.get(tenantId);
+      if (!tracking || now - tracking.windowStart > oneHour) {
+        tracking = { count: 0, windowStart: now };
+        restartTracking.set(tenantId, tracking);
+      }
+
+      if (tracking.count >= maxRestartsPerHour) {
+        // Too many restarts — leave as dead, reject pending messages
+        failWaitingTurns(tenantId, new Error('CC process crashed unrecoverably'));
+        lastInFlight.delete(tenantId);
+        emitter.emit('session-end', tenantId, { type: 'crash-unrecoverable', exitCode: 1 } satisfies SessionEndReason);
+        if (!continuation.isCurrent()) return;
+        processes.delete(tenantId);
+        processModes.delete(tenantId);
+        clearInteractiveWatcher(tenantId);
+        clearInteractivePromptTracking(tenantId);
+        clearBusyTimer(tenantId);
+        return;
+      }
+
+      tracking.count++;
+
+      // Check if crash was caused by a provider-side API error (500, model-not-found, etc.)
+      // If so, try to switch to the next available provider by priority before retrying
+      // the same broken provider. This prevents infinite crash loops on broken providers.
+      const crashText = lastStdoutSignal.get(tenantId) ?? lastStderr.get(tenantId) ?? '';
+      if (isProviderErrorSignal(crashText) && modelCatalog) {
+        const config = spawnConfigs.get(tenantId);
+        if (config) {
+          const ccModel = config.ccModel === 'auto'
+            ? autoResolvedModels.get(tenantId) ?? config.ccModel
+            : config.ccModel;
+          const currentProviderName = ccModel ? modelCatalog.findById(ccModel)?.provider ?? '' : '';
+
+          const isProviderCoolingDown = (provName: string): boolean => {
+            const pPoolKey = `${tenantId}:${provName}`;
+            const pSkipped = skippedKeysMap.get(pPoolKey);
+            const pDef = modelCatalog.findProvider(provName);
+            if (!pDef || !pSkipped) return false;
+            // Only check keys that have a value in process.env
+            const pActive = pDef.api_key_pool.filter(envVar => !!process.env[envVar]);
+            if (pActive.length === 0) return false;
+            return pActive.every(envVar => {
+              const resetAt = pSkipped.get(envVar);
+              return resetAt !== undefined && Date.now() < resetAt;
+            });
+          };
+
+          const nextProvider = modelCatalog.findNextAvailableModel(ccModel ?? '', isProviderCoolingDown);
+
+          if (nextProvider && nextProvider.providerName !== currentProviderName) {
+            console.log({
+              ts: new Date().toISOString(),
+              level: 'info',
+              tenant: tenantId,
+              msg: 'Provider API error detected, switching to next available provider by priority',
+              fromProvider: currentProviderName,
+              toProvider: nextProvider.providerName,
+              toModel: nextProvider.model.id,
+              errorPreview: crashText.slice(0, 200),
+            });
+
+            emitter.emit('provider-fallback', {
+              tenantId,
+              fromModel: ccModel ?? 'unknown',
+              toModel: nextProvider.model.id,
+              reason: `${currentProviderName} API 错误（500），按优先级切换`,
+            });
+
+            const lost = lastInFlight.get(tenantId);
+            if (proc) proc.state = 'dead';
+            await killProcess(tenantId).catch(() => { });
+            if (!continuation.isCurrent()) return;
+            rateLimitRetries.delete(tenantId);
+
+            const previousSessionJsonlPath = resolvePreviousSessionJsonlPath(tenantId) ?? 'unknown';
+            const newSessionId = randomUUID();
+
+            if (!continuation.isCurrent()) return;
+            processes.delete(tenantId);
+            processModes.delete(tenantId);
+            clearInteractiveWatcher(tenantId);
+            clearInteractivePromptTracking(tenantId);
+            clearBusyTimer(tenantId);
+
+            try {
+              if (!continuation.isCurrent()) return;
+              await spawnProcess({
+                ...config,
+                sessionId: newSessionId,
+                resume: false,  // new provider = fresh session
+                ccModel: nextProvider.model.id,
+                fallbackContext: {
+                  previousSessionJsonlPath,
+                  previousModel: ccModel ?? 'unknown',
+                  reason: `${currentProviderName} API 错误，按优先级切换到 ${nextProvider.providerName}`,
+                },
+              });
+
+              if (!continuation.isCurrent()) return;
+              const newProc = processes.get(tenantId);
+              if (lost && newProc && newProc.state === 'ready') {
+                await doSend(newProc, tenantId, lost, { isReplay: true });
+              }
+            } catch {
+              if (!continuation.isCurrent()) return;
+              processes.delete(tenantId);
+              clearBusyTimer(tenantId);
+            }
+            return;
+          }
         }
-        pendingMessages.delete(tenantId);
       }
+
+      // Attempt restart with resume
+      const config = spawnConfigs.get(tenantId);
+      if (!config) return;
+
+      if (!continuation.isCurrent()) return;
+      processes.delete(tenantId);
+      processModes.delete(tenantId);
+      clearInteractiveWatcher(tenantId);
+      clearInteractivePromptTracking(tenantId);
+      clearBusyTimer(tenantId);
+
+      try {
+        if (!continuation.isCurrent()) return;
+        await spawnProcess({ ...config, resume: true });
+        if (!continuation.isCurrent()) return;
+
+        // Replay in-flight message that was lost in the crash
+        const lost = lastInFlight.get(tenantId);
+        if (lost) {
+          console.log({ ts: new Date().toISOString(), level: 'info', tenant: tenantId, msg: 'Replaying in-flight message after crash restart' });
+          emitter.emit('crash-retry', tenantId);
+          if (!continuation.isCurrent()) return;
+          const newProc = processes.get(tenantId);
+          if (newProc && newProc.state === 'ready') {
+            await doSend(newProc, tenantId, lost, { isReplay: true });
+          }
+        }
+      } catch {
+        if (!continuation.isCurrent()) return;
+        // Restart failed — stay dead, reject pending queue
+        failWaitingTurns(tenantId, new Error('CC restart failed after crash'));
+      }
+    } finally {
+      endContinuation(tenantId, continuation);
     }
   }
 
@@ -5072,11 +5332,14 @@ export function createPool(options?: PoolOptions): Pool {
   }
 
   async function spawnProcess(spawnConfig: SpawnConfig): Promise<CCProcess> {
+    const requireSpawnCurrent=()=>{if(custodyFrozen||frozenCustodyKeys.has(spawnConfig.tenantId))throw new Error('runtime_custody_frozen');if((spawnConfig.adoptionFence&&!spawnConfig.adoptionFence.isCurrent())||(spawnConfig.recoveryTicket&&(!spawnConfig.recoveryTicket.isCurrent()||!spawnConfig.recoveryTicket.canSubmit())))throw new Error('recovery_cancelled');};
+    requireSpawnCurrent();
     // The Agent's standing grants open to every session it starts, as SSOT does.
     const config: SpawnConfig = nodeWorkItemCore() && spawnConfig.harnessAgentId
       ? { ...spawnConfig, sessionAccess: withStandingAccess(spawnConfig.sessionAccess,
         await standingAccessFor(spawnConfig.harnessAgentId)) }
       : spawnConfig;
+    requireSpawnCurrent();
     // Any spawn supersedes a pending rate-limit backoff for this tenant.
     // Without this, a long handleRateLimitRestart timer could wake up after
     // we've already spawned a fresh CC here and spawn a second one — leaving
@@ -5101,7 +5364,9 @@ export function createPool(options?: PoolOptions): Pool {
         oldPid,
         oldState: existing.state,
       });
+      // Explicit control prepares queue custody; physical teardown preserves this runtime's FIFO.
       await killProcess(config.tenantId);
+      requireSpawnCurrent();
     }
 
     // Resolve "auto" model to a concrete model ID based on provider availability.
@@ -5128,7 +5393,7 @@ export function createPool(options?: PoolOptions): Pool {
 
     // Relay's own credentials (secrets file keys, bot tokens, internal token)
     // never reach the CC child; its route is injected explicitly below.
-    const env = stripRelaySecrets({ ...process.env });
+    const env = stripRelaySecrets({ ...process.env, ...CC_CHILD_ENV });
     if (oauthEnvFile !== undefined) {
       delete env[CC_OAUTH_ENV_FILE];
       delete env['CLAUDE_CODE_OAUTH_TOKEN'];
@@ -5496,7 +5761,7 @@ export function createPool(options?: PoolOptions): Pool {
     }
     // Merged last, into the single --settings value whichever branch above chose.
     mergeCcSettingsArg(ccArgs, ccSessionSettings(sessionCcPrompt));
-    if (effectiveConfig.sessionWiGuard) addSessionWiGuardSettings(ccArgs);
+    addCcHostHookSettings(ccArgs, { guard: effectiveConfig.sessionWiGuard, evidence: sessionWiMcp?.evidenceHook });
     let piAgentLease: PiAgentLease | undefined;
     if (effectiveConfig.ccWriteBoundary) {
       piAgentLease = addCcWriteBoundarySettings(ccArgs, ccWriteRoots({
@@ -5505,7 +5770,8 @@ export function createPool(options?: PoolOptions): Pool {
         sessionAccess: effectiveConfig.sessionAccess,
         allocatedWorkspaces: effectiveConfig.allocatedWorkspaces,
       }), { home: env['HOME'], workspace: resolveWorkspacePath(effectiveConfig.workspace),
-        denials: ccWriteDenials(effectiveConfig.allocatedWorkspaces), repoAccess: effectiveConfig.repoAccess,
+        denials: ccWriteDenials(effectiveConfig.allocatedWorkspaces), gitData: ccWriteGitData(effectiveConfig.allocatedWorkspaces),
+        repoAccess: effectiveConfig.repoAccess,
         piStateRoot: ccPiStateRoot(), piUser: linuxUser });
     }
 
@@ -5551,6 +5817,7 @@ export function createPool(options?: PoolOptions): Pool {
       cwd: config.workspace,
     });
     let child: import('node:child_process').ChildProcess;
+    requireSpawnCurrent();
     try {
       // Ensure per-tenant outbox directory exists before CC starts
       ensureOutboxDir(config.tenantId, config.workspace);
@@ -5586,6 +5853,8 @@ export function createPool(options?: PoolOptions): Pool {
       restartCount: 0,
       restartWindowStart: now,
       ...(usage.usageBindingSha256 ? { usageBindingSha256: usage.usageBindingSha256 } : {}),
+      instance: randomUUID(),
+      compactEntry: ccMode === 'print' && Boolean(sessionWiMcp?.compactServer),
     };
 
     // Preserve restart count from tracking
@@ -5600,7 +5869,7 @@ export function createPool(options?: PoolOptions): Pool {
     clearInteractivePromptTracking(config.tenantId);
     clearInteractiveBypassDialogState(config.tenantId);
     clearBusyTimer(config.tenantId);
-    spawnConfigs.set(effectiveConfig.tenantId, effectiveConfig);
+    spawnConfigs.set(effectiveConfig.tenantId, {...effectiveConfig,recoveryTicket:undefined});
     visionConfigs.set(effectiveConfig.tenantId, resolveVisionConfig(effectiveConfig.visionModel));
     turnCounters.set(effectiveConfig.tenantId, {
       count: 0,
@@ -5665,6 +5934,10 @@ export function createPool(options?: PoolOptions): Pool {
     // recovery prompt can race CC persistence and break the parentUuid chain.
     await waitForInteractiveResumeReady(proc, child, effectiveConfig.resume === true, ccMode);
 
+    if((spawnConfig.adoptionFence&&!spawnConfig.adoptionFence.isCurrent())||(spawnConfig.recoveryTicket&&(!spawnConfig.recoveryTicket.isCurrent()||!spawnConfig.recoveryTicket.canSubmit()))){
+      if(processes.get(config.tenantId)===proc)await killProcess(config.tenantId);
+      throw new Error('recovery_cancelled');
+    }
     void drainQueue(effectiveConfig.tenantId).catch(() => {});
 
     // Reset restart tracking on successful fresh spawn (not crash restart).
@@ -5723,14 +5996,26 @@ export function createPool(options?: PoolOptions): Pool {
     });
   }
 
-  // The preparation each written input came from, so a replay of it is
-  // prepared again for the process that receives it.
-  const preparedInputs = new WeakMap<StreamJsonMessage, NonNullable<ConversationTurnContext['prepareInput']>>();
+  // The preparation each written input came from, and the session-WI lookup that
+  // came with it, so a replay of it is prepared again, and reminded, for the
+  // process that receives it.
+  const preparedInputs = new WeakMap<StreamJsonMessage, Pick<ConversationTurnContext, 'prepareInput' | 'declaredWi'>>();
 
   async function doSend(proc: CCProcess, tenantId: string, message: StreamJsonMessage, options?: { isReplay?: boolean; turn?: ConversationTurnContext }): Promise<void> {
+    const recovery=options?.turn?.arrival?.recovery;
+    const requireRecovery=()=>{if(recovery&&(!recovery.isCurrent()||recovery.signal.aborted))throw new Error('recovery_cancelled');};
+    requireRecovery();
     // An internal delivery is written only to the session it was routed to: a queued or replayed
     // one may reach a process that a switch started for another session.
-    if (refuseMisroutedTurn(message, proc, tenantId)) {
+    // A compact turn (cc-compact.ts) is also fenced to the process instance that confirmed the request
+    // (refuseMisroutedTurn reads it), and is written only to a print process that has not compacted since.
+    const mode = processModes.get(tenantId) ?? 'print';
+    const compact = isCompactTurn(message);
+    const misrouted = refuseMisroutedTurn(message, proc, tenantId);
+    if (misrouted || (compact && (mode !== 'print' || compactTurnBoundaries(message) !== compactState(proc).boundaries))) {
+      if (compact) warnCompactDropped(tenantId, compactTurnSession(message) ?? proc.sessionId,
+        misrouted ? 'session_or_process_changed' : mode !== 'print' ? 'not_print' : 'compacted_since');
+      else if (isCompactContinueTurn(message)) warnCompactContinueDropped(tenantId, message, 'session_or_process_changed');
       if (lastInFlight.get(tenantId) === message) lastInFlight.delete(tenantId);
       emitter.emit('response', tenantId, refusedTurnResult(options?.turn?.hostAttemptRef, options?.turn?.correlationId));
       drainQueue(tenantId).catch(() => {});
@@ -5743,11 +6028,13 @@ export function createPool(options?: PoolOptions): Pool {
     if (options?.turn) activeTurnContexts.set(tenantId, options.turn);
     // Decided now, as the turn reaches this process, from its session's latest
     // facts; a replay into a replacement process is decided again for it.
-    const mode = processModes.get(tenantId) ?? 'print';
-    const prepare = options?.turn?.prepareInput ?? (options?.isReplay ? preparedInputs.get(message) : undefined);
-    if (prepare) {
-      message = prepare(message, {sessionId: proc.sessionId, mode});
-      preparedInputs.set(message, prepare);
+    // A compact turn is written as it is: no hint, reminder or leak replacement.
+    const replayed = options?.isReplay ? preparedInputs.get(message) : undefined;
+    const prepare = options?.turn?.prepareInput ?? replayed?.prepareInput;
+    const declaredWi = options?.turn?.declaredWi ?? replayed?.declaredWi;
+    if (prepare && !compact) {
+      message = prepare(message, {sessionId: proc.sessionId, mode, compactEntry: proc.compactEntry === true});
+      preparedInputs.set(message, {prepareInput: prepare, declaredWi});
     }
     // A new (non-replay) user message landing means whatever backoff was
     // pending is now stale — the caller already spawned (or held) a healthy
@@ -5780,16 +6067,24 @@ export function createPool(options?: PoolOptions): Pool {
       skippedKeysMap.delete(resolvePoolKey(tenantId));
     }
 
-    // Every message Relay sends opens a new CC request (its own promptId), so
-    // it is undeclared on arrival; the reminder rides on what is sent, not on
-    // lastInFlight, so a replay gets exactly one reminder.
-    const sent = spawnConfigs.get(tenantId)?.sessionWiGuard ? withSessionWiReminder(message) : message;
+    // A declaration carries over until the next one: only a session with no
+    // current WI (ComputeCost's pointer, read now for the session that receives
+    // the turn) is reminded. The reminder rides on what is sent, not on
+    // lastInFlight, so a replay gets exactly one, naming the latest WI Relay saw
+    // the session declare. A delivery marked as naming its WI carries none.
+    const sent = spawnConfigs.get(tenantId)?.sessionWiGuard && !compact
+      && sessionCurrentWi(proc.sessionId, wiEvidenceRoot) === undefined
+      ? withSessionWiReminder(message, declaredWi?.(proc.sessionId)) : message;
     if (mode === 'interactive') {
       // Image handling for interactive mode: save images to temp files and pass
       // file paths to CC, which will use its native Read tool to view them.
       let processedMessage = sent;
       const content = sent.content;
-      if (Array.isArray(content)) {
+      // A slash command is one PTY line of its words: images, and notes about them, stay out of it.
+      const commandWords = Array.isArray(content) ? textOfBlocks(content) : undefined;
+      if (commandWords !== undefined && isInteractiveSlashCommand(commandWords)) {
+        processedMessage = { ...sent, content: commandWords };
+      } else if (Array.isArray(content)) {
         const imageBlocks = extractImageBlocks(content);
         if (imageBlocks.length > 0) {
           // Collect file paths from image blocks (set by feishu.ts on download).
@@ -5879,7 +6174,7 @@ export function createPool(options?: PoolOptions): Pool {
     // of silently executing someone else's tool call. Replay paths are skipped
     // (replay re-injects already-vetted turns, not fresh user input).
     let outgoingContent = sent.content ?? '';
-    if (!options?.isReplay) {
+    if (!options?.isReplay && !compact) {
       const inboundText = extractMessageText(message);
       const leakResult = detectInboundToolcallLeak(inboundText);
       if (leakResult.leaked) {
@@ -5904,12 +6199,14 @@ export function createPool(options?: PoolOptions): Pool {
 
     emitter.emit('turn-accepted', tenantId);
 
+    requireRecovery();
     const envelope = {
       type: 'user',
       message: { role: 'user', content: outgoingContent },
       parent_tool_use_id: null,
       session_id: null,
     };
+    beginContextAttempt(tenantId, proc);
     try {
       writeMessage(proc.process.stdin!, envelope as unknown as StreamJsonMessage);
     } catch (error) {
@@ -5920,6 +6217,7 @@ export function createPool(options?: PoolOptions): Pool {
   }
 
   async function drainQueue(tenantId: string): Promise<void> {
+    if(custodyFrozen||frozenCustodyKeys.has(tenantId)||dispatchingSends.has(tenantId)||continuationHeld(tenantId))return;
     const queue = pendingMessages.get(tenantId);
     if (!queue || queue.length === 0) return;
 
@@ -5928,7 +6226,22 @@ export function createPool(options?: PoolOptions): Pool {
 
     const next = queue.shift()!;
     try {
-      await doSend(proc, tenantId, next.message, {turn:next.turn});
+      // A queued human turn reads its access as an immediate one does (sendMessage).
+      let target = proc;
+      if (nodeWorkItemCore() && !isCompactTurn(next.message)) {
+        target = await prepareSessionAccess(proc, tenantId, next.message, next.turn, next.queuedAt, next.seq);
+        // The readback yielded: the process may have exited, been replaced or taken a turn meanwhile.
+        // The turn goes back to the head of the queue and the drain runs again for the current process
+        // (with its own readback); a busy or starting one drains at its result or once spawned.
+        if (!writable(tenantId, target)) {
+          const requeue = pendingMessages.get(tenantId) ?? [];
+          requeue.unshift(next);
+          pendingMessages.set(tenantId, requeue);
+          void drainQueue(tenantId).catch(() => {});
+          return;
+        }
+      }
+      await doSend(target, tenantId, followAccessReopen(next.message, proc, target), {turn:next.turn});
       next.resolve();
     } catch (err) {
       next.reject(err instanceof Error ? err : new Error(String(err)));
@@ -5940,6 +6253,7 @@ export function createPool(options?: PoolOptions): Pool {
     if (!proc) {
       throw new Error(`No process for tenant ${tenantId}`);
     }
+    if(custodyFrozen||frozenCustodyKeys.has(tenantId))throw new Error('runtime_custody_frozen');
     const arrivedAt = Date.now();
     const seq = turn?.arrival?.seq ?? nextTurnSeq();
 
@@ -5953,41 +6267,95 @@ export function createPool(options?: PoolOptions): Pool {
 
     // Queue while busy or starting, or while another send sits between its
     // idle check and its write.
-    if ((proc.state !== 'ready' && proc.state !== 'idle') || dispatchingSends.has(tenantId)) {
+    if ((proc.state !== 'ready' && proc.state !== 'idle') || dispatchingSends.has(tenantId)||continuationHeld(tenantId)) {
       return enqueueMessage(tenantId, message, turn, arrivedAt, seq);
     }
 
     // Without an installed native core there is no access ledger; keep the send synchronous.
-    if (!nodeWorkItemCore()) {
+    // A compact turn also skips the access readback: it runs in the process that confirmed it (its
+    // fences name that instance), and a changed access reopens the session before the next human turn,
+    // immediate or queued (drainQueue).
+    if (!nodeWorkItemCore() || isCompactTurn(message)) {
       await doSend(proc, tenantId, message, {turn});
       return;
     }
-    // The access readback yields while the process still looks idle. Claim the
-    // dispatch so a concurrent send cannot also write: CC folds a second stdin
-    // message into the running turn and emits one result, stranding the first.
+    const target = await prepareSessionAccess(proc, tenantId, message, turn, arrivedAt, seq, true);
+    // As in drainQueue: a process that exited, was replaced or took a turn meanwhile gets the turn
+    // through the queue, at its head.
+    if (!writable(tenantId, target)) {
+      const queued = enqueueMessage(tenantId, message, turn, arrivedAt, seq, true);
+      void drainQueue(tenantId).catch(() => {});
+      return queued;
+    }
+    await doSend(target, tenantId, followAccessReopen(message, proc, target), {turn});
+  }
+
+  /**
+   * A compact continuation turn (cc-compact.ts compactContinueTurn) is fenced to the process that
+   * compacted; when its own access readback reopened that same session in a new process, it is
+   * fenced to the new one instead, so the Agent goes on with the access it now holds. Any other
+   * replacement (crash, switch, rollover) still refuses it.
+   */
+  function followAccessReopen(message: StreamJsonMessage, read: CCProcess, target: CCProcess): StreamJsonMessage {
+    if (target === read || !read.instance || !target.instance || target.sessionId !== read.sessionId
+      || !isCompactContinueTurn(message)) return message;
+    return refencedToProcess(message, read.instance, target.instance);
+  }
+
+  /** Still the tenant's current process, and free to take a turn. */
+  function writable(tenantId: string, proc: CCProcess): boolean {
+    return processes.get(tenantId) === proc && (proc.state === 'ready' || proc.state === 'idle');
+  }
+
+  /**
+   * Before a human turn is written: the process with the session's current access (applySessionAccess).
+   * The readback yields while the process still looks idle, so the dispatch is claimed meanwhile and a
+   * concurrent send cannot also write (CC folds a second stdin message into the running turn and emits
+   * one result, stranding the first); a shutdown in that window records the turn. `accept`: the turn
+   * was not queued, so its receipt is given here.
+   */
+  async function prepareSessionAccess(proc: CCProcess, tenantId: string, message: StreamJsonMessage,
+    turn: ConversationTurnContext | undefined, arrivedAt: number, seq: number, accept = false): Promise<CCProcess> {
     dispatchingSends.add(tenantId);
-    const preparing = { message, queuedAt: arrivedAt, seq, handedOver: false };
+    const preparing = { message, queuedAt: arrivedAt, seq, handedOver: false,turn,outcome:(()=>{let resolve!:(owner:'durable-pending'|'fallback-runtime')=>void;const promise=new Promise<'durable-pending'|'fallback-runtime'>(done=>{resolve=done;});return {promise,resolve};})(),owner:undefined as 'durable-pending'|'fallback-runtime'|undefined, failed:undefined as Error|undefined };
     preparingSends.set(tenantId, preparing);
-    turn?.arrival?.accepted();
+    if (accept) turn?.arrival?.accepted();
     let target: CCProcess;
     try {
       target = await applySessionAccess(proc, tenantId);
     } catch (error) {
-      if (preparingSends.get(tenantId) === preparing) preparingSends.delete(tenantId);
-      dispatchingSends.delete(tenantId);
-      if (preparing.handedOver) return;
+      if(preparing.failed)throw preparing.failed;
+      if(custodyFrozen||frozenCustodyKeys.has(tenantId)){const owner=await preparing.outcome.promise;throw new TurnCustodyTransferred(owner);}
+      if(preparingSends.get(tenantId)===preparing){preparingSends.delete(tenantId);dispatchingSends.delete(tenantId);}
+      if(preparing.handedOver)throw new TurnCustodyTransferred(preparing.owner??'durable-pending');
       drainQueue(tenantId).catch(() => {});
       throw error;
     }
-    if (preparingSends.get(tenantId) === preparing) preparingSends.delete(tenantId);
-    dispatchingSends.delete(tenantId);
+    // Ended by a terminal path (failWaitingTurns) or a cancelling kill while its access was being read.
+    if(preparing.failed)throw preparing.failed;
+    if(custodyFrozen||frozenCustodyKeys.has(tenantId)){const owner=await preparing.outcome.promise;throw new TurnCustodyTransferred(owner);}
+    if(preparingSends.get(tenantId)===preparing){preparingSends.delete(tenantId);dispatchingSends.delete(tenantId);}
     // The shutdown recorded this turn while its access was being read.
-    if (preparing.handedOver) return;
-    // A runtime-notification turn may have claimed the process meanwhile.
-    if (target.state !== 'ready' && target.state !== 'idle') {
-      return enqueueMessage(tenantId, message, turn, arrivedAt, seq, true);
+    if(preparing.handedOver)throw new TurnCustodyTransferred(preparing.owner??'durable-pending');
+    if(turn?.arrival?.recovery&&!turn.arrival.recovery.isCurrent())throw new Error('recovery_cancelled');
+    return target;
+  }
+
+  /**
+   * A terminal path's end for every accepted turn not yet written: the queued ones and the one still
+   * reading its access (prepareSessionAccess) get the same error, so that readback, when it returns,
+   * ends its turn with it instead of queueing it again.
+   */
+  function failWaitingTurns(tenantId: string, error: Error): void {
+    const queue = pendingMessages.get(tenantId);
+    pendingMessages.delete(tenantId);
+    for (const item of queue ?? []) item.reject(error);
+    const preparing = preparingSends.get(tenantId);
+    if (preparing && !preparing.handedOver) {
+      preparing.failed = error;
+      preparingSends.delete(tenantId);
+      dispatchingSends.delete(tenantId);
     }
-    await doSend(target, tenantId, message, {turn});
   }
 
   function enqueueMessage(tenantId: string, message: StreamJsonMessage, turn: ConversationTurnContext | undefined, queuedAt: number, seq: number, first = false): Promise<void> {
@@ -6022,6 +6390,8 @@ export function createPool(options?: PoolOptions): Pool {
         msg: 'Session access readback unavailable; keeping the current boundary', error: String(error) });
       return proc;
     }
+    // Replaced while the readback ran: the caller reads again for the process now current.
+    if (processes.get(tenantId) !== proc) return proc;
     if (JSON.stringify(granted) === JSON.stringify(config.sessionAccess ?? [])
       && JSON.stringify(allocated) === JSON.stringify(config.allocatedWorkspaces ?? [])) return proc;
     console.log({ ts: new Date().toISOString(), level: 'info', tenant: tenantId,
@@ -6033,7 +6403,6 @@ export function createPool(options?: PoolOptions): Pool {
   async function killProcess(tenantId: string): Promise<void> {
     const proc = processes.get(tenantId);
     if (!proc) return;
-
     proc.state = 'dead';
 
     return new Promise<void>((resolve) => {
@@ -6043,6 +6412,11 @@ export function createPool(options?: PoolOptions): Pool {
       const done = (): void => {
         if (!resolved) {
           resolved = true;
+          if(processes.get(tenantId)!==proc){
+            if(proc.apiKeyFilePath){try{unlinkSync(proc.apiKeyFilePath);}catch{/* own file may be gone */}}
+            releasePiAgentLease(proc.piAgentLease,tenantId);
+            resolve();return;
+          }
           processes.delete(tenantId);
           processModes.delete(tenantId);
           visionConfigs.delete(tenantId);
@@ -6100,7 +6474,11 @@ export function createPool(options?: PoolOptions): Pool {
   }
 
   async function killAll(): Promise<void> {
-    const promises = Array.from(processes.keys()).map((id) => killProcess(id));
+    for(const tenantId of continuingSends.keys())retireContinuations(tenantId);
+    const keys=new Set([...processes.keys(),...custodyKeys()]);
+    const batches=prepareCustody(undefined,'cancel');
+    for(const batch of batches){if(batch.turns.length){if(!onShutdownQueued&&batch.turns.some(row=>row.turn?.arrival))throw new Error('CC custody persistence unavailable');onShutdownQueued?.(batch.tenantId,batch.turns.map(({message,seq,queuedAt})=>({message,seq,queuedAt})));}batch.commit(onShutdownQueued?'durable-pending':'cancelled');}
+    const promises = [...keys].map(id=>killProcess(id));
     await Promise.all(promises);
   }
 
@@ -6127,7 +6505,8 @@ export function createPool(options?: PoolOptions): Pool {
     const notified = new Set<string>();
     for (const [tenantId, proc] of processes) {
       if (proc.state !== 'dead') {
-        const wasBusy = proc.state === 'busy';
+        // A compact turn or its continuation in flight is Relay's own: the user turn before it already ended, nobody waits on it.
+        const wasBusy = proc.state === 'busy' && !isCompactHostTurn(lastInFlight.get(tenantId));
         if (onShutdownInterrupt && wasBusy) {
           const inFlight = lastInFlight.get(tenantId);
           const text = extractMessageText(inFlight);
@@ -6150,26 +6529,48 @@ export function createPool(options?: PoolOptions): Pool {
     // Turns still preparing their dispatch or queued behind a busy turn were
     // accepted but never sent. Recorded for the resume path in arrival order,
     // they count as delivered here; turns arriving later are recorded at once.
+    // A tenant whose record fails keeps its turns waiting; the others are still
+    // recorded, and the first failure is thrown once all were tried.
+    let failure: { error: unknown } | undefined;
     if (onShutdownQueued) {
       shuttingDown = true;
       for (const tenantId of new Set([...preparingSends.keys(), ...pendingMessages.keys()])) {
-        const preparing = preparingSends.get(tenantId);
-        const queue = pendingMessages.get(tenantId) ?? [];
-        preparingSends.delete(tenantId);
-        pendingMessages.delete(tenantId);
-        if (preparing) preparing.handedOver = true;
-        const turns = [...(preparing ? [preparing] : []), ...queue]
-          .map(({ message, queuedAt, seq }) => ({ message, queuedAt, seq }))
-          .sort((a, b) => a.seq - b.seq);
-        onShutdownQueued(tenantId, turns);
-        for (const item of queue) item.resolve();
+        try { recordWaitingTurns(tenantId, onShutdownQueued); } catch (error) { failure ??= { error }; }
       }
     }
     // Reset all restart tracking on relay shutdown — crashes after restart
     // should not accumulate against the pre-shutdown count, which would
     // cause sessions to hit maxRestartsPerHour immediately after deploy.
     restartTracking.clear();
+    if (failure) throw failure.error;
     return notified;
+  }
+
+  /**
+   * Hand the tenant's accepted, unwritten turns (the one reading its access, then the queue) to the
+   * shutdown record in arrival order. Only once the record returns do they leave the pool and count
+   * as delivered; a record that throws leaves them exactly where they were, and the error goes to
+   * the caller.
+   */
+  function recordWaitingTurns(tenantId: string, record: NonNullable<typeof onShutdownQueued>): void {
+    const found = preparingSends.get(tenantId);
+    const preparing = found && !found.handedOver ? found : undefined;
+    const queue = [...(pendingMessages.get(tenantId) ?? [])];
+    if (!preparing && !queue.length) return;
+    record(tenantId, [...(preparing ? [preparing] : []), ...queue]
+      .map(({ message, queuedAt, seq }) => ({ message, queuedAt, seq }))
+      .sort((a, b) => a.seq - b.seq));
+    if (preparing && preparingSends.get(tenantId) === preparing) {
+      preparingSends.delete(tenantId);
+      dispatchingSends.delete(tenantId);
+      preparing.handedOver = true;
+    }
+    const current = pendingMessages.get(tenantId);
+    if (current) {
+      for (const item of queue) { const index = current.indexOf(item); if (index >= 0) current.splice(index, 1); }
+      if (!current.length) pendingMessages.delete(tenantId);
+    }
+    for (const item of queue) item.resolve();
   }
 
   /** Append a synthetic "summary" record to the tenant's jsonl describing an
@@ -6307,14 +6708,30 @@ export function createPool(options?: PoolOptions): Pool {
   }
 
   return {
-    spawn: spawnProcess,
+    spawn: async(config:SpawnConfig)=>{
+      const frozen=frozenCustodyKeys.get(config.tenantId);
+      if(custodyFrozen||(frozen&&(!frozen.confirmed||custodyKeys().includes(config.tenantId))))throw new Error('runtime_custody_frozen');
+      frozenCustodyKeys.delete(config.tenantId);retireContinuations(config.tenantId);return spawnProcess(config);
+    },
     usageMeasurementContext,
     send: sendMessage,
     admitsTurns: true,
     preparesInput: true,
     fencesInternalTurns: true,
     injectInput,
-    kill: killProcess,
+    prepareCustody,
+    custodyKeys,
+    releaseCustody(){custodyFrozen=false;for(const [key,frozen] of frozenCustodyKeys)if(frozen.confirmed&&!custodyKeys().includes(key))frozenCustodyKeys.delete(key);},
+    kill: async(tenantId:string,options?:RuntimeKillOptions)=>{
+      const batches=prepareCustody(tenantId,'cancel');
+      const rows=batches.flatMap(batch=>batch.turns);
+      if(options?.queueDisposition!=='transfer'&&rows.length){
+        if(!onShutdownQueued&&rows.some(row=>row.turn?.arrival))throw new Error('CC custody persistence unavailable');
+        if(onShutdownQueued)onShutdownQueued(tenantId,rows.map(({message,queuedAt,seq})=>({message,queuedAt,seq})));
+      }
+      for(const batch of batches)batch.commit(options?.queueDisposition==='transfer'?'fallback-runtime':onShutdownQueued?'durable-pending':'cancelled');
+      await killProcess(tenantId);
+    },
     killAll,
     get: getProcess,
     getAll: getAllProcesses,

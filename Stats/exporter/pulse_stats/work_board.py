@@ -5,6 +5,17 @@
 是发起方；没有下一步（已拒绝等）时归发起方。WI 归持有人，无持有人归负责人。
 每张合同、每件 WI 恰好出现一次；已撤回的合同不显示。
 
+WI 行的 ``main_only`` 是 WI 自身的主身标签（需大鸟本人参与），与
+``wi_facts.human_requests`` 同源；合同行的 ``main_only`` 是投递路由（只投主会话），
+两者不混用。``main_total`` 是带主身标签的在办 WI 数，供 App 的「主身」筛选与标题
+入口。菜单 WI 数 ``alert_tiers.act`` 还含结构化人工决策等独立请求，App 在主身筛选
+里另列，不并入 ``main_total``。
+
+子 WI 只认内核 ``parent``：WI 行带 ``parent``（父 WI 或 null），合同行带所指 WI 的
+``work_item_parent``。父 WI 在同一 Agent 名下在办时，子 WI 紧跟父 WI 之后、``nested`` 为真；
+一家按父 WI 的位置排，同父的子 WI 之间仍按原顺序键。父 WI 不在办或在别的 Agent 名下时，
+子 WI 按自己的位置排、不缩进。子 WI 照常计入 WI 数。
+
 快照值是扁平行：一行 ``board`` 总数，每个 Agent 一行 ``agent``，其后是该
 Agent 的 ``contract`` / ``wi`` 行。行序即显示顺序。
 """
@@ -76,9 +87,12 @@ def overdue(contract: Mapping, now: datetime) -> bool:
 def _next_text(step: Optional[Mapping]) -> str:
     if step is None:
         return '无需再处理'
-    who = '、'.join(_name(a) for a in step['actors'])
     role = '发起方 ' if step['role'] == 'requester' else ''
-    return f"{role}{who}：可{'／'.join(OPTION[o] for o in step['actions'])}"
+    # Recipients whose answers differ come as groups, each with its own actions.
+    groups = step.get('groups') or [step]
+    return role + '；'.join(
+        f"{'、'.join(_name(a) for a in group['actors'])}：可{'／'.join(OPTION[o] for o in group['actions'])}"
+        for group in groups)
 
 
 def _timeline(contract: Mapping) -> str:
@@ -89,7 +103,8 @@ def _timeline(contract: Mapping) -> str:
     return '\n'.join(lines)
 
 
-def contract_row(contract: Mapping, now: datetime) -> Dict[str, object]:
+def contract_row(contract: Mapping, now: datetime,
+                 parents: Optional[Mapping[str, Optional[str]]] = None) -> Dict[str, object]:
     status = contract['status']
     if status not in STATE_RANK:
         raise ValueError('unknown contract status')
@@ -122,11 +137,12 @@ def contract_row(contract: Mapping, now: datetime) -> Dict[str, object]:
         right = {'returned': '已交回', 'completed': '已完成', 'rejected': '已拒绝'}[status]
     purpose = contract.get('purpose') or contract.get('work_item_title') or ''
     title = contract.get('work_item_title') or ''
+    work_item = contract.get('work_item_id') or ''
     return dict(kind='contract', id=contract['contract_id'], agent=agent,
                 line=prefix + '：' + first_sentence(purpose), status=right, stuck=stuck,
-                main_only=main_only, state=status,
-                work_item_id=contract.get('work_item_id') or '',
+                main_only=main_only, state=status, work_item_id=work_item,
                 work_item_title=title.splitlines()[0][:64] if title else '',
+                work_item_parent=(parents or {}).get(work_item) if isinstance(work_item, str) else None,
                 route=_name(sender) + ' → ' + '、'.join(_name(r) for r in receivers),
                 purpose=purpose, next=_next_text(step), timeline=_timeline(contract),
                 last_at=last.isoformat(), _age=(now - (offered if status == 'pending' else last)).total_seconds())
@@ -145,8 +161,9 @@ def wi_row(item: Mapping, now: datetime) -> Dict[str, object]:
     line = text[0] if text else title
     return dict(kind='wi', id=item['id'], agent=item.get('holder') or item['owner'],
                 line=line[:LINE_LIMIT - 1] + '…' if len(line) > LINE_LIMIT else line,
-                status=right, stuck=stuck, main_only=False, state=item['status'],
-                work_item_id=item['id'], work_item_title=title, owner=item['owner'],
+                status=right, stuck=stuck, main_only=item.get('main_only') is True, state=item['status'],
+                work_item_id=item['id'], work_item_title=title, parent=item.get('parent'), nested=False,
+                owner=item['owner'],
                 holder=item.get('holder') or '', updated_at=updated.isoformat(),
                 created_at=_date(item['created_at']).isoformat(),
                 last_at=updated.isoformat(), _age=quiet.total_seconds())
@@ -169,15 +186,45 @@ def _summary(items: List[Mapping]) -> str:
     return ' · '.join(parts)
 
 
+def _families(members: List[Dict[str, object]], order) -> List[Dict[str, object]]:
+    """Members by ``order``; a WI whose parent WI is in the same group follows it, nested."""
+    members = sorted(members, key=order)
+    present = {m['id'] for m in members if m['kind'] == 'wi'}
+    children: Dict[object, List[Dict[str, object]]] = {}
+    for m in members:
+        if m['kind'] == 'wi' and m['parent'] in present:
+            children.setdefault(m['parent'], []).append(m)
+    placed: List[Dict[str, object]] = []
+    seen = set()
+
+    def place(entry, nested):
+        if entry['id'] in seen:
+            return
+        seen.add(entry['id'])
+        if entry['kind'] == 'wi':
+            entry['nested'] = nested
+        placed.append(entry)
+        for child in children.get(entry['id'], []):
+            place(child, True)
+
+    for m in members:
+        if m['kind'] != 'wi' or m['parent'] not in present:
+            place(m, False)
+    for m in members:  # A parent cycle has no root; every row still shows once.
+        place(m, False)
+    return placed
+
+
 def rows(facts: Mapping, now: datetime) -> List[Dict[str, object]]:
     """Validated facts to ordered board rows. Raises ValueError on malformed collaborations."""
     items = [wi_row(i, now) for i in facts['items'] if i['status'] in IN_FLIGHT]
+    parents = {i['id']: i.get('parent') for i in facts['items']}
     collaborations = facts.get('collaborations')
     available = isinstance(collaborations, list)
     contracts = []
     if available:
         try:
-            contracts = [contract_row(c, now) for c in collaborations if c['status'] != 'withdrawn']
+            contracts = [contract_row(c, now, parents) for c in collaborations if c['status'] != 'withdrawn']
         except (KeyError, TypeError, ValueError, IndexError, AttributeError):
             available, contracts = False, []
         if len({c['id'] for c in contracts}) != len(contracts):
@@ -193,7 +240,7 @@ def rows(facts: Mapping, now: datetime) -> List[Dict[str, object]]:
 
     groups = []
     for agent, members in agents.items():
-        members.sort(key=order)
+        members = _families(members, order)
         last = max(_date(m['last_at']) for m in members)
         stuck = sum(1 for m in members if m['stuck'])
         summary = _summary(members) or '最近 ' + span(now - last) + '前'
@@ -205,6 +252,7 @@ def rows(facts: Mapping, now: datetime) -> List[Dict[str, object]]:
     groups.sort(key=lambda g: g[:3])
     result: List[Dict[str, object]] = [dict(
         kind='board', id='board', wi_total=len(items), contract_total=len(contracts),
+        main_total=sum(1 for i in items if i['main_only']),
         contracts_available=available, facts_at=_date(facts['generated_at']).isoformat())]
     for *_, head, members in groups:
         result.append(head)

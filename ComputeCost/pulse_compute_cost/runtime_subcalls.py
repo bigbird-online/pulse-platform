@@ -15,6 +15,14 @@ RUNTIMES = {"codex", "cc", "pi", "cc_sdk"}
 ENTRIES = {None, "codex_app", "feishu", "telegram", "cli", "automation"}
 UUID = re.compile(r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$", re.I)
 READ_ONLY_GIT = {"log", "rev-parse", "status"}
+CODEX_GIT_OUTPUT = {
+    ("log", "-1", "--format=%h"): r"[0-9a-f]{4,64}\r?\n",
+    ("rev-parse", "HEAD"): r"(?:[0-9a-f]{40}|[0-9a-f]{64})\r?\n",
+    ("rev-parse", "--verify", "HEAD"): r"(?:[0-9a-f]{40}|[0-9a-f]{64})\r?\n",
+    ("rev-parse", "--short", "HEAD"): r"[0-9a-f]{4,64}\r?\n",
+    ("status", "--porcelain"): r"(?:[ MADRCUT?!]{2} [^\r\n]+\r?\n)*",
+    ("status", "--porcelain=v1"): r"(?:[ MADRCUT?!]{2} [^\r\n]+\r?\n)*",
+}
 CLI_WORD = re.compile(rb'(?:^|[ /"])(?:codex|claude|pi) ')
 
 
@@ -91,24 +99,28 @@ def summarize_subcalls(rows, contexts):
                          "sha256": digest(items)}}
 
 
-def _command_runtime(command):
+def _command_spec(command):
     """Recognize a direct CLI. Shell programs and prompt examples are not launches."""
     if not isinstance(command, str) or len(command) > 65536 or any(c in command for c in ("$", "`", "\n")):
         return None
     try:
         lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|<>()")
         lexer.whitespace_split = True
+        lexer.commenters = ""
         args = list(lexer)
     except ValueError:
         return None
     # Literal directory and read-only Git status prefixes change neither the
     # tool nor native identity; each is its own `&&` step before the CLI.
+    git_steps = []
     while "&&" in args:
         step, args = args[:args.index("&&")], args[args.index("&&") + 1:]
         if not (len(step) == 2 and step[0] == "cd" and step[1].startswith("/")
                 or len(step) >= 2 and step[0] == "git" and step[1] in READ_ONLY_GIT
                 and not any(a and all(c in ";&|<>()" for c in a) for a in step)):
             return None
+        if step[0] == "git":
+            git_steps.append(step[1:])
     # One trailing literal input file carries a multi-line prompt; nothing is
     # evaluated and the output still returns in the tool result.
     if len(args) >= 3 and args[-2] == "<" and args[-1] and not all(c in ";&|<>()" for c in args[-1]):
@@ -117,12 +129,28 @@ def _command_runtime(command):
         return None
     exe = Path(args[0]).name
     if exe == "claude" and any(a in {"-p", "--print"} for a in args[1:]):
-        return "cc"
+        return "cc", False, []
     if exe == "pi" and any(a in {"-p", "--print", "--mode"} for a in args[1:]) and "--list-models" not in args:
-        return "pi"
-    if exe == "codex" and len(args) > 1 and args[1] in {"exec", "e"}:
-        return "codex"
+        return "pi", False, []
+    # Resolve Codex through the tool's PATH, like a direct invocation. A
+    # transcript can point an absolute or relative path at any program.
+    if args[0] == "codex" and len(args) > 1 and args[1] in {"exec", "e"}:
+        options = args[2:]
+        # Only starts can identify a new child, even when resume emits thread.started.
+        if "resume" in options:
+            return None
+        # A Git step printing arbitrary commit text can imitate a CLI startup.
+        if any(tuple(step) not in CODEX_GIT_OUTPUT for step in git_steps):
+            return None
+        if "--" in options:
+            options = options[:options.index("--")]
+        return "codex", "--json" in options, [CODEX_GIT_OUTPUT[tuple(step)] for step in git_steps]
     return None
+
+
+def _command_runtime(command):
+    spec = _command_spec(command)
+    return spec[0] if spec else None
 
 
 def _literal_object(text):
@@ -152,8 +180,18 @@ def _literal_object(text):
     return result
 
 
+def _literal_tool_args(script, tool):
+    # `const r = await tools.x({...}); text(r)`; the final semicolon is optional in JS.
+    match = re.fullmatch(rf"\s*const\s+([A-Za-z_$][A-Za-z_$0-9]*)\s*=\s*await\s+tools\.{tool}\(\{{(.*)\}}\)\s*;"
+                         rf"\s*text\(\s*\1\s*\)\s*;?\s*", script, re.S)
+    if match:
+        return _literal_object(match[2])
+    match = re.fullmatch(rf"\s*text\(\s*await\s+tools\.{tool}\(\{{(.*)\}}\)\s*\)\s*;?\s*", script, re.S)
+    return _literal_object(match[1]) if match else None
+
+
 def _commands(payload):
-    if payload.get("name") in {"exec_command", "bash", "Bash"}:
+    if payload.get("name") in ("exec_command", "bash", "Bash"):
         args = payload.get("arguments", payload.get("input", {}))
         try:
             args = json.loads(args) if isinstance(args, str) else args
@@ -165,12 +203,9 @@ def _commands(payload):
     script = payload.get("input")
     if not isinstance(script, str):
         return []
-    match = re.fullmatch(r"\s*const r\s*=\s*await tools\.exec_command\(\{(.*)\}\);\s*text\(r\);\s*", script, re.S)
-    if not match:
-        match = re.fullmatch(r"\s*text\(\s*await\s+tools\.exec_command\(\{(.*)\}\)\s*\)\s*;?\s*", script, re.S)
-    if match:
-        args = _literal_object(match[1])
-        return [(None, args.get("cmd"))] if args else []
+    args = _literal_tool_args(script, "exec_command")
+    if args is not None:
+        return [(None, args.get("cmd"))]
     match = re.fullmatch(r"\s*const r\s*=\s*await Promise\.allSettled\(\[(.*)\]\);\s*r\.forEach\(\(x,i\)=>text\(JSON\.stringify\(\{i,result:x\}\)\)\);\s*", script, re.S)
     if not match:
         return []
@@ -221,12 +256,13 @@ def _result_texts(value, index):
 
 def _codex_text_session(text):
     """Read the CLI's startup header, never an echoed prompt or numeric tool id."""
-    matches = list(re.finditer(r"(?:^|\n)OpenAI Codex v[^\n]+\n--------\n(.*?)\n--------(?:\n|$)", text, re.S))
+    # A tty keeps CRLF line ends; accept them as plain line ends.
+    matches = list(re.finditer(r"(?m)^OpenAI Codex v[^\r\n]+\r?\n--------\r?\n(.*?)\r?\n--------(?:\r?\n|$)",
+                               text, re.S))
     if len(matches) != 1:
         return None
     match = matches[0]
-    # A model/user transcript containing a header is not a startup receipt.
-    if any(line.strip() in {"user", "codex", "assistant"} for line in text[:match.start()].splitlines()):
+    if match.start() != 0:
         return None
     fields = {}
     for line in match[1].splitlines():
@@ -240,13 +276,193 @@ def _codex_text_session(text):
     return value if UUID.fullmatch(value) else None
 
 
+# The shell tool may prefix stdout with its own result metadata. Keep this
+# anchored so output containing a second frame cannot introduce a startup.
+_SHELL_FRAME = re.compile(
+    r"\AChunk ID: [^\n]+\nWall time: [0-9.]+ seconds\n"
+    r"(?:(?:Process exited with code -?[0-9]+|Process running with session ID ([0-9]+))\n)?"
+    r"(?:Original token count: [0-9]+\n)?(?:Final output|Output):\n"
+)
+_EXEC_FRAME = re.compile(r"Script completed\n(?:Wall time:? [0-9.]+ seconds\n)?Output:[ \t]*\n?")
+_EXEC_RECEIPT = {"chunk_id", "wall_time_seconds", "output"}
+# CC swaps a large tool result for this exact wrapper, keeping only a preview
+# of the output's head; the startup evidence is read from that preview.
+_SIZE = r"[0-9]+(?:\.[0-9]+)?(?:B|KB|MB|GB)"
+_CC_PERSISTED = re.compile(
+    rf"<persisted-output>\nOutput too large \({_SIZE}\)\. Full output saved to: [^\n]+\n\n"
+    rf"Preview \(first {_SIZE}\):\n(.*?)(?:\n\.\.\.)?\n</persisted-output>", re.S)
+# codex may announce reading stdin on one line before its startup output; a tty keeps CRLF.
+_STDIN_NOTICE = re.compile(r"Reading (?:prompt|additional input) from stdin\.\.\.\r?\n")
+
+
+def _codex_output_chunk(output, kind, index):
+    """Return the paired command's leading output, following the native tool layout."""
+    def text_at(slot):
+        if not isinstance(output, list) or slot >= len(output):
+            return None
+        block = output[slot]
+        if (isinstance(block, Mapping) and block.get("type") in {"text", "input_text"}
+                and isinstance(block.get("text"), str)):
+            return block["text"]
+        return None
+
+    first = output if isinstance(output, str) else text_at(0)
+    if first is None:
+        return None
+    if kind == "function_call_output":
+        # A running native frame keeps its process id so later polls can join it.
+        frame = _SHELL_FRAME.match(first)
+        if frame is None:
+            return first, None
+        return first[frame.end():], int(frame[1]) if frame[1] is not None else None
+    if kind == "tool_result":
+        wrapped = _CC_PERSISTED.fullmatch(first)
+        return (wrapped[1] if wrapped else first), None
+    if not _EXEC_FRAME.fullmatch(first):
+        return None
+    body = text_at(1 if index is None else index + 1)
+    if body is None:
+        return None
+    try:
+        receipt = json.loads(body)
+    except (ValueError, RecursionError):
+        return None
+    if index is not None:
+        if not isinstance(receipt, Mapping) or type(receipt.get("i")) is not int or receipt["i"] != index:
+            return None
+        result = receipt.get("result")
+        if not isinstance(result, Mapping) or result.get("status") != "fulfilled":
+            return None
+        receipt = result.get("value")
+    if (isinstance(receipt, Mapping) and _EXEC_RECEIPT <= receipt.keys()
+            and receipt.keys() <= _EXEC_RECEIPT | {"original_token_count", "exit_code", "session_id"}
+            and isinstance(receipt["chunk_id"], str) and receipt["chunk_id"]
+            and type(receipt["wall_time_seconds"]) in (int, float)
+            and isinstance(receipt["output"], str)):
+        if type(receipt.get("exit_code")) is int and "session_id" not in receipt:
+            return receipt["output"], None
+        if type(receipt.get("session_id")) is int and "exit_code" not in receipt:
+            return receipt["output"], receipt["session_id"]
+    return None
+
+
+def _codex_child_session(output, spec, kind, index=None):
+    chunk = _codex_output_chunk(output, kind, index)
+    return _codex_startup_id(chunk[0], spec[1], spec[2]) if chunk is not None else None
+
+
+def _codex_startup_id(text, json_mode, git_output):
+    # Match one output prefix per validated Git command, in command order.
+    for pattern in git_output:
+        match = re.match(pattern, text)
+        if not match:
+            return None
+        text = text[match.end():]
+    text = text.lstrip()
+    notice = _STDIN_NOTICE.match(text)
+    if notice:
+        text = text[notice.end():]
+    if json_mode:
+        try:
+            obj, end = json.JSONDecoder().raw_decode(text)
+        except (ValueError, RecursionError):
+            return None
+        if (not isinstance(obj, Mapping) or obj.get("type") != "thread.started"
+                or text[end:].partition("\n")[0].strip()):
+            return None
+        sid = obj.get("thread_id")
+    else:
+        # Some tools retain only the session-id line from the startup header.
+        match = re.fullmatch(r"session id:[ \t]+([^\s]+)", text.strip())
+        sid = match[1] if match else _codex_text_session(text)
+    return sid if isinstance(sid, str) and UUID.fullmatch(sid) else None
+
+
+def _poll_args(payload):
+    """Arguments of a literal `write_stdin`, native or via the exec wrapper; else None."""
+    if payload.get("type") == "custom_tool_call" and payload.get("name") == "exec":
+        script = payload.get("input")
+        return _literal_tool_args(script, "write_stdin") if isinstance(script, str) else None
+    if payload.get("type") == "function_call" and payload.get("name") == "write_stdin":
+        args = payload.get("arguments")
+        try:
+            args = json.loads(args) if isinstance(args, str) else args
+        except (ValueError, RecursionError):
+            return {}
+        return dict(args) if isinstance(args, Mapping) else {}
+    return None
+
+
+class CodexToolLaunches:
+    """Pair Codex launches and literal process polls within a single rollout."""
+
+    def __init__(self, state):
+        self.calls = state.setdefault("calls", {})
+        self.processes = state.setdefault("processes", {})
+
+    def feed(self, payload, stamp, scope, proof=None):
+        kind, call = payload.get("type"), payload.get("call_id")
+        if not isinstance(call, str) or stamp is None:
+            return []
+        if kind in ("function_call", "custom_tool_call"):
+            self._call(payload, call, stamp, scope, proof)
+            return []
+        pending = self.calls.get(call)
+        if (not pending or scope != pending["scope"] or kind != pending["kind"]
+                or stamp < pending["stamp"]):
+            return []
+        del self.calls[call]
+        found = []
+        for slot, launch in pending["slots"]:
+            chunk = _codex_output_chunk(payload.get("output"), kind, slot)
+            if chunk is None:
+                continue
+            text, process = chunk
+            if "process" in launch and process not in (None, launch["process"]):
+                continue
+            text = launch.get("text", "") + text
+            _, json_mode, git_output = launch["spec"]
+            child = _codex_startup_id(text, json_mode, git_output)
+            evidence = launch["evidence"]
+            if proof is not None:
+                evidence = [*evidence, *pending.get("poll_proofs", []), proof]
+            if child is not None:
+                found.append((child, launch["call"], launch["slot"], launch["started"], evidence))
+            elif process is not None and len(text) <= 65536 and len(evidence) <= 64:
+                # JSON state uses string keys. The process number only joins
+                # native tool records and never supplies the child UUID.
+                self.processes[str(process)] = {
+                    **launch, "text": text, "process": process, "stamp": stamp, "evidence": evidence,
+                }
+        return found
+
+    def _call(self, payload, call, stamp, scope, proof):
+        kind = payload["type"] + "_output"
+        poll = _poll_args(payload)
+        if poll is not None:
+            if type(poll.get("session_id")) is int:
+                launch = self.processes.get(str(poll["session_id"]))
+                if launch and scope == launch["scope"] and stamp >= launch["stamp"]:
+                    del self.processes[str(poll["session_id"])]
+                    if poll.get("chars", "") == "" and poll.keys() <= {
+                            "session_id", "chars", "yield_time_ms", "max_output_tokens"}:
+                        self.calls[call] = {"kind": kind, "stamp": stamp, "scope": scope, "slots": [(None, launch)],
+                                            "poll_proofs": [proof]}
+                return
+        slots = []
+        for slot, command in _commands(payload):
+            spec = _command_spec(command)
+            if spec and spec[0] == "codex":
+                slots.append((slot, {"call": call, "slot": slot, "spec": spec, "scope": scope,
+                                     "started": stamp, "evidence": [proof] if proof is not None else []}))
+        if slots:
+            self.calls[call] = {"kind": kind, "stamp": stamp, "scope": scope, "slots": slots}
+
+
 def _child_session(runtime, texts):
     """The one native UUID the launched CLI itself returned, else None."""
     ids = set()
     for text in texts:
-        text_id = _codex_text_session(text) if runtime == "codex" else None
-        if text_id is not None:
-            ids.add(text_id)
         for line in text.splitlines():
             try:
                 obj = json.loads(line)
@@ -255,8 +471,7 @@ def _child_session(runtime, texts):
             if not isinstance(obj, Mapping):
                 continue
             sid = (obj.get("session_id") if runtime == "cc" and obj.get("type") == "result"
-                   else obj.get("id") if runtime == "pi" and obj.get("type") == "session"
-                   else obj.get("thread_id") if runtime == "codex" and obj.get("type") == "thread.started" else None)
+                   else obj.get("id") if runtime == "pi" and obj.get("type") == "session" else None)
             if isinstance(sid, str) and UUID.fullmatch(sid):
                 ids.add(sid)
     return next(iter(ids)) if len(ids) == 1 else None
@@ -270,6 +485,8 @@ def native_launches(path, source):
     Unsupported programs are not evaluated and produce no inferred relation.
     """
     calls, outputs = {}, defaultdict(list)
+    codex_tools = CodexToolLaunches({})
+    codex_launches = []
     parent, origin = None, None
     with Path(path).open("rb") as handle:
         for raw in handle:
@@ -293,22 +510,40 @@ def native_launches(path, source):
                 call = p.get("call_id")
                 if not isinstance(call, str):
                     continue
+                stamp = row.get("timestamp")
+                proof = reference("native_tool_record", digest(row))
                 if p.get("type") in {"function_call", "custom_tool_call"}:
-                    item = (p, row.get("timestamp"), reference("native_tool_record", digest(row)))
+                    item = (p, stamp, proof)
                     if call in calls and calls[call] != item:
                         return []
                     calls[call] = item
                 elif p.get("type") in {"function_call_output", "custom_tool_call_output"}:
-                    outputs[call].append((p.get("output"), row.get("timestamp"), reference("native_tool_record", digest(row))))
+                    outputs[call].append((p.get("type"), p.get("output"), row.get("timestamp"),
+                                          proof))
+                try:
+                    at = parse_timestamp(stamp, "tool")
+                except (ValueError, OverflowError):
+                    continue
+                # Normalize for chronological comparison and retain the full evidence chain.
+                ordered_stamp = at.isoformat(timespec="microseconds")
+                codex_launches.extend((stamp, hit) for hit in codex_tools.feed(p, ordered_stamp, parent, proof))
     if parent is None:
         return []
-    found = []
+    found = [{"context": {"parent_scope_ref": reference("native_session", ["codex", parent]),
+              "parent_runtime": "codex", "child_scope_ref": reference("native_session", ["codex", child]),
+              "child_runtime": "codex", "call_ref": reference("runtime_tool_call", [parent, call, index]),
+              "basis": "native_tool_result"}, "node": source.get("node"), "entrypoint": origin,
+              "started_at": calls[call][1], "ended_at": ended, "evidence": evidence}
+             for ended, (child, call, index, _, evidence) in codex_launches]
     for call_id, (payload, started, proof) in calls.items():
         for index, command in _commands(payload):
-            runtime = _command_runtime(command)
-            if runtime is None:
+            spec = _command_spec(command)
+            if spec is None or spec[0] == "codex":
                 continue
-            for output, ended, result_proof in outputs.get(call_id, []):
+            runtime = spec[0]
+            for kind, output, ended, result_proof in outputs.get(call_id, []):
+                if kind != payload["type"] + "_output":
+                    continue
                 try:
                     if not started or not ended or parse_timestamp(started, "launch") > parse_timestamp(ended, "result"):
                         continue
@@ -380,8 +615,8 @@ def cc_native_launches(path, source):
         if item is None:
             continue
         args, started, uid, parent_usage, proof = item
-        runtime = _command_runtime(args.get("command"))
-        if runtime is None or args.get("run_in_background") not in (None, False):
+        spec = _command_spec(args.get("command"))
+        if spec is None or args.get("run_in_background") not in (None, False):
             continue
         paired = {(ended, result_proof): content for content, ended, owner, result_proof in results.get(call, [])
                   if owner == uid}
@@ -393,7 +628,9 @@ def cc_native_launches(path, source):
                 continue
         except ValueError:
             continue
-        child = _child_session(runtime, _result_texts(content, None))
+        runtime = spec[0]
+        child = (_codex_child_session(content, spec, "tool_result") if runtime == "codex"
+                 else _child_session(runtime, _result_texts(content, None)))
         if child is None:
             continue
         found.append({"context": {"parent_scope_ref": reference("native_session", ["cc", session]),

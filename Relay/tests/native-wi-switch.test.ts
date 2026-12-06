@@ -184,6 +184,18 @@ describe('/wi switch', () => {
     }
   });
 
+  it('an enter whose answer is lost keeps the start card of the target session\'s own readback', async () => {
+    const f=fixture();
+    f.control.mockImplementation(async(request:any)=>request.phase==='leave'
+      ? {status:'local_committed',work_item:{id:'wi_a'}}
+      : request.phase==='readback' ? {schema:'pulse.wi_switch/v1',phase:'readback',wi:'wi_b',committed:true,
+        start_card:{title:'B 的标题',latest_checkpoint:'B 停在第 2 步',local_work:'current_grant'}}
+      : {status:'unknown',error:{code:'native_channel_timeout'}});
+    expect((await f.run('wi_b')).target).toBe('wi_b');
+    expect(f.control.mock.calls.filter(c=>c[0].phase==='readback').map(c=>c[0].pid)).toEqual([101]);
+    expect(f.state.pendingWiSwitch.start).toEqual({title:'B 的标题',checkpoint:'B 停在第 2 步',localWork:'current_grant'});
+  });
+
   it('a readback that settles the unknown enter completes the switch', async () => {
     const f=fixture();
     let enters=0;

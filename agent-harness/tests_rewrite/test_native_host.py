@@ -1,6 +1,7 @@
 import json
 import os
 import hashlib
+from pathlib import Path
 
 import pytest
 
@@ -605,3 +606,25 @@ def test_a_dispatched_verifier_does_not_inherit_the_dispatcher_session_proofs(mo
     assert environment["PATH"] == "/usr/bin"
     assert not {"PULSE_PI_TENANT_ID", "SCL_RELAY_HOST_CONTEXT", "SCL_SESSION_REF",
                 "HARNESS_REWRITE_ATTEMPT"} & set(environment)
+
+
+@pytest.mark.parametrize("attempt", LAUNCHES)
+@pytest.mark.parametrize("change", [None, "candidate.json", "instructions.txt"])
+def test_a_verifier_whose_inputs_changed_during_its_run_is_refused(native, monkeypatch, attempt, change):
+    """The result is bound to the inputs the wrapper verified and handed the
+    runner: a verifier submitting after they changed is refused."""
+    from harness_rewrite.native_compute import checksum
+
+    policy, proc = dispatched_under_producer(native, monkeypatch, "pi_cli", attempt=attempt)
+    run = json.loads(policy.read_text())["dispatch_root"] + "/effect.fixture"
+    digests = {name: checksum((Path(run) / name).read_bytes())
+               for name in ("candidate.json", "instructions.txt")}
+    environ = proc / "101" / "environ"
+    environ.write_bytes(environ.read_bytes()
+                        + b"HARNESS_REWRITE_VERIFIED_INPUTS=" + json.dumps(digests).encode() + b"\0")
+    if change is None:
+        assert NativeHost(policy, proc=proc, pid=101).base.actor == "independent"
+        return
+    (Path(run) / change).write_text("changed during the run")
+    with pytest.raises(Rejected, match="inputs changed"):
+        NativeHost(policy, proc=proc, pid=101)

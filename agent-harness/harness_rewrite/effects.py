@@ -11,7 +11,7 @@ import stat
 import tempfile
 from typing import Callable, Protocol, runtime_checkable
 
-from .delivery import OBSOLETE
+from .delivery import NEW_ATTEMPT, OBSOLETE
 from .kernel import Kernel
 from .migration import observation_blocks_effect
 from .model import ArtifactInput, Command, Json, Query, digest, encoded
@@ -48,7 +48,7 @@ PROBE_WINDOW = 60
 def exhausted(effect: Json) -> bool:
     """A new attempt is refused until the owner records retry_effect."""
     retry = effect.get("retry") or {}
-    return effect["status"] in {"requested", "observed_absence"} and retry.get(
+    return effect["status"] in NEW_ATTEMPT and retry.get(
         "attempts_remaining"
     ) == 0
 
@@ -152,14 +152,19 @@ class Effects:
             return [inspected]
         results: list[Json] = []
         view = inspected["result"]["current_observation"]
-        # An optional ambiguous notice must not consume every manual/1 batch.
-        # Keep dependency checks and relative order; idle batches still read it.
+        # A delivery the owner reopened (retry_requested) that can still begin
+        # goes first, so readbacks of other failed or ambiguous effects never
+        # starve it (a stale one, `startable` false, is skipped below); an
+        # optional ambiguous notice must not consume every manual/1 batch, so it
+        # goes last. Every other effect keeps its relative order and dependency
+        # checks; idle batches still read the notice.
         effects = sorted(
             inspected["effects"],
             key=lambda item: (
+                not (item["status"] == "retry_requested" and item.get("startable") is not False),
                 item["effect_kind"] == "notification_send"
                 and not item["required"]
-                and item["status"] in {"attempt_started", "unknown", "observed_failure"}
+                and item["status"] in {"attempt_started", "unknown", "observed_failure"},
             ),
         )
         # The adapter may know a new attempt would only repeat the last absence
@@ -201,10 +206,9 @@ class Effects:
                 continue
             if exhausted(effect) and not effect.get("obsolete"):
                 continue  # The kernel would refuse the same request until retry_effect.
-            if effect["status"] in {"requested", "observed_absence"} and (
-                    effect.get("startable") is False):
-                continue  # A merge of ended work or a superseded round: refused for good.
-            if effect["status"] in {"requested", "observed_absence"}:
+            if effect["status"] in NEW_ATTEMPT and effect.get("startable") is False:
+                continue  # A merge of ended work, a superseded round or a stale reopened delivery: refused for good.
+            if effect["status"] in NEW_ATTEMPT:
                 if effect["effect_id"] in waiting:
                     reason = defer(effect) if effect["effect_id"] in probed else "probe_limit"
                     if reason is not None:
@@ -212,11 +216,13 @@ class Effects:
                                         "reason": reason})
                         continue
                 request = f"send.{effect['effect_id']}.{len(effect['attempts'])}"
+                launch = self._launch(effect, inspected["work_item"]["local_revision"])
+                begin: Json = {"effect_id": effect["effect_id"]}
+                if launch:
+                    begin["launch"] = {"config": launch[0].reference(),
+                                       "instructions": launch[1].reference()}
                 admitted = self.kernel.execute(
-                    Command(
-                        request, "begin_effect", {"effect_id": effect["effect_id"]}, wi
-                    ),
-                    self.host(()),
+                    Command(request, "begin_effect", begin, wi), self.host(launch)
                 )
                 if (
                     (admitted.get("error") or {}).get("code") == OBSOLETE
@@ -282,6 +288,12 @@ class Effects:
                     if guarded["status"] == "rejected":
                         results.append(guarded)
                         continue
+                if effect["effect_kind"] == "verification_dispatch":
+                    # The launch manifest the journal now holds for it.
+                    effect = next(
+                        (e for e in latest["effects"] if e["effect_id"] == effect["effect_id"]),
+                        effect,
+                    )
                 try:
                     outcome, details = self.adapter.apply(effect, content)
                 except OSError:
@@ -339,6 +351,17 @@ class Effects:
                 self.fault("after_readback")
             results.append(self._observe(wi, effect, attempt, outcome, details))
         return results
+
+    def _launch(self, effect: Json, revision: int) -> tuple[ArtifactInput, ...]:
+        """A verifier's launch manifest, recorded by the first begin_effect that
+        carries one; later attempts launch that one (`delivery.launch_manifest`)."""
+        build = getattr(self.adapter, "manifest", None)
+        if effect["effect_kind"] != "verification_dispatch" or "launch" in effect or not callable(build):
+            return ()
+        try:
+            return tuple(build(effect, revision))
+        except (OSError, ValueError):
+            return ()  # The adapter's apply reports why nothing can launch.
 
     def _observe(self, wi: str, effect: Json, attempt: str, outcome: str, details: Json) -> Json:
         observation = {

@@ -18,11 +18,12 @@
  */
 import type { Context, MiddlewareFn } from 'grammy';
 import type { Update } from 'grammy/types';
+import type { ChannelIntakeRecord } from '../types.js';
 import type { ChatLanes } from './chat-lanes.js';
 import { replayIntakeJournal, runJournaled, type ChannelIntakeJournal } from './intake-journal.js';
 
 /** Commands answered at once, never queued behind the chat's earlier updates. */
-export const TELEGRAM_IMMEDIATE_COMMANDS: ReadonlySet<string> = new Set(['stop', 'kill', 'status', 'help']);
+export const TELEGRAM_IMMEDIATE_COMMANDS: ReadonlySet<string> = new Set(['stop', 'kill', 'reset', 'restart', 'status', 'help']);
 
 /** Name of the bot command that opens `text` (`/stop@PulseBot now` → `stop`). */
 export function telegramCommandName(text: string | undefined): string | undefined {
@@ -34,11 +35,11 @@ export function telegramCommandName(text: string | undefined): string | undefine
 const replaying = new WeakSet<object>();
 
 /** First middleware of a bot: record each chat update and hand it to its lane. */
-export function telegramIntakeMiddleware(lanes: ChatLanes, journal: ChannelIntakeJournal): MiddlewareFn<Context> {
+export function telegramIntakeMiddleware(lanes: ChatLanes, journal: ChannelIntakeJournal, ready?: (chatId:string)=>Promise<void>): MiddlewareFn<Context> {
   return (ctx, next) => {
     if (replaying.has(ctx.update)) return next();
     const chatId = ctx.chat?.id;
-    if (chatId === undefined || TELEGRAM_IMMEDIATE_COMMANDS.has(telegramCommandName(ctx.message?.text) ?? '')) {
+    if (chatId === undefined || (TELEGRAM_IMMEDIATE_COMMANDS.has(telegramCommandName(ctx.message?.text) ?? '') || /^\/wi(?:@\w+)?\s+rollover(?:\s|$)/i.test(ctx.message?.text??''))) {
       return next();
     }
     const id = String(ctx.update.update_id);
@@ -46,7 +47,7 @@ export function telegramIntakeMiddleware(lanes: ChatLanes, journal: ChannelIntak
     // journal holds it already.
     if (journal.has(id)) return Promise.resolve();
     const record = journal.accept(String(chatId), id, ctx.update);
-    lanes.run(record.lane, () => runJournaled(journal, record, next));
+    lanes.run(record.lane, () => runJournaled(journal, record, async()=>{await ready?.(record.lane);if(!journal.closed)await next();}));
     return Promise.resolve();
   };
 }
@@ -56,7 +57,7 @@ export function telegramIntakeMiddleware(lanes: ChatLanes, journal: ChannelIntak
  * replayIntakeJournal); each one passes the intake middleware straight through.
  */
 export function replayTelegramIntake(
-  lanes: ChatLanes, journal: ChannelIntakeJournal, ready: Promise<void>, handle: (update: Update) => Promise<void>,
+  lanes: ChatLanes, journal: ChannelIntakeJournal, ready: Promise<void> | ((record: ChannelIntakeRecord) => Promise<void>), handle: (update: Update) => Promise<void>,
 ): number {
   return replayIntakeJournal(lanes, journal, ready, record => {
     const update = record.payload as Update;

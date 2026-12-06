@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from types import SimpleNamespace
+import errno
 import hashlib
 import json
 import os
@@ -107,6 +108,9 @@ def post_agent_request(host: NativeHost, wi: str, request_id: str) -> Json:
     The notice grants nothing: `prepare` accepts it only for the same attested
     source process and only after reading the committed request back.
     """
+    tenant = host.environment.get("PULSE_PI_TENANT_ID")
+    if not isinstance(tenant, str) or not tenant:
+        raise Rejected("host_session_controller_required", "The original Relay tenant is required for its notice")
     root = handover_root(host.policy)
     root.mkdir(mode=0o700, exist_ok=True)
     ref = agent_request_ref(host.policy["namespace"], wi, request_id)
@@ -115,15 +119,97 @@ def post_agent_request(host: NativeHost, wi: str, request_id: str) -> Json:
         "ref": ref,
         "wi": wi,
         "request_id": request_id,
-        "tenant": host.environment["PULSE_PI_TENANT_ID"],
+        "tenant": tenant,
         "source": host.base.principal(),
         "source_native_id": host.native_header["id"],
     }
-    require(
-        retain(root / "agent-requests" / (ref + ".json"), record) == record,
-        "Another Agent rollover notice already uses this request",
-    )
+    if retain(root / "agent-requests" / (ref + ".json"), record) != record:
+        raise Rejected("rollover_notice_conflict", "Another Agent rollover notice already uses this request")
     return {"ref": ref}
+
+
+def original_rollover(response: Json) -> Json | None:
+    """An exact committed readback, never a guess from the WI's latest activity."""
+    result = response.get("result") or {}
+    if (response.get("status") == "rejected"
+            or (result.get("request_observation") or {}).get("state") != "committed"):
+        return None
+    request = (result.get("original_request_result") or {}).get("rollover_request")
+    return request if isinstance(request, dict) else None
+
+
+def notice_result(host: NativeHost, wi: str, request_id: str, response: Json) -> Json:
+    """Publish only Host transport metadata; a failed post never undoes the core commit."""
+    try:
+        posted = post_agent_request(host, wi, request_id)
+    except (Rejected, OSError, ValueError, KeyError, TypeError) as error:
+        # Only identified transient I/O failures have a safe same-request retry.
+        # Missing source metadata, conflicting evidence and unsafe paths need
+        # Host repair, never an automatic exact-resume loop.
+        retryable = isinstance(error, OSError) and error.errno in {
+            errno.EINTR, errno.EAGAIN, errno.EBUSY, errno.EIO, errno.ENOSPC,
+            errno.EDQUOT, errno.EMFILE, errno.ENFILE, errno.ESTALE, errno.ETIMEDOUT,
+        }
+        response.update(status="unknown", request_id=request_id,
+                        error={"code": "rollover_notice_unavailable" if retryable else "rollover_notice_blocked",
+                               "retryable": retryable,
+                               "reason": "The original request is committed; its Host notice is not confirmed",
+                               "exception_type": type(error).__name__},
+                        next_action={"action": "resume", "work_item_id": wi, "request_id": request_id}
+                        if retryable else {"agent_action":
+                            "Stop; ask the Host operator to repair this notice. "
+                            "Keep the original WI/request; do not repeat execute or resume."})
+        if isinstance(error, Rejected):
+            response["error"]["cause_code"] = error.code
+        return response
+    response["session_handover_request"] = {
+        **posted, "status": "posted", "work_item_id": wi, "request_id": request_id,
+    }
+    # Keep the committed rollover_request.next in the original result, and
+    # carry its stop-writing instruction into the model-visible brief too.
+    # A notice is not an accepted transfer or permission to move the frontier.
+    response["next_action"] = {"agent_action":
+        "End this turn now and record nothing more; wait for Host handover. "
+        "Posted means notice persisted, not WI continuation."}
+    return response
+
+
+def resume_agent_request(host: NativeHost, kernel: Kernel, wi: str, request_id: str) -> Json:
+    """Repair the commit-to-notice gap for this exact original Relay source only.
+
+    The caller supplies a WI/request reference, never a source principal. The
+    readback remains the decision authority; the notice merely wakes Relay,
+    whose prepare stage independently rechecks the request and the frontier.
+    """
+    response = kernel.inspect(Query(wi, view="request", request_id=request_id), host.handle)
+    original = original_rollover(response)
+    if original is None:
+        return response
+    if ((response.get("work_item") or {}).get("id") != wi
+            or ((response.get("result") or {}).get("original_request_result") or {}).get("work_item_id") != wi):
+        raise Rejected("original_source_required", "The original request belongs to a different WI; no notice was posted")
+    tenant = host.environment.get("PULSE_PI_TENANT_ID")
+    if (host.profile.get("role") != "producer" or host.profile.get("standalone")
+            or execution(host.policy)["mode"] == "audit" or not isinstance(tenant, str) or not tenant
+            or original.get("source") != host.base.principal()):
+        raise Rejected("original_source_required", "Resume this request from its original Relay source; no notice was posted")
+    native_pid = host.native_pid
+    if native_pid is None:
+        raise Rejected("original_source_required", "The original live Relay source is required; no notice was posted")
+    try:
+        relay_parent(host.policy, host.proc, native_pid, native_accept=True)
+    except (Rejected, OSError, ValueError, KeyError, TypeError) as error:
+        raise Rejected("original_source_required", "The original live Relay source is required; no notice was posted") from error
+    ref = agent_request_ref(host.policy["namespace"], wi, request_id)
+    notice = handover_root(host.policy) / "agent-requests" / (ref + ".json")
+    if not notice.exists():
+        # An old authenticated process may still be readable after its WI moved.
+        # Do not call it retired without a transfer proof, and do not resurrect its notice.
+        current = kernel.inspect(Query(wi), host.handle)
+        if not any(cap.get("name") == "local_work" and cap.get("reason") == "current_grant"
+                   and cap.get("state") == "available" for cap in current.get("capabilities", [])):
+            raise Rejected("original_source_required", "The original source no longer holds this WI; no notice was posted")
+    return notice_result(host, wi, request_id, response)
 
 
 def relay_parent(
@@ -333,6 +419,7 @@ def run(
                 **({"agent_request": record["agent_request"]} if "agent_request" in record else {}),
             },
             source=None if human is None else SourceInput(ref, "native_human", encoded(human)),
+            submitted_via="relay_host",
         )
         original = kernel.execute(
             Command("channel." + ref, "prepare_rollover", {"summary": record["summary"]}, wi),
@@ -368,6 +455,7 @@ def run(
             native.base,
             generation=original["work_item"]["generation"],
             session_handover={"source": record["source"], "transfer_id": prepared["transfer_id"]},
+            submitted_via="relay_host",
             # A retained conversation was admitted for this one handover step only.
             **({} if isinstance(native, NativeHost) else {"allowed_intents": frozenset({"accept_transfer"})}),
         )

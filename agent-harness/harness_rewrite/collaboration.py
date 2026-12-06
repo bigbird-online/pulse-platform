@@ -28,22 +28,114 @@ def event(event_kind: str, **payload: Any) -> Json:
     return {"kind": event_kind, "payload": payload}
 
 
+HOLDER_REQUIRED = "Current responsible owner/holder is required"
+ESCALATION_HINT = (
+    "; on an active WI a scheduler run of the owner Agent may only offer kind request, "
+    "main_only true, to its own Agent alone ({actor}) with target_work_item_id this WI and "
+    "resources within it. 进行中 WI 上，定时任务分身只能给本 Agent 主身发 request 合同："
+    "main_only 写 true，接收方只写本 Agent，target_work_item_id 写本 WI，resources 不超出本 WI"
+)
+
+
 def holder(state: Json, context: HostContext) -> None:
+    """The session that may write for this WI: on a draft, which nobody holds yet,
+    any session of the owner Agent (a scheduler run included); on an active WI,
+    only the holding session."""
     if state["status"] == "draft" and context.actor == state["definition"]["owner"]:
         return
     if state["status"] == "active" and context.principal() == state["holder"]:
         return
-    raise Rejected("authority_denied", "Current responsible owner/holder is required")
+    if context.entry == UNATTENDED_ENTRY and context.actor == state["definition"]["owner"]:
+        raise Rejected("authority_denied", HOLDER_REQUIRED + ESCALATION_HINT)
+    raise Rejected("authority_denied", HOLDER_REQUIRED)
+
+
+def escalation(state: Json, data: Json, context: HostContext, wi: str) -> bool:
+    """A Relay scheduler run (host-attested `entry`, never an envelope field) of
+    the Agent that owns and holds this active WI may hand what it cannot do to
+    that Agent's main session: one main-only request whose only recipient is its
+    own Agent, targeted at this WI. Only the session holding the WI answers it
+    (`holds`) and settles it; resources are bounded by this WI as for every offer.
+    A draft has no holder: there the owner's runs keep the owner's rights (`holder`)."""
+    current = state.get("holder") or {}
+    recipients = data.get("recipients")
+    if not (
+        context.entry == UNATTENDED_ENTRY
+        and state["status"] == "active"
+        and context.actor == state["definition"]["owner"]
+        and current.get("actor") == context.actor
+        and current != context.principal()
+        and data.get("kind") == "request"
+        and data.get("main_only") is True
+        and isinstance(recipients, list)
+        and len(recipients) == 1
+    ):
+        return False
+    recipient = recipient_input(recipients[0])
+    return bool(
+        isinstance(recipient, dict)
+        and recipient.get("principal") == {"actor": context.actor}
+        and recipient.get("target_work_item_id") == wi
+    )
+
+
+def holds(state: Json, principal: Json) -> bool:
+    """`principal` is the session holding this active WI: the one session that
+    answers and settles an escalation, whoever held it when it was offered."""
+    return state["status"] == "active" and state.get("holder") == principal
+
+
+def answerable(state: Json, item: Json, principal: Json) -> bool:
+    """`principal` may answer the contract as far as sessions go: not from its
+    requesting side, and an escalation only from the holding session. Once the
+    offering WI is no longer draft or active nobody holds it, so any session of
+    the recipient off the requesting side may close an escalation."""
+    return not requesting(state, item, principal) and (
+        not item.get("escalation") or holds(state, principal)
+        or state["status"] not in OPEN
+    )
+
+
+# Offering-WI states in which every recipient decision is open.
+OPEN = frozenset({"draft", "active"})
+# On any other offering-WI state (transferring, stopped, completed, terminated,
+# ...) a recipient may only close what it owes: reject a pending contract,
+# return or complete an accepted one.
+CLOSING = {"pending": ["reject"], "accepted": ["complete", "return"]}
+CLOSING_DECISIONS = frozenset(d for actions in CLOSING.values() for d in actions)
+
+
+def closing_answer(state: Json, intent: str, data: Any) -> bool:
+    """A recipient closing what it owes on an offering WI no longer open: allowed
+    even on a closed child whose parent is not active, which accepts no execution."""
+    return (
+        intent == "respond_collaboration"
+        and state["status"] not in OPEN
+        and isinstance(data, dict)
+        # Checked as a string first: any other value keeps the paused-child
+        # guard's structured refusal.
+        and isinstance(data.get("decision"), str)
+        and data["decision"] in CLOSING_DECISIONS
+    )
+
+
+def closing_only(state: Json) -> str:
+    return (
+        f"Original WI is {state['status']}: only reject, return or complete closes "
+        "this contract now"
+    )
 
 
 def requesting(state: Json, item: Json, principal: Json) -> bool:
     """The session that offered the contract, or the same Agent's session that
     now holds the WI it was offered from, stands on the requesting side and never
-    answers that contract, even when the recipient is its own Agent."""
+    answers that contract, even when the recipient is its own Agent. A scheduler
+    run's escalation is the exception: it is offered to the holder's session."""
     offered = item["offered_by"]
     return bool(
         offered == principal
-        or offered["actor"] == principal["actor"]
+        or not item.get("escalation")
+        and offered["actor"] == principal["actor"]
         and state.get("holder") == principal
     )
 
@@ -205,10 +297,14 @@ def awaiting(state: Json, actor: str, viewer: Json | None = None) -> list[Json]:
     """Open contracts that the Agent still has to accept, reject or settle,
     main-only contracts first.
 
-    With a `viewer` session, contracts on whose requesting side it stands are
-    left out: that session cannot answer them."""
-    if state["status"] not in {"draft", "active"}:
-        return []
+    With a `viewer` session, contracts it cannot answer are left out: those on
+    whose requesting side it stands, and escalations unless it holds the WI.
+    Without one (the Agent's inbox) an escalation is listed and routed to the
+    holder through its target WI.
+
+    On an offering WI that is no longer draft or active each entry adds
+    `origin_status` and the closing `actions` still open to the recipient."""
+    closed = state["status"] not in OPEN
     owed = [
         {
             "contract_id": key,
@@ -218,12 +314,15 @@ def awaiting(state: Json, actor: str, viewer: Json | None = None) -> list[Json]:
             "main_only": main_only(item),
             **({"deadline": item["deadline"]} if "deadline" in item else {}),
             **target_of(item, actor),
+            **({"escalation": True} if item.get("escalation") else {}),
+            **({"origin_status": state["status"],
+                "actions": list(CLOSING[item["responses"][actor]["status"]])} if closed else {}),
         }
         for key, item in state.get("collaborations", {}).items()
         if not item["withdrawn"]
         and actor in item["responses"]
         and not child_transfer(state, item["kind"])
-        and (viewer is None or not requesting(state, item, viewer))
+        and (viewer is None or answerable(state, item, viewer))
         and (
             item["responses"][actor]["status"] == "pending"
             or item["responses"][actor]["status"] == "accepted"
@@ -244,12 +343,15 @@ SETTLEMENT = {
     "rejected": ["reassign", "withdraw"],
     "completed": ["adopt"],
 }
+# An escalation's holder answered it itself: it cannot be sent back to itself.
+ESCALATION_SETTLEMENT_EXCLUDED = frozenset({"resend"})
 SETTLE_ACTION = (
     "Settle the answered contract as its requester: resend or reassign with "
     "reassign_collaboration (same or new recipients); withdraw, adopt or adopt_partial "
     "with withdraw_collaboration {contract_id, reason} whose reason names what was adopted "
     "(there is no settlement or decision field). "
-    "Only the WorkItem's current holder writes either."
+    "Only the WorkItem's current holder writes either. An escalation (escalation: true) "
+    "has no resend: the holder answered it itself, so reassign names another Agent."
 )
 
 
@@ -278,7 +380,10 @@ def awaiting_settlement(state: Json, actor: str) -> list[Json]:
             continue
         else:
             status = next(s for s in ANSWERED if s in answered.values())
-            options = SETTLEMENT[status]
+            options = [
+                option for option in SETTLEMENT[status]
+                if not (item.get("escalation") and option in ESCALATION_SETTLEMENT_EXCLUDED)
+            ]
         owed.append(
             {
                 "contract_id": key,
@@ -286,6 +391,7 @@ def awaiting_settlement(state: Json, actor: str) -> list[Json]:
                 "status": status,
                 "answered_by": sorted(answered),
                 "options": options,
+                **({"escalation": True} if item.get("escalation") else {}),
             }
         )
     return owed
@@ -311,7 +417,7 @@ def recipient_input(recipient: Any) -> Any:
     return recipient
 
 
-def target(recipient: Json, principal: Json, data: Json, wi: str) -> None:
+def target(recipient: Json, principal: Json, data: Json, wi: str, escalated: bool = False) -> None:
     """The recipient's own WI on which it handles a main-only contract. Whether
     that WI exists and who holds it is read at delivery, since holders change."""
     value = recipient["target_work_item_id"]
@@ -326,7 +432,7 @@ def target(recipient: Json, principal: Json, data: Json, wi: str) -> None:
         raise Rejected(
             "invalid_input", "An exact-session recipient answers from that session; omit the target WI"
         )
-    if value == wi:
+    if value == wi and not escalated:
         raise Rejected("invalid_input", "The target WI is the recipient's own work, not this WI")
 
 
@@ -336,7 +442,9 @@ def offer(state: Json, data: Json, context: HostContext, operation: str, wi: str
     fields(data, *guide.shape("offer_collaboration"))
     if "deadline" in data:
         deadline(data["deadline"])
-    holder(state, context)
+    escalated = escalation(state, data, context, wi)
+    if not escalated:
+        holder(state, context)
     workflow.nonempty(data["purpose"])
     if (
         data["kind"] not in {"request", "delegate", "responsibility"}
@@ -406,7 +514,7 @@ def offer(state: Json, data: Json, context: HostContext, operation: str, wi: str
                 "invalid_input", "Full responsibility must include the whole scope"
             )
         if "target_work_item_id" in recipient:
-            target(recipient, principal, data, wi)
+            target(recipient, principal, data, wi, escalated)
         elif data["main_only"] is True and data["kind"] != "responsibility" and len(principal) == 1:
             # Delivery reaches a main session only through the WI it holds; the
             # one active WI the recipient holds is recorded as its target.
@@ -427,6 +535,7 @@ def offer(state: Json, data: Json, context: HostContext, operation: str, wi: str
                 required=data["required"],
                 main_only=data["main_only"],
                 **({"deadline": data["deadline"]} if "deadline" in data else {}),
+                **({"escalation": True} if escalated else {}),
                 offered_by=context.principal(),
                 generation=state["generation"],
                 source=context.source.sha256,
@@ -443,7 +552,7 @@ def decide(
         return offer(state, data, context, operation, wi)
     if intent == "reassign_collaboration":
         # The successor keeps the original main_only unless the requester restates it.
-        fields(data, {"contract_id", "recipients", "reason"}, {"main_only"})
+        fields(data, *guide.shape("reassign_collaboration"))
         old = contract(state, data["contract_id"])
         withdrawn = decide(
             state,
@@ -472,7 +581,7 @@ def decide(
             {"contract_id": operation, "previous_contract_id": data["contract_id"]},
         )
     if intent == "withdraw_collaboration":
-        fields(data, {"contract_id", "reason"})
+        fields(data, *guide.shape("withdraw_collaboration"))
         holder(state, context)
         workflow.nonempty(data["reason"])
         item = contract(state, data["contract_id"])
@@ -503,8 +612,11 @@ def decide(
     fields(data, *guide.shape("respond_collaboration"))
     workflow.nonempty(data["reason"])
     item = contract(state, data["contract_id"])
-    if state["status"] not in {"draft", "active"} or item["withdrawn"]:
+    if item["withdrawn"]:
         raise Rejected("domain_conflict", "Original collaboration is no longer open")
+    closed = state["status"] not in OPEN
+    if closed and data["decision"] == "accept":
+        raise Rejected("domain_conflict", closing_only(state))
     recipient = next((r for r in item["recipients"] if answers(item, r, context)), None)
     if recipient is None:
         raise Rejected(
@@ -513,6 +625,12 @@ def decide(
     if requesting(state, item, context.principal()):
         raise Rejected(
             "authority_denied", "The requesting session cannot answer its own contract"
+        )
+    if not answerable(state, item, context.principal()):
+        raise Rejected(
+            "authority_denied",
+            "An escalation from a scheduler run is answered only by the session holding "
+            "this WI. 定时任务分身的升级合同只由当前持有本 WI 的会话答复",
         )
     if main_only(item) and context.entry == UNATTENDED_ENTRY:
         raise Rejected(
@@ -618,7 +736,10 @@ def decide(
                 generation=state["generation"] + 1,
             )
         )
-    if decision in {"return", "complete"} and previous.get("grant_id"):
+    if decision in {"return", "complete"} and previous.get("grant_id") and not (
+        # A stopped or ended WI already deactivated every grant.
+        closed and not state["grants"][previous["grant_id"]]["active"]
+    ):
         events.append(
             event("ScopeRevoked", grant_id=previous["grant_id"], reason=data["reason"])
         )

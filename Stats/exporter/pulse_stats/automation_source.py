@@ -15,11 +15,11 @@ from datetime import datetime, timezone
 
 SCHEMA = 'pulse_stats_automation_source/v1'
 MAX_BYTES = 2 * 1024 * 1024
-STATE_FIELDS = ('lastRunAt', 'lastStatus', 'consecutiveErrors', 'definitionHash', 'activatedAt')
+STATE_FIELDS = ('lastRunAt', 'lastStatus', 'consecutiveErrors', 'definitionHash', 'activatedAt', 'onceFiredFor')
 RESULT_FIELDS = ('runId', 'definitionHash', 'startedAt', 'finishedAt', 'scheduledFor',
                  'status', 'executionStatus', 'deliveryStatus', 'artifactVerified', 'verifyStatus',
                  'skipped', 'deferred', 'reasonCode', 'schedulerPid', 'schedulerStartedAt', 'phase',
-                 'skipSummary')
+                 'skipSummary', 'captionStatus', 'trigger')
 
 
 def catalog_digest() -> str:
@@ -162,15 +162,25 @@ def read_execution_control(path: Path) -> dict:
     return data
 
 
+def _sends_template(delivery: dict) -> bool:
+    """The scheduler's own condition for sending `delivery.caption`: any JavaScript-truthy value,
+    so a whitespace-only template is still sent."""
+    value = delivery.get('caption')
+    return not (value is None or value is False or value == '' or (type(value) in (int, float) and value == 0))
+
+
 def caption_kind(delivery: dict) -> str | None:
     """Which caption a document delivery carries: `file` (captionPath) or `text` (template)."""
     if delivery.get('mode') not in ('feishu_document', 'telegram_document'):
         return None
     if isinstance(delivery.get('captionPath'), str) and delivery['captionPath'].strip():
         return 'file'
-    if isinstance(delivery.get('caption'), str) and delivery['caption'].strip():
-        return 'text'
-    return None
+    return 'text' if _sends_template(delivery) else None
+
+
+def template_caption(delivery: dict) -> bool:
+    """Whether a document delivery also sends the template caption (`delivery.caption`), with or without a captionPath."""
+    return delivery.get('mode') in ('feishu_document', 'telegram_document') and _sends_template(delivery)
 
 
 def select_state(native_state: dict) -> dict:
@@ -184,6 +194,20 @@ def select_state(native_state: dict) -> dict:
     return selected
 
 
+def run_live(run) -> bool:
+    """Whether the scheduler process that recorded this in-flight run is still the one running."""
+    if not isinstance(run, dict):
+        return False
+    try:
+        pid=run['schedulerPid']; started=run['schedulerStartedAt']
+        if type(pid) is not int or pid<=0 or type(started) not in (int,float):raise ValueError('invalid PID')
+        result=subprocess.run(['/bin/ps','-p',str(pid),'-o','lstart='],capture_output=True,text=True,timeout=2,env={**os.environ,'LC_ALL':'C'})
+        actual=datetime.strptime(result.stdout.strip(),'%a %b %d %H:%M:%S %Y').astimezone().timestamp()
+        return abs(actual-started/1000)<2
+    except (KeyError,ValueError,OSError,subprocess.SubprocessError):
+        return False
+
+
 def read_json(path: Path) -> tuple[bytes, dict]:
     with path.open('rb') as stream:
         raw = stream.read(MAX_BYTES + 1)
@@ -193,6 +217,101 @@ def read_json(path: Path) -> tuple[bytes, dict]:
     if not isinstance(data, dict):
         raise ValueError('expected object')
     return raw, data
+
+
+# Each node's four-end-sync run (CollaborateWithAI ssot/skills/ops/four-end-sync)
+# overwrites this receipt under the account's home with every shared checkout's result.
+SYNC_RECEIPT = '.local/state/four-end-sync/latest.json'
+SYNC_SCHEMA = 'four_end_sync_convergence/v1'
+SYNC_ROOT_FIELDS = ('repository', 'status', 'reason')
+SYNC_ROOTS = 16
+SYNC_REASON_LIMIT = 600
+SYNC_RUN_LIMIT = 128
+# The local changes in a refused root's way, as the script lists them: kept whole, in order,
+# within one budget for the whole receipt so the peer's report stays small.
+SYNC_PATHS = 64
+SYNC_PATHS_CHARS = 4000
+SYNC_KINDS = ('tracked', 'untracked')
+
+
+def blocked_paths(root: dict, budget: list[int]) -> dict:
+    """A root's `blocked_paths` as {path, kind} entries within `budget` [entries, characters], with
+    `blocked_paths_truncated` when the script or this budget cut it; {} when absent or malformed."""
+    value = root.get('blocked_paths')
+    if not isinstance(value, list) or not value or not all(
+            isinstance(e, dict) and isinstance(e.get('path'), str) and e['path'] and e.get('kind') in SYNC_KINDS
+            for e in value):
+        return {}
+    kept = []
+    for entry in value:
+        if budget[0] == 0 or budget[1] < len(entry['path']):
+            break
+        budget[0] -= 1
+        budget[1] -= len(entry['path'])
+        kept.append({'path': entry['path'], 'kind': entry['kind']})
+    if not kept:
+        return {}
+    cut = len(kept) < len(value) or root.get('blocked_paths_truncated') is True
+    return {'blocked_paths': kept, **({'blocked_paths_truncated': True} if cut else {})}
+
+
+def read_checkout_sync(home: Path) -> dict:
+    """This node's last shared-checkout convergence receipt: when it was written and each
+    root's repository, status and Git's own reason, with the local changes in its way where the
+    receipt lists them. Read only; never a checkout itself."""
+    try:
+        _, value = read_json(home/SYNC_RECEIPT)
+        roots = value.get('roots')
+        if value.get('schema') != SYNC_SCHEMA or not isinstance(roots, list) or len(roots) > SYNC_ROOTS:
+            raise ValueError('invalid convergence receipt')
+        if datetime.fromisoformat(value['observed_at']).tzinfo is None:
+            raise ValueError('unqualified timestamp')
+        selected, budget = [], [SYNC_PATHS, SYNC_PATHS_CHARS]
+        for root in roots:
+            if (not isinstance(root, dict) or not all(isinstance(root.get(k), str) for k in SYNC_ROOT_FIELDS[:2])
+                    or not isinstance(root.get('reason', ''), str)):
+                raise ValueError('invalid convergence root')
+            # An older script writes no blocked_paths; a malformed list is left out, never guessed from reason.
+            selected.append({**{k: root[k][:SYNC_REASON_LIMIT] for k in SYNC_ROOT_FIELDS if k in root},
+                             **blocked_paths(root, budget)})
+        # The Relay run that wrote it, from the gate's RELAY_JOB_RUN_ID; a receipt without it cannot be traced to a run.
+        run = value.get('relay_run_id')
+        return dict(status='available', observed_at=value['observed_at'], roots=selected,
+                    **({'relay_run_id': run} if isinstance(run, str) and 0 < len(run) <= SYNC_RUN_LIMIT else {}))
+    except (OSError, ValueError, KeyError, TypeError):
+        return dict(status='unavailable')
+
+
+REGISTRY = 'ssot/registry.yaml'
+
+
+def registered_workspaces(coevolution: Path) -> dict | None:
+    """Coevolution-relative workspace directory -> Agent, from the registry's `agents`.
+
+    A directory two Agents claim names neither; an unreadable registry is None, not empty.
+    """
+    try:
+        import yaml  # The shared Python environment carries PyYAML.
+    except ImportError:
+        return None
+    try:
+        with (coevolution/REGISTRY).open('rb') as stream:
+            raw = stream.read(MAX_BYTES + 1)
+        if len(raw) > MAX_BYTES:
+            raise ValueError('oversized registry')
+        agents = yaml.safe_load(raw)['agents']
+        found, shared = {}, set()
+        for name, entry in agents.items():
+            workspace = entry.get('workspace') if isinstance(entry, dict) else None
+            if (not isinstance(name, str) or not isinstance(workspace, str) or not workspace.strip('/')
+                    or workspace.startswith('/') or '..' in workspace.split('/')):
+                continue
+            workspace = workspace.rstrip('/') + '/'
+            if found.setdefault(workspace, name) != name:
+                shared.add(workspace)
+        return {w: name for w, name in found.items() if w not in shared}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError):
+        return None
 
 
 def read_site(home: Path, site: str, observed_at: str) -> dict:
@@ -213,6 +332,9 @@ def read_site(home: Path, site: str, observed_at: str) -> dict:
                 raise ValueError('source outside installed map')
         config_raw, config = read_json(paths[0])
         state_raw, state = read_json(paths[1])
+        # The node's observation is the instant its scheduler state was read: every
+        # receipt in it finished before, and readers judge the round at this cut-off.
+        report['observed_at'] = datetime.now(timezone.utc).isoformat()
         if config.get('version') != 2 or not isinstance(config.get('jobs'), list):
             raise ValueError('invalid cron config')
         if state.get('version') != 1 or not isinstance(state.get('jobs'), dict):
@@ -245,9 +367,12 @@ def read_site(home: Path, site: str, observed_at: str) -> dict:
                 continue
             if type(job.get('enabled')) is not bool:
                 raise ValueError('enabled must be explicit')
-            schedule = job.get('schedule', {})
-            if not all(isinstance(schedule.get(k), str) for k in ('expr', 'tz')):
-                raise ValueError('missing schedule')
+            # A recurring job names `expr`, a one-time job `at`, never both, each with its `tz`.
+            # A plan of another shape is that row's unknown plan (None); the node stays readable.
+            schedule = job.get('schedule')
+            kind = [k for k in ('expr', 'at') if k in schedule] if isinstance(schedule, dict) else []
+            plan = ({key: schedule[key] for key in (kind[0], 'tz')}
+                    if len(kind) == 1 and all(isinstance(schedule.get(k), str) for k in (kind[0], 'tz')) else None)
             if not isinstance(job.get('owner'), str):
                 raise ValueError('missing owner')
             native_state = state['jobs'].get(job['id'])
@@ -256,26 +381,21 @@ def read_site(home: Path, site: str, observed_at: str) -> dict:
             native_state = native_state or {}
             selected = select_state(native_state)
             current = native_state.get('currentRun')
-            live = False
             if isinstance(current,dict):
                 selected['currentRun']={k:current.get(k) for k in RESULT_FIELDS}
-                try:
-                    pid=current['schedulerPid']; started=current['schedulerStartedAt']
-                    if type(pid) is not int or pid<=0 or type(started) not in (int,float):raise ValueError('invalid PID')
-                    result=subprocess.run(['/bin/ps','-p',str(pid),'-o','lstart='],capture_output=True,text=True,timeout=2,env={**os.environ,'LC_ALL':'C'})
-                    actual=datetime.strptime(result.stdout.strip(),'%a %b %d %H:%M:%S %Y').astimezone().timestamp()
-                    live=abs(actual-started/1000)<2
-                except (KeyError,ValueError,OSError,subprocess.SubprocessError):pass
+            live = run_live(current)
             agent = job.get('agent') or {}
             report['jobs'].append(dict(id=job['id'], owner=job['owner'], enabled=job['enabled'],
                 **({'name': job['name']} if isinstance(job.get('name'), str) and job['name'].strip() else {}),
-                run_node=job.get('runNode'), schedule={key:schedule[key] for key in ('expr','tz')},
+                run_node=job.get('runNode'), schedule=plan,
                 requires_artifact=isinstance(agent.get('expectArtifact'), dict),
                 requires_verify=isinstance(agent.get('verify'), dict),
                 delivery=(job.get('delivery') or {}).get('mode'),
                 skip_allowed=bool((job.get('delivery') or {}).get('skipIfOutputIncludes')) or bool(agent.get('gate')),
                 convergent=job.get('convergent') is True,
                 **({'caption': caption} if (caption := caption_kind(job.get('delivery') or {})) else {}),
+                # Always stated, true or false: an absent field means an older reader that cannot tell.
+                template_caption=template_caption(job.get('delivery') or {}),
                 state=selected, definition_verified=bool(hashes.get(job['id']) and hashes[job['id']]==selected.get('definitionHash')), current_run_live=live,
                 **({'definition_reason': check_reason} if check_reason and job['enabled'] else {})))
         # A retired job the service map names keeps its scheduler state after its
@@ -293,6 +413,7 @@ def read_site(home: Path, site: str, observed_at: str) -> dict:
             raise ValueError('source changed during observation')
         if check_reason:
             report['definition_check'] = check_reason
+        report['checkout_sync'] = read_checkout_sync(home)
         report.update(status='available', config_digest=hashlib.sha256(config_raw).hexdigest(),
                       state_digest=hashlib.sha256(state_raw).hexdigest())
     except (OSError, ValueError, KeyError, TypeError):
@@ -342,4 +463,6 @@ def gather(home: Path) -> dict:
         local = pool.submit(read_site, home, LOCAL_SITE, observed)
         values = list(pool.map(remote, [site for site in SITES if site != LOCAL_SITE]))
         values.insert(0, local.result())
-    return dict(schema='pulse_stats_automation_sources/v1', sources=values)
+    # Who owns a path that blocks a shared checkout, from this node's registry.
+    return dict(schema='pulse_stats_automation_sources/v1', sources=values,
+                agent_workspaces=registered_workspaces(Path(SITE_SOURCES[LOCAL_SITE]['coevolution'])))

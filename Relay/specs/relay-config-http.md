@@ -1,10 +1,10 @@
 # SPEC：Relay 配置/模型/HTTP 面 — relay.json / 模型链 / 内部端点 / web 终端
 
-> version: `0.4.0`
+> version: `0.5.0`
 > status: `reverse_engineered_from_code`
 > authority: 配置 schema、模型传参链（校验层≠生效层）、HTTP 端点面的**现行实现契约**
 > owner: Pulse（wi_20260804_070 · KR2a）
-> modified: `2026-11-11`
+> modified: `2026-11-30`
 > 版本史：只看 git log
 
 **取证基础**：2026-08-09 代码普查 + spec-anchor 机器验证全绿。
@@ -174,15 +174,41 @@
   删去该副本，接收前派发失败则保留同一编号供重放；取得切换屏障时已在短屏障下等待的轮次同样写入。只存于内存
   （回执已发或本无上游记录）且写入失败的轮次记为未保管：acquire 已落盘持有但答 409 `pending_unsecured`（附 cc-status
   快照），同一三元组重发 acquire 即重写这些轮次，全部写入后才答 200，放弃则由持有者 release；cc-status 的
-  `maintenance.unsecured` 给出其数，非零时 `safeToRestart` 为 false；写入失败而留在内存状态里的副本随派发一并删去。
-  启动时在开放任何接收之前设启动续跑闸门：渠道续跑结束前只放行续跑发出的轮次，切换屏障提前释放也不放行其余轮次；
-  没有屏障的启动同样如此。闸门重开时
-  先跑渠道续跑：续跑未结束前只放行它发出的轮次（续跑提示与待续跑记录，`TurnSubmitOptions.resume`），其余轮次
-  照阻断期间的规则等待并保持持久；续跑重放的记录若正由本进程等待，不再重复派发；续跑结束后等待轮次按到达编号
-  放行，前一进程记下的轮次排在本进程后到的轮次之前。短屏障的请求、响应、`held` 含义与到期自动释放不变，
-  两者互不释放；cc-status 的 `maintenance` 另给 `capabilities`、`blocking` 与 `switch`
+  `maintenance.unsecured` 给出其数，非零时 `safeToRestart` 为 false；写入失败而只留在内存里的副本在真实运行时接收后才退出保管。
+  启动时在开放渠道接收之前建立同步登记闸门（`startupResumeByKey`）：登记结束前所有普通轮次等待；
+  每个 poolKey 登记一个完整、按阶段有序且执行时重读当前状态的恢复函数。登记结束即解除全局登记等待，
+  各 key 独立恢复，某 key 挂起或失败不阻断其它已完成恢复的 key。失败 key 保持 blocked，不能凭发送
+  调用返回、任意超时或另一个任务成功开放。定时恢复与显式 `/restart` 都重新驱动该 key 的完整恢复函数；
+  同 key 原 pending、渠道接收日志、新输入依次进入运行时，以真实接收回执为准。
+  同步登记异常记录具体渠道、bot、user 或已知 key；已知 key 的失败保持 blocked，独立用户、bot 和另一渠道继续登记。
+  路由异常尚未解析出 key 时不猜测身份；该 bot 的登记完成等待仍关闭，普通入站及旧日志保留，
+  即时控制命令继续可用。它是局部 bot 登记故障，不是已经精确阻断某个未知 key，也不会永久扣住全局登记计数。
+  未捕获的 discovery 异常不启动已收集的残缺计划，相关登记 Promise 拒绝并留下已知 key 的 blocked 状态；
+  now/deferred 两条启动路径均记录异常，不让错误逃出启动定时器。
+  `resume:true` 只有在未登记的 legacy 续跑路径可单独使用；已登记且 blocked/control 的 key 必须带同 key、
+  同 epoch 的有效恢复或控制票据才可提交。恢复函数完成即关闭该次提交权限；已经被运行时接收的轮次仍归原
+  conversation epoch，不因恢复结束或 bot reload 被取消。reload 只允许原 owner 或已停止 owner 的替换者
+  更新恢复函数，旧函数不能迟到提交或把新 key 状态改成 ready。
+  `/kill`、`/reset`、`/restart` 的控制先持久保管屏障内唯一旧副本，写失败以 `recovery_pending_unsecured`
+  拒绝控制，原 epoch 不变；管理器尚未交给 fallback 适配器的尾部也在同一同步 strict 准备步骤归还既有 pending，失败保留原 owner；成功后才废止旧 epoch 并持有该 key。只有当前控制身份能完成 ready/retry/failed：
+  ready 放行，retry 仍阻断等待完整恢复，failed 仍阻断；旧控制和旧异步完成不能开放新会话。
+  `/reset` 把归还的旧 pending（原 seq、内容和附件引用）归档到 `forcedSessionResets[].pendingTurns`，
+  不清理引用的附件。用户 `/reset`、`/kill`、`/restart` 保管已接收但未执行的队列到既有 pending；
+  归还保管不是原消息的普通发送失败，不向原输入冒报失败。内部同会话进程重启保留原内存 FIFO；
+  跨运行时 fallback 则由管理器唯一接管并重放，原适配器不得再留 pending 副本，附件跟随该唯一所有权保留。
+  恢复重放若发现同 seq 已由本进程等待，则收编原副本的恢复身份，直到它取得真实运行时回执
+  才结束 join，不重复派发或提前确认后继记录；取消不删除唯一未持久副本、不冒领上游 receipt。
+  真实短维护锁、switch 屏障与 shutdown 始终高于恢复/控制票据，不能被 `resume` 或 key gate 穿过。新协议的 hard hold 期间，控制在任何保管或元数据变更前以 `maintenance_in_progress` 拒绝，保持最后确认快照有效。
+  旧 `startupResume`/`onOpen` 仅保留未登记 legacy 调用的全局续跑合同。短屏障的请求、响应、`held` 含义
+  与到期自动释放不变，两种真实屏障互不释放。cc-status 的 `maintenance` 在配置 switch store 时给
+  `switch`；启用 switch store 或运行时保管能力时给 `capabilities`、`blocking`；`blocking` 只表示真实短锁、
+  switch 或 shutdown，不表示 key 恢复状态。
+  使用过按 key 恢复时另给 `recovery: {discovering: boolean, conversations: [{tenantId, state}]}`：
+  `discovering` 表示同步登记未结束；列表仅含未 ready 的 key，运行中 state 为 `recovering`，失败、待重试及
+  CONTROL 均显示 `blocked`；消息正文、附件与恢复票据不出现在状态中。
   `@anchor symbol createSwitchBarrierStore`
-  `@anchor symbol startupResume`
+  `@anchor symbol startupResumeByKey`
+  `@anchor symbol beginRecoveryControl`
   `@anchor symbol acquireSwitch`
   `@anchor symbol unrecordPendingTurn`
   `@anchor test Relay/tests/switch-barrier.test.ts :: "persists the hold with private permissions and a new process reads it before taking work"`
@@ -196,6 +222,54 @@
   `@anchor test Relay/tests/switch-barrier.test.ts :: "a waiting turn whose only copy cannot be written refuses the switch acquire and keeps restart unsafe until a retry writes it"`
   `@anchor test Relay/tests/switch-barrier.test.ts :: "a release before the startup resume pass has started still runs turns of the earlier process first"`
   `@anchor test Relay/tests/switch-barrier.test.ts :: "a startup without a barrier also runs pending turns before turns that arrived first in the new process"`
+  `@anchor test Relay/tests/keyed-startup-recovery.test.ts :: "registers atomically before intake and isolates a hung key from other agents"`
+  `@anchor test Relay/tests/keyed-startup-recovery.test.ts :: "blocks the affected key after partial discovery fails and leaves unrelated keys usable"`
+  `@anchor test Relay/tests/keyed-startup-recovery.test.ts :: "does not let work cancelled by a registration conflict reopen its key on late completion"`
+  `@anchor test Relay/tests/telegram-intake.test.ts :: "continues later users and bots after one user routing registration fails"`
+  `@anchor test Relay/tests/telegram-intake.test.ts :: "keeps a bot with an unknown routing failure behind registration while immediate controls still reply"`
+  `@anchor test Relay/tests/feishu-registration.test.ts :: "keeps a failed enumeration bot intake durable, serves controls, and recovers the later bot"`
+- [x] 严格轮次保管能力 `turn-custody/1` 只在维护屏障实际接入运行时的同步 freeze／strict／handover 协调后声明；
+  没有运行时接线的屏障不声明该能力。`maintenance.capabilities` 在启用此能力但没有 switch store 时也存在；
+  `blocking` 表示真实短锁、switch 或 shutdown。真实锁生效期间返回 `custody: {confirmed: boolean}`，
+  确认只属于本进程当前持有的锁；释放后不沿用旧确认，状态不泄露 token。`unsecured` 合计屏障与运行时所有
+  未确认所有权；hook 异常、异步 hook、不可读计数等未知结果至少计一项，不能以不存在运行时进程视为零。
+  首次 hold／同 token renew 先取得 token 并关闭接收，再同步冻结所有运行时 owner、严格持久保管、交接，
+  全部成功才 confirmed。准备失败仍答 HTTP 200、`ok:true` 和该 token，锁保留、`confirmed:false`、
+  `unsecured>0`；发布器可用同 token renew 重试或 release，不能把取得锁当作保管确认。
+  持锁后新的无上游持久 owner 提交在任何 writer／pending 变更之前以 `turn_custody_not_accepted` 拒绝，
+  不接收、不发回执、不创建唯一内存等待者，caller 保留原 owner 或可重建引用，避免最终确认后出现新 owner
+  或 strict 部分写入后的孤儿 pending。已有渠道日志／持久入口 owner 的新轮次继续等待真实运行时回执。
+  持锁前已归屏障的唯一副本仍按原 seq 严格重试；其写入结果未确认时，release／TTL 也不派发，
+  因为失败写入可能已部分落盘，不能再选第二个 owner；严格确认后才可派发或交完整恢复函数。
+  switch acquire／renew 也先取得或续上真实持有，再同步重试保管；未确认答 409 `pending_unsecured` 并附
+  当前 switch 与 cc-status。短锁 release／expiry 和 switch release／break 只有在所有真实锁均解除后才
+  解除运行时全局冻结；失败 owner／key 的冻结和未确认状态继续保留，由完整恢复处理，释放不等于 ready。
+  已登记 canonical 的 key 只重试原完整恢复函数；未登记的新 key 可在同一真实票据、epoch 与严格保管边界下，
+  用一次性缺省计划按原 seq 重放当前会话 pending，实际接收完毕才开放新输入。缺省计划不登记为 canonical，
+  不接替已有 canonical 的任何错误；缺少 Host canonical 的 native rollover／WI switch 仍保持 blocked。
+  缺省计划只向可证明的原 owner／publication 交回；SDK 原对象的 native ID 可原地更新，外来同 ID 实例不接旧消息。
+  原 CC 首轮真实完成后正常退出，可在原 publication 下同会话续接；未知执行头、不可读 Host 原生请求探测仍交完整 canonical。
+  shutdown 同样先关闭接收、同步严格保管，失败抛错、保持不安全及原 epoch，成功后才取消旧 epoch。
+  控制的同步 beforeCommit 在屏障唯一副本已保管后、epoch 改变前执行；异常或返回 Promise 均不得提交控制。
+  HTTP `safeToRestart` 仍要求原 busy／scheduler／SCL 条件通过，并拒绝任一 `unsecured` 或真实锁下未确认的
+  新能力；`confirmed:true` 不等于没有 busy 会话。发布器在拿锁前不要求确认，post-hold／renew／最终确认
+  必须读到本次真实持有与 `confirmed:true`、无未保管副本，force 不能绕过此项。
+  旧版本缺 `turn-custody/1` 但具备真实 `maintenance-hold/1` 时，只允许严格 legacy 全空闲路径：本次 token
+  的持有、busy／busySessions／counts.busy／counts.starting、queued、scheduler、SCL 均须可读且为零，
+  `safeToRestart:true`；旧协议未出现的 `unsecured` 等于零，显式非零拒绝。legacy 不使用 force 或 initiator 例外。
+  `@anchor symbol prepareCustody`
+  `@anchor symbol renewSwitch`
+  `@anchor test Relay/tests/maintenance-custody.test.ts :: "advertises custody only with runtime wiring, freezes before strict preparation, and retries under the same token"`
+  `@anchor test Relay/tests/maintenance-custody.test.ts :: "aggregates barrier and runtime owners and keeps a new strict-write failure unconfirmed"`
+  `@anchor test Relay/tests/maintenance-custody.test.ts :: "does not invalidate an epoch before shutdown custody succeeds and preserves its existing owner for retry"`
+  `@anchor test Relay/tests/maintenance-custody.test.ts :: "rejects new unowned arrivals after final confirmation before any writer or queue can claim them"`
+  `@anchor test Relay/tests/maintenance-custody.test.ts :: "returns a held token on failed HTTP preparation, then confirms a short renewal and a switch recovery"`
+  `@anchor test Relay/tests/turn-custody-integration.test.ts :: "restores an unregistered live key after a hold before newer input, without blocking another key"`
+  `@anchor test Relay/tests/maintenance-custody.test.ts :: "uses a transient custody plan only when a canonical plan is absent"`
+  `@anchor test Relay/tests/maintenance-custody.test.ts :: "revokes a transient custody plan when a fresh canonical registration replaces it"`
+  `@anchor test Relay/tests/turn-custody-integration.test.ts :: "restores an unregistered SDK key after native init changed its cached spawn identity"`
+  `@anchor test Relay/tests/turn-custody-integration.test.ts :: "resumes the original print publication after its head result and normal child exit during a hold"`
+  `@anchor test Relay/tests/turn-custody-integration.test.ts :: "does not hand old pending to a late same-session manager publication after barrier admission"`
 - [x] 手动运行入口 `POST /internal/jobs/run {jobId}` 复用 `checkInternalToken`，在常驻调度器上认领后答 202；
   状态码与命令行契约见 [relay-scheduler-jobs.md §4d](relay-scheduler-jobs.md#4d-手动运行)
   `@anchor symbol handleJobRun`

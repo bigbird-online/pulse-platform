@@ -100,6 +100,7 @@ ENVIRONMENT_KEYS = frozenset(
         "SCL_SESSION_REF",
         "HARNESS_REWRITE_DISPATCH",
         "HARNESS_REWRITE_ATTEMPT",
+        "HARNESS_REWRITE_VERIFIED_INPUTS",
     }
 )
 
@@ -346,7 +347,8 @@ def renamed_native(
                 )
             config_path = root / "launch-config.json"
             if title == "pi" and config_path.exists():
-                if json.loads(config_path.read_bytes()).get("runner"):
+                recorded = json.loads(config_path.read_bytes())
+                if not isinstance(recorded, dict) or recorded.get("runner"):
                     raise Rejected("authority_denied", "SDK runner cannot borrow CLI admission")
             if title == TITLE:
                 try:
@@ -366,6 +368,9 @@ def renamed_native(
                         raise ValueError("SDK original configuration differs")
                 except (ValueError, OSError, KeyError) as exc:
                     raise Rejected("authority_denied", "SDK dispatch evidence differs") from exc
+                if not inputs_unchanged(root, sdk_config, environment):
+                    # The verifier's result is bound to the inputs it was assigned.
+                    raise Rejected("authority_denied", "Verifier inputs changed during the run")
             files = list((root / "session").glob("*_" + receipt["native_session_id"] + ".jsonl"))
         elif dispatch_only:
             continue
@@ -418,6 +423,35 @@ def renamed_native(
                 raise Rejected("authority_denied", "SDK session evidence differs") from exc
         return row, files[0].resolve(strict=True)
     return None
+
+
+def inputs_unchanged(root: Path, config: Json, environment: dict[str, str]) -> bool:
+    """Whether the dispatch directory still holds the inputs the verifier was
+    assigned: the digests its launch manifest names, else (an earlier
+    program's dispatch) the ones its wrapper handed the runner. A runner
+    handed none (one installed before) has no digests to compare."""
+    from .native_compute import checksum
+    from .native_launch import VERIFIED_INPUTS_ENV
+
+    digests = config.get("inputs")
+    if digests is None and VERIFIED_INPUTS_ENV in environment:
+        try:
+            digests = json.loads(environment[VERIFIED_INPUTS_ENV])
+        except ValueError:
+            return False
+    if digests is None:
+        return True
+    if not isinstance(digests, dict):
+        return False
+    for name, expected in digests.items():
+        path = root / name
+        try:
+            if (Path(name).name != name or path.is_symlink() or not path.is_file()
+                    or checksum(path.read_bytes()) != expected):
+                return False
+        except OSError:
+            return False
+    return True
 
 
 def dispatch_runner(chain: list[Json], policy: Json, proc: Path) -> int | None:
@@ -874,7 +908,10 @@ class NativeHost:
         artifacts: tuple[ArtifactInput, ...],
         human_ref: str | None = None,
         git_source: Json | None = None,
+        profile: str | None = None,
     ) -> object:
+        """`profile` is the read-back profile of `wi`; only an exploratory start or
+        completion binds its approval to the human's latest message."""
         if self.execution["mode"] == "audit":
             raise Rejected("policy_read_only", "Installed audit policy permits observations only")
         if intent == "record_usage" and human_ref:
@@ -923,6 +960,67 @@ class NativeHost:
                     "A standing merge authority needs the human's approval in this conversation",
                 )
             self.human_input(human_ref, latest=True)
+        if intent == "record_decision":
+            # Only the human's own /wi decide, which Relay hands to the channel action with
+            # its original input reference; never an Agent's execute with a human reference.
+            if not human_ref or self.relay_command_input != human_ref:
+                raise Rejected(
+                    "authority_denied",
+                    "Stone decisions are recorded only from the human's own /wi decide message; "
+                    "ask the human to send /wi decide WI vN STONE CONCLUSION",
+                )
+            # Not bound to the latest input: the command carries its whole decision, and
+            # /stop or a later message does not withdraw it (decisions on one stone follow
+            # Relay's receipt order instead; stone_decision).
+        if intent == "launch_project":
+            # A launch follows the human's latest word, as an exploratory start does.
+            if not human_ref and self.runtime != "external":
+                # The first call returns the pulse-confirm block to show (human_code).
+                from . import launch
+
+                raise Rejected("needs_confirmation", launch.confirmation(data))
+            if not human_ref:
+                raise Rejected(
+                    "human_decision_required",
+                    "Launching a project needs the human's approval: pass their platform "
+                    "confirmation of this launch as the top-level human_input_ref",
+                )
+            raw = self.human_input(human_ref, latest=True)
+            if self.runtime != "external" and isinstance(data, dict):
+                # The human approves the launch the Agent showed by writing its code back:
+                # the reply they answered shows the whole origin and definition with this
+                # launch's confirmation code, read from the native log rather than from the
+                # submitted input (human_code). An external entry's platform confirmation
+                # covers the whole command instead.
+                from . import human_code, launch
+                from .session_sources import reply_before_latest_user
+
+                launch.shown(reply_before_latest_user(self.native_log(), self.runtime),
+                             human_code.answer_text(raw), data)
+        if (intent == "complete_lightweight" and not human_ref and profile == "exploratory"
+                and self.runtime != "external" and isinstance(data, dict)):
+            # The first call returns the pulse-confirm block of this mapping to show (human_code).
+            from . import exploratory
+
+            raise Rejected("needs_confirmation", exploratory.confirmation(str(wi), data))
+        if intent in {"start_work", "complete_lightweight"} and human_ref and profile == "exploratory":
+            # An exploratory start or acceptance follows the human's latest word, so a
+            # later message such as "not yet" withdraws it. Lightweight and standard
+            # work keep the original Host path for their human_input_ref.
+            raw = self.human_input(human_ref, latest=True)
+            if intent == "complete_lightweight" and self.runtime != "external" and isinstance(data, dict):
+                # The human accepts the mapping the Agent showed by writing its code back:
+                # the reply they answered shows the whole mapping with this completion's
+                # confirmation code, read from the native log rather than from the submitted
+                # input (human_code). An external entry's platform confirmation covers the
+                # whole command instead.
+                from . import exploratory, human_code
+                from .session_sources import reply_before_latest_user
+
+                exploratory.shown(
+                    reply_before_latest_user(self.native_log(), self.runtime),
+                    human_code.answer_text(raw), str(wi), data,
+                )
         if human_ref:
             # A WorkItem the Agent creates from the owner's discussion carries
             # that input; creation is the only human-sourced intent without a WI.
@@ -931,7 +1029,7 @@ class NativeHost:
                     "authority_denied",
                     "This native profile cannot consume a human decision",
                 )
-            if wi is None and intent not in {"create_draft", "create_lightweight"}:
+            if wi is None and intent not in {"create_draft", "create_lightweight", "launch_project"}:
                 raise Rejected(
                     "authority_denied",
                     f"{intent} without a work_item_id takes no human_input_ref; omit it"
@@ -1014,6 +1112,10 @@ class NativeHost:
             session_compute=session_compute,
             review_profile=review,
             pull_request_observation=pull_request,
+            # Only relay_channel sets these, after authenticating the installed Relay.
+            submitted_via="relay_host"
+            if self.relay_command_input is not None or self.relay_agent_switch is not None
+            else None,
             # Only explicit interval opening requires a complete-row cursor.
             # Business preparation never scans or waits for metering; a missing
             # ending observation cannot veto an otherwise authorized decision.

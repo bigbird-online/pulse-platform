@@ -87,10 +87,7 @@ final class LampRulesTests: XCTestCase {
         XCTAssertEqual(StatsFormat.compactCount(nil), "未知")
         XCTAssertEqual(StatsFormat.grouped(nil), "未知")
         XCTAssertEqual(StatsFormat.percent(nil), "未知")
-        XCTAssertEqual(StatsFormat.duration(milliseconds: nil), "未知")
         XCTAssertEqual(StatsFormat.clockUTC(nil), "未知")
-        XCTAssertNil(StatsFormat.share(nil, of: 100))
-        XCTAssertNil(StatsFormat.share(10, of: 0), "no denominator means no share")
     }
 
     func testCompactCountMatchesTheMockupWording() {
@@ -99,10 +96,5 @@ final class LampRulesTests: XCTestCase {
         XCTAssertEqual(StatsFormat.compactCount(35_000), "3.5万")
         XCTAssertEqual(StatsFormat.compactCount(60), "60")
         XCTAssertEqual(StatsFormat.compactCount(0), "0", "a measured zero is still a zero")
-    }
-
-    func testDurationIsHumanReadable() {
-        XCTAssertEqual(StatsFormat.duration(milliseconds: 102_396), "1分42秒")
-        XCTAssertEqual(StatsFormat.duration(milliseconds: 45_000), "45秒")
     }
 }

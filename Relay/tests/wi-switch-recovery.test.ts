@@ -2,7 +2,7 @@ import {describe,it,expect,vi} from 'vitest';
 import {mkdtempSync,writeFileSync,existsSync,chmodSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {switchWorkItem,settleInterruptedSwitch} from '../src/native-wi-switch.js';
+import {switchWorkItem,settleInterruptedSwitch,START_READ_MS} from '../src/native-wi-switch.js';
 import {runAgentSwitch,settleWiSwitch} from '../src/native-work-item-command.js';
 import {adoptAgentSwitchRequests,readAgentSwitchRequests} from '../src/agent-switch-request.js';
 import {acquireConversation} from '../src/conversation-acquisition.js';
@@ -19,19 +19,27 @@ const agent:AgentConfig={id:'pulse',name:'Pulse',emoji:'P',workspace:'/default',
 function core(sessionOf:(pid:number)=>string){
   const entered=new Map<string,string>();
   let readbackFailures=0;
+  /** How many readbacks made on the entered session itself fail (start card facts lost). */
+  let destReadFailures=0;
   const control=vi.fn(async(request:any):Promise<any>=>{
     const session=sessionOf(request.pid);
     if(request.phase==='leave')return {schema:'pulse.wi_switch/v1',phase:'leave',left:'wi_a',recorded:false,agent_request:true};
     if(request.phase==='readback'){
       if(readbackFailures>0){readbackFailures--;return {status:'unknown',error:{code:'native_channel_timeout'}};}
-      return {schema:'pulse.wi_switch/v1',phase:'readback',wi:'wi_b',committed:entered.has(request.ref)};
+      const by=entered.get(request.ref);
+      if(by===undefined)return {schema:'pulse.wi_switch/v1',phase:'readback',wi:'wi_b',committed:false};
+      if(by===session&&destReadFailures>0){destReadFailures--;throw new Error('native_channel_timeout');}
+      // Like cli.py: the committed readback carries the start card as the reading session sees it.
+      return {schema:'pulse.wi_switch/v1',phase:'readback',wi:'wi_b',committed:true,start_card:{title:'B 的标题',
+        latest_checkpoint:'B 停在第 2 步',local_work:by===session?'current_grant':'held_by_same_agent_in_another_session'}};
     }
     const prior=entered.get(request.ref);
     if(prior===undefined){entered.set(request.ref,session);return {status:'local_committed',work_item:{id:'wi_b'}};}
     return prior===session ? {status:'read_only',work_item:{id:'wi_b'}}
       : {status:'rejected',error:{code:'request_conflict'}};
   });
-  return {control,entered,failReadback:(n:number)=>{readbackFailures=n;}};
+  return {control,entered,failReadback:(n:number)=>{readbackFailures=n;},
+    failDestReadback:(n:number)=>{destReadFailures=n;}};
 }
 
 /** One chat; `restart()` drops every process and keeps only what was flushed to disk. */
@@ -67,6 +75,21 @@ function relay(){
 }
 
 describe('/wi switch recovery against a core that keeps its commits',()=>{
+  it('keeps an entered switch pending and fails keyed recovery when persisting its real receipt fails',async()=>{
+    const {createMaintenanceBarrier}=await import('../src/maintenance-barrier.js');
+    const r=relay();await r.run();expect(r.state().pendingWiSwitch.phase).toBe('entered');
+    const pending=structuredClone(r.state().pendingWiSwitch),flush=r.stateManager.flushStrict.getMockImplementation()!;
+    r.stateManager.flushStrict.mockImplementation(()=>{if(!r.state().pendingWiSwitch)throw new Error('disk full');flush();});
+    const barrier=createMaintenanceBarrier(),start=barrier.startupResumeByKey();
+    let recovery!:Promise<void>;
+    start(register=>{recovery=register('tg:1',ticket=>settleWiSwitch({poolKey:'tg:1',runtime:r.runtime,stateManager:r.stateManager,acquire:r.acquire,
+      reply:async()=>{},control:r.k.control as any,recovery:ticket}));});
+    await expect(recovery).rejects.toThrow('disk full');expect(r.state().pendingWiSwitch).toEqual(pending);
+    expect(barrier.status().recovery?.conversations).toContainEqual({tenantId:'tg:1',state:'blocked'});
+    r.stateManager.flushStrict.mockImplementation(flush);await barrier.retryRecovery('tg:1');
+    expect(r.state().pendingWiSwitch).toBeUndefined();
+  });
+
   it('enter committed, then Relay stopped before saving it: the restart settles on the same target session',async()=>{
     const r=relay();
     let atEnter:any;
@@ -81,6 +104,9 @@ describe('/wi switch recovery against a core that keeps its commits',()=>{
     expect(r.state().pendingWiSwitch).toMatchObject({dest:{sessionId:'sess-new-1'},origin:{sessionId:'sess-a'}});
     const settled=await r.settle();
     expect(settled).toMatchObject({settled:'entered',target:'wi_b'});
+    // Read back on the target itself: its card is written with the entered record, nothing left unread.
+    expect(r.state().pendingWiSwitch).toMatchObject({phase:'entered',start:{localWork:'current_grant'}});
+    expect(r.state().pendingWiSwitch.startUnread).toBeUndefined();
     expect(r.state().sessionId).toBe('sess-new-1');
     expect(r.state().pendingWiSwitch.phase).toBe('entered');  // Its continuation is still due.
     expect(r.state().workItemSessions.wi_b.unit.sessionId).toBe('sess-new-1');
@@ -93,6 +119,11 @@ describe('/wi switch recovery against a core that keeps its commits',()=>{
     expect(await settleWiSwitch({poolKey:'tg:1',runtime:r.runtime,stateManager:r.stateManager,acquire:r.acquire,
       reply,control:r.k.control as any})).toBe(true);
     expect(r.runtime.sendIdempotent.mock.calls.at(-1)[2]).toBe('operation_v1_wi_switch_'+'r'.repeat(64));
+    // The answer of enter was lost; the card comes from the target session's own readback.
+    const card=r.runtime.sendIdempotent.mock.calls.at(-1)[1].content;
+    expect(card).toContain('B 的标题');
+    expect(card).toContain('B 停在第 2 步');
+    expect(card).toContain('执行权：在本会话。');
     expect(r.state().pendingWiSwitch).toBeUndefined();
     r.restart();
     expect(r.state().pendingWiSwitch).toBeUndefined();
@@ -153,13 +184,78 @@ describe('/wi switch recovery against a core that keeps its commits',()=>{
     expect(r.state().sessionId).toBe('sess-a');
     expect(r.state().pendingWiSwitch.dest.sessionId).toBe('sess-new-1');
     lost=false;
+    // Read back on the source: settling records the target and marks its card unread, with no
+    // second read inside the acquisition slot.
+    const before=r.k.control.mock.calls.length;
+    expect(await r.settle()).toMatchObject({settled:'entered'});
+    expect(r.k.control.mock.calls.slice(before).map(c=>c[0].phase)).toEqual(['readback']);
+    expect(r.state().pendingWiSwitch).toMatchObject({phase:'entered',startUnread:true});
+    expect(r.state().pendingWiSwitch.start).toBeUndefined();
     const reply=vi.fn(async()=>{});
     expect(await settleWiSwitch({poolKey:'tg:1',runtime:r.runtime,stateManager:r.stateManager,acquire:r.acquire,
       reply,control:r.k.control as any})).toBe(true);
     expect(r.state().sessionId).toBe('sess-new-1');
     expect(r.live().sessionId).toBe('sess-new-1');
-    expect(reply).toHaveBeenCalledWith(expect.stringContaining('Agent 自主切换：中断的切换已按原请求读回：已切换到 wi_b'));
     expect(r.runtime.sendIdempotent.mock.calls[0][1].content).toContain('接手 wi_b');
+    // Read back first on the source, the card is read once more on the target once it stands:
+    // the source's own view (held elsewhere) never reaches it.
+    const card=r.runtime.sendIdempotent.mock.calls[0][1].content;
+    expect(card).toContain('执行权：在本会话。');
+    expect(card).toContain('B 停在第 2 步');
+    expect(card).not.toContain('held_by_same_agent_in_another_session');
+  });
+
+  it('when the target cannot read its start card, the switch still settles and the card says 未确认',async()=>{
+    const r=relay();
+    const real=r.k.control.getMockImplementation()!;
+    let lost=true;
+    r.k.control.mockImplementation(async(request:any)=>{
+      const answer=await real(request);
+      if(lost&&request.phase!=='leave')return {status:'unknown',error:{code:'native_channel_timeout'}};
+      return answer;
+    });
+    expect((await r.run()).retained).toBe(true);
+    lost=false;
+    r.k.failDestReadback(3);
+    const reply=vi.fn(async()=>{});
+    expect(await settleWiSwitch({poolKey:'tg:1',runtime:r.runtime,stateManager:r.stateManager,acquire:r.acquire,
+      reply,control:r.k.control as any})).toBe(true);
+    expect(r.state().sessionId).toBe('sess-new-1');
+    const card=r.runtime.sendIdempotent.mock.calls[0][1].content;
+    expect(card).toContain('执行权：未确认，');
+    expect(card).not.toContain('B 的标题');
+  });
+
+  it('a start card read that hangs gives up after one short wait, unretried, and the card says 未确认',async()=>{
+    const r=relay();
+    const real=r.k.control.getMockImplementation()!;
+    let lost=true,hang=false;
+    const options:any[]=[];
+    r.k.control.mockImplementation(async(request:any,option?:any)=>{
+      if(hang&&request.phase==='readback'&&request.pid===r.live()?.process.pid&&r.live()?.sessionId==='sess-new-1'){
+        options.push(option);
+        return new Promise(()=>{});  // The core never answers.
+      }
+      const answer=await real(request);
+      if(lost&&request.phase!=='leave')return {status:'unknown',error:{code:'native_channel_timeout'}};
+      return answer;
+    });
+    expect((await r.run()).retained).toBe(true);
+    lost=false;
+    expect(await r.settle()).toMatchObject({settled:'entered'});
+    hang=true;
+    vi.useFakeTimers();
+    try {
+      const reply=vi.fn(async()=>{});
+      const pass=settleWiSwitch({poolKey:'tg:1',runtime:r.runtime,stateManager:r.stateManager,acquire:r.acquire,
+        reply,control:r.k.control as any});
+      await vi.advanceTimersByTimeAsync(START_READ_MS);
+      expect(await pass).toBe(true);
+    } finally {vi.useRealTimers();}
+    expect(options).toEqual([{timeoutMs:START_READ_MS}]);
+    expect(START_READ_MS).toBeLessThanOrEqual(10_000);
+    expect(r.state().pendingWiSwitch?.startUnread).toBeUndefined();
+    expect(r.runtime.sendIdempotent.mock.calls[0][1].content).toContain('执行权：未确认，');
   });
 
   it('a turn that starts while the readback runs is never killed; the record waits for a later pass',async()=>{

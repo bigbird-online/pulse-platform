@@ -11,11 +11,19 @@
     },
     {
       "id": "claude_code",
-      "name": "Claude Code",
+      "name": "Claude Code Ultra",
       "status": "active_user_confirmed",
-      "monthly_amount_usd": null,
+      "monthly_amount_usd": "200",
+      "billing_day": 5,
+      "confirmed_on": "2026-12-05"
+    },
+    {
+      "id": "antigravity_pro",
+      "name": "Antigravity Pro",
+      "status": "active_user_confirmed",
+      "monthly_amount_usd": "20",
       "billing_day": null,
-      "confirmed_on": "2026-10-04"
+      "confirmed_on": "2026-11-29"
     }
   ]
 }

@@ -1,10 +1,19 @@
 import {readFileSync} from 'node:fs';
 import {createRouter} from './router.js';
-import {parseConversationPoolKey} from './conversation-address.js';
+import {conversationAddressChannel, conversationAddressInUse, parseConversationPoolKey} from './conversation-address.js';
 import {channelConversationAgent} from './channel-conversation.js';
 import {conversationLaunch} from './conversation-launch.js';
 import {buildPiCommand, type PiRuntimeManifest} from './pi-runtime-config.js';
-import type {PersistedState} from './types.js';
+import type {PersistedSession, PersistedState} from './types.js';
+
+/** Work this record still owes: a WI binding, an entry, rollover or switch in
+ * flight, or a turn the user is waiting on. Historical bindings owe nothing. */
+function hasUnsettledWork(session: PersistedSession): boolean {
+  return !!session.activeWorkItemRuntimeBinding || !!session.pendingWorkItemEntry
+    || !!session.pendingNativeRollover || !!session.pendingWiSwitch
+    || (session.pendingMaintenanceTurns?.length ?? 0) > 0
+    || !!session.wasBusyAtShutdown || !!session.interruptedUserMessage;
+}
 
 /** Build the same retained launch as channel intake before stopping the old
  * Relay. No child, model request, message, state update or lifecycle operation.
@@ -20,11 +29,14 @@ export function verifyRetainedPiConversations(configPath: string, statePath: str
     if (!address) throw new Error('Retained Pi conversation address is invalid');
     const configured = router.getAgents(address.userId).find(agent => agent.id === address.agentId);
     if (!configured) continue; // Retired bot configuration has no current consumer.
-    const agent = channelConversationAgent(configured, address.channelScope ?? 'tg');
+    // A `:feishu` key the Agent no longer routes is history unless it still owes work.
+    if (!conversationAddressInUse(address, configured) && !hasUnsettledWork(session)) continue;
+    // Same channel resolution as intake: a Feishu-only Agent's unscoped key is its Feishu conversation.
+    const channel = conversationAddressChannel(address, configured);
+    const agent = channelConversationAgent(configured, channel === 'feishu' ? 'feishu' : 'tg');
     const profileId = agent.conversationRuntime?.isolationProfile;
     if (!profileId || !manifest.profiles[profileId]?.workItemCoreHost) continue;
-    const config = conversationLaunch({poolKey, agent, session,
-      channel: address.channelScope === 'feishu' ? 'feishu' : 'telegram', intent: 'inbound'});
+    const config = conversationLaunch({poolKey, agent, session, channel, intent: 'inbound'});
     const spec = buildPiCommand(config, manifest, environment);
     const hasHistory = session.turnCount > 0 || !!session.activeWorkItemRuntimeBinding
       || !!session.terminalWorkItemRuntimeBinding;

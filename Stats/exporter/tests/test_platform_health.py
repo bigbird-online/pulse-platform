@@ -42,6 +42,28 @@ class PlatformHealthTests(unittest.TestCase):
         metric=self.collect(data)[0][0]
         self.assertEqual((metric['status'],len(metric['value'])),('available',5))
         self.assertIn('3 个常驻节点',metric['reason'])
+    def test_publisher_names_why_it_withheld_the_rows_and_the_app_verdict_follows(self):
+        """The published shape (no rows, source error_code) decides the App's evidence, not 'missing' for all."""
+        future=report();future['observed_at']=future['completed_at']=(NOW+timedelta(minutes=5)).isoformat()
+        future['expires_at']=(NOW+timedelta(minutes=20)).isoformat()
+        for n in future['nodes']:n['observed_at']=future['observed_at']
+        broken=report();broken['nodes']=broken['nodes'][1:]
+        cases=((json.dumps(report()),NOW+timedelta(seconds=h.MAX_AGE_SECONDS),'stale','expired'),
+               (json.dumps(future),NOW,'time_anomaly','time_anomaly'),
+               (json.dumps(broken),NOW,'incomplete','incomplete'),
+               ('{not json',NOW,'incomplete','incomplete'),
+               (None,NOW,'unavailable','missing'))
+        for raw,now,code,evidence in cases:
+            with self.subTest(code=code,raw=str(raw)[:12]):
+                (metric,),source=h.metrics(raw,now)
+                self.assertEqual((metric['status'],metric['value']),('unknown',None))
+                verdict='stale' if source['freshness']=='stale' else source['error_code']
+                self.assertEqual(verdict,code)
+                self.assertEqual(h.evidence(metric['value'],verdict,now),evidence)
+        # Expired only after publication: rows were published and their expiry decides.
+        (metric,),source=h.metrics(json.dumps(report()),NOW)
+        self.assertEqual(h.evidence(metric['value'],source['error_code'],NOW+timedelta(seconds=h.MAX_AGE_SECONDS)),'expired')
+
     def test_private_extra_fields_do_not_enter_app_cache(self):
         data=report();data['nodes'][0]['private_environment']={'secret':'not-for-app'}
         self.assertNotIn('not-for-app',json.dumps(self.collect(data)))

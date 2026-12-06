@@ -160,7 +160,8 @@ describe('native daily command extension', () => {
     const result=await tools.get('pulse_work_item').execute('call-1',
       {action:'resume',work_item_id:'wi_20261008_550'});
     expect(operation).toHaveBeenCalledTimes(1);
-    expect(result.details).toEqual({backend:'native_core',result:{status:'human_decision_required'}});
+    expect(result.details).toEqual({backend:'native_core',result:{status:'human_decision_required'},
+      call:{call_status:'ok',kernel_status:'human_decision_required',work_item_id:'wi_20261008_550'}});
     expect(result.details.queued).toBeUndefined();
     expect(result.content[0].text).toContain('Ask the human only about undecided choices');
     expect(result.content[0].text).toContain('not authorization to implement');
@@ -237,6 +238,135 @@ it('recovers an ambiguous invocation across a new tool call and a Pi process res
   expect(operation.mock.calls[1][1].envelope.request_id).toBe(original);
   await tool.execute('genuine-new-call',params,undefined,undefined,ctx);
   expect(operation.mock.calls[2][1].envelope.request_id).not.toBe(original);
+});
+
+describe('exact original rollover notice recovery',()=>{
+  const wi='wi_20261112_293',requestId='tool.original-rollover';
+  const confirmed=()=>({status:'read_only',request_id:requestId,
+    next_action:{agent_action:'End this turn now and record nothing more; wait for Host handover. Posted means notice persisted, not WI continuation.'},
+    session_handover_request:{status:'posted',ref:'a'.repeat(64),work_item_id:wi,request_id:requestId}});
+  const install=(entries:any[],operation:any,appendFailure=()=>false)=>{
+    let tool:any;
+    installPiWorkItemCore({on(){},registerTool(t:any){if(t.name==='pulse_work_item')tool=t;},
+      appendEntry(customType:string,data:any){if(!data.unresolved&&appendFailure())throw new Error('custody unavailable');
+        entries.push({type:'custom',customType,data});}},
+      {python:'/canonical/python',entrypoint:'/installed/harness.pyz'},undefined,operation);
+    return {tool,ctx:{sessionManager:{getEntries:()=>entries}}};
+  };
+  it('preserves original custody through read-only readback, then clears its identity after exact resume confirms durable post',async()=>{
+    const entries:any[]=[];
+    const operation=vi.fn().mockResolvedValueOnce({status:'unknown'})
+      .mockResolvedValueOnce({status:'read_only',result:{request_observation:{state:'committed'}},
+        next_action:{action:'resume',work_item_id:wi,request_id:requestId}}).mockResolvedValue(confirmed());
+    let {tool,ctx}=install(entries,operation);
+    await tool.execute('original',{action:'execute',work_item_id:wi,intent:'request_rollover',
+      request_id:requestId,input:{summary:'same frontier'}},undefined,undefined,ctx);
+    const original=entries[0].data;
+    ({tool,ctx}=install(entries,operation)); // Pi/runtime restart restores private original custody.
+    const readback=await tool.execute('readback',{action:'inspect',work_item_id:wi,view:'request',request_id:requestId},undefined,undefined,ctx);
+    expect(entries).toHaveLength(1);
+    const resumed=await tool.execute('resume',readback.details.result.next_action,undefined,undefined,ctx);
+    expect(resumed.content[0].text).toContain('End this turn now and record nothing more');
+    expect(resumed.content[0].text).toContain('wait for Host handover');
+    expect(resumed.content[0].text).toContain('not WI continuation');
+    expect(resumed.content[0].text).not.toContain('record_work');
+    expect(resumed.content[0].text.length).toBeLessThanOrEqual(512);
+    expect(operation.mock.calls[2][1]).toEqual({action:'resume',work_item_id:wi,request_id:requestId});
+    expect(entries[1].data).toEqual({...original,unresolved:false});
+  });
+  it.each(['unknown','rejected','absent','wrong WI'])('does not clear custody for %s resume',async outcome=>{
+    const entries:any[]=[{type:'custom',customType:'pulse.native-request/v1',data:{identity:'b'.repeat(64),request_id:requestId,unresolved:true}}];
+    const answer:any=confirmed();
+    if(outcome==='absent')delete answer.session_handover_request;
+    else if(outcome==='wrong WI')answer.session_handover_request.work_item_id='wi_other';
+    else answer.status=outcome;
+    const {tool,ctx}=install(entries,vi.fn().mockResolvedValue(answer));
+    await tool.execute('resume',{action:'resume',work_item_id:wi,request_id:requestId},undefined,undefined,ctx);
+    expect(entries).toHaveLength(1);
+  });
+  it('retains ambiguous original identities instead of clearing either by a reused request ID',async()=>{
+    const entries:any[]=['b','c'].map(x=>({type:'custom',customType:'pulse.native-request/v1',data:{identity:x.repeat(64),request_id:requestId,unresolved:true}}));
+    const {tool,ctx}=install(entries,vi.fn().mockResolvedValue(confirmed()));
+    const result=await tool.execute('resume',{action:'resume',work_item_id:wi,request_id:requestId},undefined,undefined,ctx);
+    expect(result.details.result.status).toBe('unknown');
+    expect(result.details.result.error.code).toBe('native_request_custody_ambiguous');
+    expect(entries).toHaveLength(2);
+  });
+  it('retains original custody when its clear write fails, and clears only after a later successful write',async()=>{
+    const entries:any[]=[{type:'custom',customType:'pulse.native-request/v1',data:{identity:'b'.repeat(64),request_id:requestId,unresolved:true}}];
+    let failed=true;
+    const {tool,ctx}=install(entries,vi.fn().mockResolvedValue(confirmed()),()=>failed);
+    const params={action:'resume',work_item_id:wi,request_id:requestId};
+    await expect(tool.execute('resume',params,undefined,undefined,ctx)).rejects.toThrow('custody unavailable');
+    expect(entries).toHaveLength(1);
+    failed=false;
+    await tool.execute('retry original',params,undefined,undefined,ctx);
+    expect(entries[1].data).toMatchObject({identity:'b'.repeat(64),request_id:requestId,unresolved:false});
+  });
+  it('does not clear a rollover execute merely because a post-commit Host failure returned rejected',async()=>{
+    const entries:any[]=[];
+    const {tool,ctx}=install(entries,vi.fn().mockResolvedValue({status:'rejected',error:{code:'source_unavailable'}}));
+    await tool.execute('rollover',{action:'execute',work_item_id:wi,intent:'request_rollover',request_id:requestId,input:{summary:'original'}},undefined,undefined,ctx);
+    expect(entries).toHaveLength(1);expect(entries[0].data.unresolved).toBe(true);
+  });
+  it.each(['unresolved WI','conflicting returned WI','wrong notice WI','wrong request'])('keeps implicit-WI custody for %s',async condition=>{
+    const entries:any[]=[];
+    const answer:any={...confirmed(),work_item:{id:wi},result:{original_request_result:{work_item_id:wi}}};
+    if(condition==='unresolved WI'){delete answer.work_item;delete answer.result;}
+    else if(condition==='conflicting returned WI')answer.result.original_request_result.work_item_id='wi_other';
+    else if(condition==='wrong notice WI')answer.session_handover_request.work_item_id='wi_other';
+    else answer.request_id='tool.other-request';
+    const {tool,ctx}=install(entries,vi.fn().mockResolvedValue(answer));
+    await tool.execute('rollover',{action:'execute',intent:'request_rollover',request_id:requestId,input:{summary:'original'}},undefined,undefined,ctx);
+    expect(entries).toHaveLength(1);expect(entries[0].data.unresolved).toBe(true);
+  });
+  it('keeps a permanent notice failure visible without suggesting resume or clearing custody',async()=>{
+    const entries:any[]=[];
+    const answer={status:'unknown',request_id:requestId,work_item:{id:wi},
+      error:{code:'rollover_notice_blocked',retryable:false,reason:'The original request is committed; its Host notice is not confirmed'},
+      next_action:{agent_action:'Stop; ask the Host operator to repair this notice. Keep the original WI/request; do not repeat execute or resume.'}};
+    const {tool,ctx}=install(entries,vi.fn().mockResolvedValue(answer));
+    const result=await tool.execute('rollover',{action:'execute',intent:'request_rollover',request_id:requestId,input:{summary:'original'}},undefined,undefined,ctx);
+    expect(result.details.result.next_action).toEqual(answer.next_action);
+    expect(result.content[0].text).toContain('do not repeat execute or resume');
+    expect(result.content[0].text).not.toContain('"action":"resume"');
+    expect(entries).toHaveLength(1);
+  });
+  it('uses the native resolved original WI to clear an implicit-WI execute custody exactly once',async()=>{
+    const directory=mkdtempSync(join(tmpdir(),'core-implicit-rollover-'));
+    try {
+      const fake=join(directory,'python'),record=join(directory,'envelope.json');
+      writeFileSync(fake,`#!${process.execPath}
+const fs=require('node:fs');let s='';process.stdin.on('data',c=>s+=c);process.stdin.on('end',()=>{
+const v=JSON.parse(s);fs.writeFileSync(${JSON.stringify(record)},s);
+if(v.work_item_id!==undefined)throw new Error('WI must be resolved by native fixture');
+console.log(JSON.stringify({status:'local_committed',request_id:v.request_id,work_item:{id:${JSON.stringify(wi)}},
+result:{original_request_result:{work_item_id:${JSON.stringify(wi)}}},session_handover_request:{status:'posted',ref:'a'.repeat(64),work_item_id:${JSON.stringify(wi)},request_id:v.request_id}}));});
+`,{mode:0o700});
+      const entries:any[]=[];let tool:any;
+      installPiWorkItemCore({on(){},registerTool(t:any){if(t.name==='pulse_work_item')tool=t;},
+        appendEntry(customType:string,data:any){entries.push({type:'custom',customType,data});}},
+        {python:fake,entrypoint:'/installed/harness.pyz'});
+      const result=await tool.execute('implicit',{action:'execute',intent:'request_rollover',input:{summary:'original'}},undefined,undefined,
+        {sessionManager:{getEntries:()=>entries}});
+      const sent=JSON.parse(readFileSync(record,'utf8'));
+      expect(sent.work_item_id).toBeUndefined();
+      expect(result.details.result.work_item.id).toBe(wi);
+      expect(entries).toHaveLength(2);
+      expect(entries[1].data).toEqual({...entries[0].data,unresolved:false});
+    }finally{rmSync(directory,{recursive:true,force:true});}
+  });
+  it('passes the exact resume WI and request ID through the native CLI protocol',async()=>{
+    const directory=mkdtempSync(join(tmpdir(),'core-exact-resume-'));
+    try {
+      const fake=join(directory,'python');
+      writeFileSync(fake,'#!/bin/sh\nexec node -e \'process.stdout.write(JSON.stringify({status:"read_only",argv:process.argv.slice(1)}))\' -- "$@"\n');
+      chmodSync(fake,0o755);
+      const answer=await invokeOperation({python:fake,entrypoint:'/installed/harness.pyz'},
+        {action:'resume',work_item_id:wi,request_id:requestId});
+      expect(answer.argv.slice(-5)).toEqual(['resume','--wi',wi,'--request-id',requestId]);
+    }finally{rmSync(directory,{recursive:true,force:true});}
+  });
 });
 
 
@@ -325,6 +455,18 @@ describe('brief results and on-demand pages', () => {
     // Without the checkpoint the same next_action shows the same way.
     const plain = resultText({...resumed, result:{current_observation:view}});
     expect(plain).toContain('next_action: {"intent":"record_pull_request_review"');
+  });
+
+  it('keeps both ways to continue here in the brief of a same-Agent refusal', () => {
+    // The text domain.denial returns for a WI the same Agent holds in another session.
+    const wi = 'wi_20261129_036';
+    const reason = 'pulse holds ' + wi + ' in another session; here, the human sends /wi continue '
+      + wi + ', or continue_here on ' + wi + " with the human's message as human_input_ref";
+    const brief = resultText({schema:'harness.response/v1', status:'rejected', request_id:'wi036-r1-0a1b2c3',
+      work_item:{id:wi, local_revision:12}, error:{code:'domain_conflict', reason, retryable:false}}, '', true);
+    expect(brief.length).toBeLessThanOrEqual(BRIEF_LIMIT);
+    expect(brief).toContain('/wi continue ' + wi + ', or');
+    expect(brief).toContain('continue_here on ' + wi + " with the human's message as human_input_ref");
   });
 
   it('reads the cut parts of a rejected or unknown execute from its original response', async () => {
@@ -420,17 +562,37 @@ describe('brief results and on-demand pages', () => {
     installPiWorkItemCore({on:()=>{},registerTool:(t:any)=>{ if (t.name==='pulse_work_item') tool=t; else if (t.name==='declare_session_wi') declare=t; }},
       {python:'/canonical/python',entrypoint:'/installed/harness.pyz'});
     const guide = tool.promptGuidelines.join(' ');
+    // Start reading first, then everyday operations, read-back and failures, the pointers last.
+    expect(guide.startsWith('开工判读：')).toBe(true);
+    expect(guide.indexOf('开工判读')).toBeLessThan(guide.indexOf('读结果'));
+    expect(guide.indexOf('读结果')).toBeLessThan(guide.indexOf('work-item-lifecycle'));
+    expect((tool.description+' '+guide).length).toBeLessThanOrEqual(2500);
     expect(guide).toContain('/wi continue <WI>');
-    expect(guide).toContain('retry_effect only restarts an effect read back as observed_absence');
-    expect(guide).toContain('give it a new request_id');
+    expect(guide).toContain('execute continue_here，input {reason}，顶层 human_input_ref');
+    // A child follows its parent's holder and keeps none of its former holders (children.py).
+    expect(guide).toContain('（子 WI 跟随父 WI：在父 WI 上做，仅人类明确要接续父 WI 时用那条消息');
+    expect(guide).toContain('登记目标 WI 自己的前任持有会话');
+    expect(guide).not.toContain('本 WI 的前任持有会话');
+    // Start rule by phase: next_action adopt_plan, then start_work with the adopted graph_revision (guide.py start_work).
+    expect(guide).toContain('轻量 WI start_work {}；标准 WI 先 adopt_plan（人类确认计划），再 start_work {graph_revision: 采纳版本}');
+    expect(guide).toContain('按 next_action 推进（可能是 assign_verification），仅指向 revise_work 时返工');
+    expect(guide).toContain('成功后回子 WI 核对 local_work');
+    expect(guide).not.toContain('3 次');
+    expect(guide).toContain('retry_effect 只用于读回为 observed_absence 的效果');
+    expect(guide).toContain('换新 request_id');
     expect(guide).not.toContain('immediately: true');
-    expect(guide).toContain('work-item-lifecycle');
-    expect(guide).toContain('first read its guide: action inspect, view guide, intent <name>');
+    expect(guide).not.toContain('OPERATIONS.md');
+    expect(guide).toContain('inspect view=guide intent=<名>');
     expect(tool.parameters.properties.view.enum).toContain('guide');
     expect(declare.description).toContain('一个会话只为一个 WI 谱系（一个 WI 及其子 WI）写代码、提 PR');
     expect(declare.description).toContain('谱系内的提交可登记在谱系任一 WI 上');
     expect(declare.description).toContain('并行推进多个子 WI');
+    expect(declare.description).toContain('Relay 投递的续接、PR 结果、合同等消息会点名所属 WI，照它声明。');
+    expect(declare.description).toContain('每条新的人类请求或独立任务各自声明，不跨请求沿用（只有 Claude Code 会话沿用）');
+    expect(declare.description).not.toContain('不再改声明');
     expect(declare.description).not.toContain('人类消息触发');
+    expect(declare.description).not.toContain('/new');
+    expect(guide).toContain('换会话（只在 Relay 对话里）');
   });
 });
 

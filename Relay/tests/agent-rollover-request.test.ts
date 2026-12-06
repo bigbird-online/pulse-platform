@@ -110,3 +110,41 @@ describe('Agent rollover requests left by the core',()=>{
     expect(existsSync(r.path)).toBe(true);
   });
 });
+
+
+it.each(['rollover','switch'] as const)('keeps a scoped canonical recovery blocked behind a committed busy-source %s notice until its result and handover',async(kind)=>{
+  const {EventEmitter}=await import('node:events');
+  const {createMaintenanceBarrier}=await import('../src/maintenance-barrier.js');
+  const {createConversationRuntimeManager}=await import('../src/conversation-runtime.js');
+  const {createKeyedRecoveryDispatch}=await import('../src/keyed-recovery-dispatch.js');
+  const {rolloverNativeSession}=await import('../src/native-session-rollover.js');
+  const {adoptAgentSwitchRequests,readAgentSwitchRequests}=await import('../src/agent-switch-request.js');
+  const r=rig(),key='human:pulse',events=new EventEmitter(),order:string[]=[],procs=new Map<string,any>();
+  if(kind==='switch')writeFileSync(r.path,JSON.stringify({schema:'harness.agent-switch-request/v1',ref:REF,wi:'wi_fixture',target:'wi_target',tenant:key,source_native_id:'source'}));
+  r.stateManager.updateSession=(_key,patch)=>Object.assign(r.session,patch);r.stateManager.flushStrict=()=>{};
+  let observed=false,accepted=false;
+  const barrier=createMaintenanceBarrier(),begin=barrier.startupResumeByKey(),runtime=createConversationRuntimeManager({barrier});
+  const adapter={id:'cc',
+    // Busy is a manual status flag; this immediate-send fake owns no FIFO or preparing payload.
+    prepareCustody:()=>[],custodyKeys:()=>[],releaseCustody:()=>{},
+    spawn:async(config:any)=>{const proc={tenantId:key,runtime:'cc',sessionId:config.sessionId,state:'ready',process:{pid:102}};procs.set(key,proc);return proc;},get:(key:string)=>procs.get(key),getAll:()=>[...procs.values()],getStatus:()=>[],send:async(_key:string,message:any)=>{if(String(message.content).includes('Host continuation operation')){observed=true;order.push('handover');}else order.push('new N');},kill:async(key:string)=>{procs.delete(key);},killAll:async()=>{procs.clear();},on:events.on.bind(events),dispose:()=>{},emitShutdown:()=>new Set()};runtime.register(adapter as never);
+  await adapter.spawn({sessionId:'source'});procs.get(key).state='busy';
+  const control=async(request:any)=>{if(request.stage==='accept')accepted=true;return {status:'read_only',session_handover:{ref:REF,wi:'wi_fixture',source_native_id:'source',target_session_id:'target',runtime:'cc',prepared:true,accepted,target_session_exists:observed,target_bootstrap_observed:observed}};};
+  const dispatch=createKeyedRecoveryDispatch(key=>barrier.runRecovery(key),()=>{});events.on('response',(_key,message)=>{if(message.type==='result')dispatch.start([key]);});
+  let initial!:Promise<void>;
+  try{
+    begin(register=>{initial=register(key,async ticket=>{
+      if(kind==='rollover')await adoptAgentRolloverRequests({tenant:key,dir:r.dir,stateManager:r.stateManager,runtime,start:request=>rolloverNativeSession({poolKey:key,agent:{id:'pulse',name:'Pulse',emoji:'P',workspace:'/tmp',runtime:'cc'} as never,runtime,stateManager:r.stateManager,channel:'telegram',ref:request.ref,origin:'agent',sourceNativeId:'source',recovery:ticket,control:control as never})});
+      else await adoptAgentSwitchRequests({tenant:key,dir:r.dir,stateManager:r.stateManager,runtime,start:async()=>{order.push('handover');r.session.sessionId='target';procs.get(key).sessionId='target';return {};}});
+      // index's native phase completion condition includes committed notices deferred by a busy source.
+      if(r.session.pendingNativeRollover||r.session.pendingWiSwitch||readAgentRolloverRequests(r.dir).some(request=>request.tenant===key)||readAgentSwitchRequests(r.dir).some(request=>request.tenant===key))throw new Error('native_recovery_pending');
+      order.push('channel');
+    });});
+    await expect(initial).rejects.toThrow('native_recovery_pending');expect(r.session.pendingNativeRollover).toBeUndefined();expect(existsSync(r.path)).toBe(true);
+    const newer=runtime.send(key,{type:'human',content:'new N'},{onAccepted:()=>{}});void newer.catch(()=>{});
+    await new Promise(resolve=>setImmediate(resolve));expect(order).toEqual([]);
+    procs.get(key).state='ready';events.emit('response',key,{type:'result'});
+    await vi.waitFor(()=>expect(order).toEqual(['handover','channel','new N']));await newer;
+    expect(existsSync(r.path)).toBe(false);expect(r.session.pendingNativeRollover).toBeUndefined();
+  }finally{runtime.dispose();}
+});

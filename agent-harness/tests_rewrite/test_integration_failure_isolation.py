@@ -89,7 +89,7 @@ def test_committed_but_unobservable_is_unknown_then_same_request_recovers(tmp_pa
             original(*args, **kwargs)
             armed = True
             raise Rejected("ledger_unavailable", "reply lost")
-        if args[0] == "fetch" and armed:
+        if args[0] in {"fetch", "ls-remote"} and armed:
             raise Rejected("ledger_unavailable", "offline")
         return original(*args, **kwargs)
 

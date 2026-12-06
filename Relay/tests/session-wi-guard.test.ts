@@ -44,9 +44,9 @@ describe('CC conversation with sessionWiGuard', () => {
     rmSync(home, { recursive: true, force: true });
   });
 
-  async function start(sessionWiGuard: boolean) {
-    pool = createPool({ cleanupIntervalMs: 999999, ccMode: 'print' });
-    const pending = pool.spawn({ tenantId: 'fixture', sessionId: 'cc-session', workspace: home, sessionWiGuard });
+  async function start(sessionWiGuard: boolean, sessionId = 'cc-session') {
+    pool = createPool({ cleanupIntervalMs: 999999, ccMode: 'print', wiEvidenceRoot: join(home, 'wi-evidence') });
+    const pending = pool.spawn({ tenantId: 'fixture', sessionId, workspace: home, sessionWiGuard });
     const proc = spawnMock.mock.results.at(-1)!.value as ReturnType<typeof child>;
     proc.stdout.write('{"type":"system","subtype":"init","content":"ready"}\n');
     await pending;
@@ -56,9 +56,10 @@ describe('CC conversation with sessionWiGuard', () => {
   }
   const contentOf = (line: string) => JSON.parse(line).message.content as string;
 
-  it('reminds every new request and registers the write guard', async () => {
+  it('reminds every new request of a session that never declared, and registers the write guard', async () => {
     const { proc, args, sent } = await start(true);
-    expect(JSON.parse(args[args.lastIndexOf('--settings') + 1]).hooks.PreToolUse[0].matcher).toBe(GUARD_MATCHER);
+    expect(JSON.parse(args[args.lastIndexOf('--settings') + 1]).hooks.PreToolUse.map((group: { matcher: string }) => group.matcher))
+      .toContain(GUARD_MATCHER);
     await pool!.send('fixture', { type: 'human', content: '第一件事' });
     await tick();
     expect(contentOf(sent.at(-1)!)).toBe(`第一件事\n\n${SESSION_WI_REMINDER}`);
@@ -67,6 +68,34 @@ describe('CC conversation with sessionWiGuard', () => {
     await pool!.send('fixture', { type: 'human', content: '第二件事' });
     await tick();
     expect(contentOf(sent.at(-1)!)).toBe(`第二件事\n\n${SESSION_WI_REMINDER}`);
+  });
+
+  it('stops reminding once the session has a current WI or none, also after a Relay restart', async () => {
+    const SID = '4f0c2a8e-1b2c-4d3e-8f90-123456789abc';
+    const pointer = (wi: string) => {
+      mkdirSync(join(home, 'wi-evidence', 'current', 'cc'), { recursive: true });
+      writeFileSync(join(home, 'wi-evidence', 'current', 'cc', `${SID}.json`),
+        JSON.stringify({ schema: 'pulse_wi_current/v1', runtime: 'cc', session_id: SID, wi, call_id: 'toolu_1' }));
+    };
+    let { proc, sent } = await start(true, SID);
+    const ask = async (content: string) => {
+      await pool!.send('fixture', { type: 'human', content });
+      await tick();
+      const last = contentOf(sent.at(-1)!);
+      proc.stdout.write(`{"type":"result","subtype":"success","result":"ok","session_id":"${SID}"}\n`);
+      await tick();
+      return last;
+    };
+    expect(await ask('第一件事')).toBe(`第一件事\n\n${SESSION_WI_REMINDER}`);
+    pointer('wi_20261129_941');
+    expect(await ask('第二件事')).toBe('第二件事');
+    pointer('none');
+    expect(await ask('闲聊')).toBe('闲聊');
+    // The pointer is on disk: a new Relay process resuming the session still carries the declaration.
+    await pool!.killAll();
+    pool!.dispose();
+    ({ proc, sent } = await start(true, SID));
+    expect(await ask('重启后')).toBe('重启后');
   });
 
   it('leaves agents without the setting unchanged', async () => {

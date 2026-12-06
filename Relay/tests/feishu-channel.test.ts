@@ -193,6 +193,14 @@ function makeCtx(overrides?: Partial<MessageHandlerContext>): MessageHandlerCont
   } as any;
 }
 
+/** A context whose agent's conversations run `runtime`. */
+function runtimeCtx(runtime: 'cc' | 'codex', overrides?: Partial<MessageHandlerContext>): MessageHandlerContext {
+  const agent: AgentConfig = { ...feishuAgent, runtime };
+  const user: UserConfig = { ...feishuUser, agents: [agent] };
+  return makeCtx({ agent, router: makeRouter({ resolveByFeishuAgent: vi.fn().mockReturnValue({ user, agent }),
+    getAllUsers: vi.fn().mockReturnValue([user]), getAgents: vi.fn().mockReturnValue([agent]) }), ...overrides });
+}
+
 // --- buildMarkdownCard ---
 
 describe('buildMarkdownCard', () => {
@@ -868,6 +876,128 @@ describe('handleFeishuMessage', () => {
     });
     expect(ctx.fetchReplyText).toHaveBeenCalledWith('msg-parent');
   });
+
+  async function replyCompactReachesCc(messageType: string, content: string) {
+    const ctx = runtimeCtx('cc', {
+      fetchReplyText: vi.fn().mockResolvedValue('Amanda 发来的 WI 摘要'),
+    } as Partial<MessageHandlerContext>);
+    await handleFeishuMessage(ctx, {
+      message: { message_type: messageType, message_id: `msg-compact-${messageType}`, parent_id: 'msg-parent', content },
+      sender: { sender_id: { open_id: 'ou_eric123' } },
+    });
+    const outgoing = vi.mocked(ctx.pool.send).mock.calls.at(-1)![1];
+    expect(outgoing.content).toBe('/compact 只留结论\n- PR 列表');
+    expect(ctx.fetchReplyText).not.toHaveBeenCalled();
+    expect(humanMessageProof(outgoing)?.ref).toMatch(/^[a-f0-9]{64}$/);
+  }
+  it('a text /compact sent as a reply reaches CC as the human wrote it: no quote, nothing appended, its proof bound', () => replyCompactReachesCc('text', JSON.stringify({ text: '/compact 只留结论\n- PR 列表' })));
+  it('a post /compact sent as a reply reaches CC as the human wrote it: no quote, nothing appended, its proof bound', () => replyCompactReachesCc('post', JSON.stringify({ zh_cn: { title: '', content: [[{ tag: 'text', text: '/compact 只留结论' }], [{ tag: 'text', text: '- PR 列表' }]] } })));
+
+  it('a /context reply goes without the quote and keeps its provenance reference', async () => {
+    const ctx = makeCtx({ fetchReplyText: vi.fn().mockResolvedValue('Amanda 发来的 WI 摘要') } as Partial<MessageHandlerContext>);
+    await handleFeishuMessage(ctx, {
+      message: { message_type: 'text', message_id: 'msg-context', parent_id: 'msg-parent', content: JSON.stringify({ text: '/context' }) },
+      sender: { sender_id: { open_id: 'ou_eric123' } },
+    });
+    const outgoing = vi.mocked(ctx.pool.send).mock.calls.at(-1)![1];
+    expect(outgoing.content).toMatch(/^\/context\n\n\[Host human input reference: [a-f0-9]{64}\.\]$/);
+    expect(ctx.fetchReplyText).not.toHaveBeenCalled();
+  });
+
+  it('keeps a /compact ending in text that looks like a Relay notice exactly as written', async () => {
+    const words = '/compact 留 PR\n[SCL_HOST_ADAPTER_DEGRADED: human input provenance was not saved; conversation remains available, no recovery receipt was issued.]';
+    const ctx = runtimeCtx('cc');
+    await handleFeishuMessage(ctx, {
+      message: { message_type: 'text', message_id: 'msg-compact-lookalike', content: JSON.stringify({ text: words }) },
+      sender: { sender_id: { open_id: 'ou_eric123' } },
+    });
+    expect(vi.mocked(ctx.pool.send).mock.calls.at(-1)![1].content).toBe(words);
+  });
+
+  it('a /compact whose argument holds a Minutes link reaches CC as written, the Minutes not fetched', async () => {
+    const request = vi.fn().mockResolvedValue({ code: 0, data: '[00:01:23] Alice: Hello' });
+    const ctx = runtimeCtx('cc', { larkClient: { request } as any });
+    const words = '/compact 只留 https://sample.feishu.cn/minutes/obcnaaaaaaaaaaaaaaaaaaaa 的结论';
+    await handleFeishuMessage(ctx, {
+      message: { message_type: 'text', message_id: 'msg-compact-minutes', content: JSON.stringify({ text: words }) },
+      sender: { sender_id: { open_id: 'ou_eric123' } },
+    });
+    expect(request).not.toHaveBeenCalled();
+    expect(vi.mocked(ctx.pool.send).mock.calls.at(-1)![1].content).toBe(words);
+  });
+
+  it('a rich-text /compact with an inline image reaches CC as its words only, the image not fetched', async () => {
+    const ctx = runtimeCtx('cc');
+    await handleFeishuMessage(ctx, {
+      message: { message_type: 'post', message_id: 'msg-compact-post-image', content: JSON.stringify({ zh_cn: { title: '',
+        content: [[{ tag: 'text', text: '/compact 只留结论' }], [{ tag: 'img', image_key: 'img_inline' }]] } }) },
+      sender: { sender_id: { open_id: 'ou_eric123' } },
+    });
+    expect(ctx.downloadImage).not.toHaveBeenCalled();
+    const outgoing = vi.mocked(ctx.pool.send).mock.calls.at(-1)![1];
+    expect(outgoing.content).toBe('/compact 只留结论');
+    expect(humanMessageProof(outgoing)?.ref).toMatch(/^[a-f0-9]{64}$/);
+  });
+
+  it('a /compact to Codex keeps its provenance reference: only a CC runtime takes it as its own command', async () => {
+    const ctx = runtimeCtx('codex');
+    await handleFeishuMessage(ctx, {
+      message: { message_type: 'text', message_id: 'msg-compact-codex', content: JSON.stringify({ text: '/compact' }) },
+      sender: { sender_id: { open_id: 'ou_eric123' } },
+    });
+    expect(vi.mocked(ctx.pool.send).mock.calls.at(-1)![1].content).toMatch(/^\/compact\n\n\[Host human input reference: [a-f0-9]{64}\./);
+  });
+
+  async function replayQueuedCompact(degraded: boolean) {
+    const dir = mkdtempSync(join(tmpdir(), 'feishu-compact-replay-'));
+    const statePath = join(dir, 'state.json');
+    const key = 'eric:pulse';
+    try {
+      if (degraded) {
+        // Human-input custody under a regular file cannot be written: provenance is not saved.
+        writeFileSync(join(dir, 'blocked'), '');
+        vi.stubEnv('PULSE_CORE_HUMAN_INPUTS', join(dir, 'blocked', 'human-inputs'));
+      }
+      const before = createStateManager(statePath);
+      before.load();
+      before.updateSession(key, { poolKey: key, agentId: 'pulse', sessionId: 'feishu-session', lastActivity: Date.now(), status: 'active' } as never);
+      const queued: StreamJsonMessage[] = [];
+      const poolBefore = makePool({ send: vi.fn((tenantId: string, message: StreamJsonMessage, submit?: TurnSubmitOptions) => {
+        submit?.onAccepted?.();
+        queued.push(message);
+        persistQueuedTurns(before, [{ tenantId, runtime: 'cc', queuedAt: Date.now(), seq: submit?.seq ?? nextTurnSeq(), message }], Date.now());
+        before.flush();
+        return new Promise<void>(() => {});
+      }) as never });
+      const send = (ctx: MessageHandlerContext, id: string, text: string) => handleFeishuMessage(ctx, {
+        message: { message_type: 'text', message_id: id, content: JSON.stringify({ text }) },
+        sender: { sender_id: { open_id: 'ou_eric123' } },
+      });
+      const ctxBefore = runtimeCtx('cc', { pool: poolBefore, stateManager: before });
+      await send(ctxBefore, 'om_compact', '/compact 只留结论\n- PR 列表');
+      // The same path appends its notice to an ordinary message, so the degraded case is real.
+      await send(ctxBefore, 'om_plain', '继续');
+      expect(queued).toHaveLength(2);
+      expect(String(queued[1].content).includes('SCL_HOST_ADAPTER_DEGRADED')).toBe(degraded);
+      expect(humanMessageProof(queued[0]) === undefined).toBe(degraded);
+      before.dispose();
+
+      const after = createStateManager(statePath);
+      after.load();
+      const replayed: StreamJsonMessage[] = [];
+      await replayPendingTurns(after, key, async (message, submit) => { submit?.onAccepted?.(); replayed.push(message); });
+      expect(replayed[0].content).toBe('/compact 只留结论\n- PR 列表');
+      expect(replayed).toHaveLength(2);
+      // The proof comes back with the record, verified against the Host's custody of this conversation.
+      expect(humanMessageProof(replayed[0])).toEqual(degraded ? undefined : humanMessageProof(queued[0]));
+      expect(humanMessageProof(replayed[1])).toEqual(degraded ? undefined : humanMessageProof(queued[1]));
+      after.dispose();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  it('a queued /compact is persisted, rebuilt and replayed as the human wrote it, its saved proof bound again', () => replayQueuedCompact(false));
+  it('a queued /compact whose provenance was not saved is persisted, rebuilt and replayed as the human wrote it, without a proof', () => replayQueuedCompact(true));
 
   it('post with image + text delivers both image block and text to pool', async () => {
     const ctx = makeCtx();
@@ -2855,5 +2985,42 @@ describe('Feishu collaboration delivery notice', () => {
     await sendCollabTurnNotice({ card, text });
     expect(card).not.toHaveBeenCalled();
     expect(text.mock.calls.map(call => call[0])).toEqual([headline, headline, '📨 收到一份协作合同，开始处理。']);
+  });
+});
+
+describe('Feishu intake with keyed recovery',()=>{
+  it('acknowledges intake while a failed key waits, serves another sender, and replays durable old turns before journal and live turns',async()=>{
+    const {createMaintenanceBarrier}=await import('../src/maintenance-barrier.js');
+    const {createConversationRuntimeManager}=await import('../src/conversation-runtime.js');
+    const {EventEmitter}=await import('node:events');
+    const dir=mkdtempSync(join(tmpdir(),'feishu-keyed-intake-')),state=createStateManager(join(dir,'state.json'));
+    const key='eric:pulse',other='guest:pulse',order:string[]=[],procs=new Map<string,import('../src/conversation-runtime.js').ConversationProcess>(),events=new EventEmitter();
+    const barrier=createMaintenanceBarrier(),start=barrier.startupResumeByKey(),runtime=createConversationRuntimeManager({barrier});
+    runtime.register({id:'cc',admitsTurns:true,spawn:async config=>{const proc={tenantId:config.tenantId,runtime:'cc',sessionId:config.sessionId,state:'ready',lastActivity:Date.now(),spawnedAt:Date.now(),restartCount:0,restartWindowStart:Date.now()} as import('../src/conversation-runtime.js').ConversationProcess;procs.set(config.tenantId,proc);return proc;},
+      send:async(k,message,turn)=>{order.push(`${k}:${String(message.content).split('\n')[0]}`);turn?.arrival?.accepted();},kill:async k=>{procs.delete(k);},killAll:async()=>{procs.clear();},get:k=>procs.get(k),getAll:()=>[...procs.values()],getStatus:()=>[],on:((event:string,fn:(...args:unknown[])=>void)=>events.on(event,fn)) as never,dispose:()=>{},emitShutdown:()=>new Set()});
+    for(const [k,sid] of [[key,'session-eric'],[other,'session-guest']])state.updateSession(k!,{poolKey:k!,agentId:'pulse',sessionId:sid!,runtime:'cc',status:'active',lastActivity:Date.now(),turnCount:0,maxTurns:100});
+    state.updateSession(key,{pendingMaintenanceTurns:[{seq:50,queuedAt:Date.now(),message:{type:'human',content:'old 50'}},{seq:51,queuedAt:Date.now(),message:{type:'human',content:'old 51'}}]});
+    const router=makeRouter({resolveByFeishuAgent:vi.fn((_agent,openId)=>({user:openId==='ou_guest'?{...feishuUser,userId:'guest',feishuOpenId:'ou_guest'}:feishuUser,agent:feishuAgent}))});
+    const ctx=makeCtx({pool:intakeAwareRuntime(runtime),router,stateManager:state,poolKeyToOpenId:new Map([[key,'ou_eric123'],[other,'ou_guest']])}),lanes=createChatLanes(()=>{}),journal=createChannelIntakeJournal(state,'feishu:pulse');
+    const wait=(openId:string)=>runtime.waitForRecovery(openId==='ou_guest'?other:key);
+    const event=(id:string,text:string,openId='ou_eric123')=>({message:{message_type:'text',message_id:id,create_time:String(Date.now()),content:JSON.stringify({text})},sender:{sender_id:{open_id:openId}}});
+    journal.accept('ou_eric123','om_journal',event('om_journal','journal J'));
+    replayFeishuIntake(ctx,lanes,journal,record=>wait(record.lane));
+    const receive=createFeishuIntake(ctx,lanes,journal,wait),dispatcher=new lark.EventDispatcher({}).register({'im.message.receive_v1':(data:any)=>{receive(data);}});
+    let failed=true;
+    try{
+      start(register=>{
+        register(key,async ticket=>{if(failed)throw new Error('original first phase failed');if(!runtime.get(key))await runtime.spawn({tenantId:key,runtime:'cc',workspace:'/tmp',sessionId:'session-eric',recoveryTicket:ticket});await replayPendingTurns(state,key,(message,submit)=>runtime.send(key,message,submit),ticket);});
+        register(other,async()=>{});
+      });
+      const sendEvent=async(id:string,text:string,openId?:string)=>dispatcher.invoke({schema:'2.0',header:{event_id:`ev_${id}`,event_type:'im.message.receive_v1'},event:event(id,text,openId)},{needCheck:false});
+      await sendEvent('om_live','new N');await sendEvent('om_guest','healthy B','ou_guest');
+      await vi.waitFor(()=>expect(order).toHaveLength(1));expect(order[0]).toContain('guest:pulse:healthy B');
+      expect(state.getChannelIntake!('feishu:pulse').map(r=>r.id)).toEqual(['om_journal','om_live']);
+      failed=false;await runtime.retryRecovery(key);
+      await vi.waitFor(()=>expect(order).toHaveLength(5));
+      expect(order.filter(s=>s.startsWith(`${key}:`)).map(s=>s.slice(key.length+1))).toEqual(['old 50','old 51','journal J','new N']);
+      expect(state.getSession(key)?.pendingMaintenanceTurns).toEqual([]);expect(state.getChannelIntake!('feishu:pulse')).toEqual([]);
+    }finally{journal.close();runtime.dispose();state.dispose();rmSync(dir,{recursive:true,force:true});}
   });
 });

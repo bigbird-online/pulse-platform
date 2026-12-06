@@ -1,6 +1,6 @@
 import { resolveRelayDataDir } from './config-paths.js';
 import { managedRelayPath } from './managed-paths.js';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { validate as cronValidate } from 'node-cron';
 import type { ScheduledJob } from './types.js';
@@ -54,8 +54,17 @@ export function mergeCronJobsState(jobs: ScheduledJob[], statePath: string): Sch
   }));
 }
 
-export function createJobStore(initialJobs: ScheduledJob[], configPath: string, statePath = resolveCronJobsStatePath(configPath)): JobStore {
+/**
+ * `writeRunState: false` is a store beside the resident scheduler (`relay-jobs
+ * run --local`): it reads the run state and never writes it back, so the claims
+ * the resident scheduler writes in between (`onceFiredFor`, `startedAttempt`)
+ * are never replaced by an older snapshot. The resident scheduler is the state
+ * file's only writer.
+ */
+export function createJobStore(initialJobs: ScheduledJob[], configPath: string,
+  statePath = resolveCronJobsStatePath(configPath), options: { writeRunState?: boolean } = {}): JobStore {
   const jobs: ScheduledJob[] = [...initialJobs];
+  const writesRunState = options.writeRunState ?? true;
   let persistTimer: ReturnType<typeof setTimeout> | null = null;
   let statePersistTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -72,6 +81,7 @@ export function createJobStore(initialJobs: ScheduledJob[], configPath: string, 
   }
 
   function persistRunState(): void {
+    if (!writesRunState) return;
     if (statePersistTimer) clearTimeout(statePersistTimer);
     statePersistTimer = setTimeout(() => {
       statePersistTimer = null;
@@ -79,19 +89,30 @@ export function createJobStore(initialJobs: ScheduledJob[], configPath: string, 
     }, 200);
   }
 
+  /**
+   * Writes the whole snapshot to a temporary file beside the state file and
+   * renames it into place, so a write cut short (a killed process, a full disk)
+   * leaves the previous snapshot whole: its activation floors, claims and
+   * receipts, for every job. A store that does not write run state answers
+   * false: nothing it holds is on disk.
+   */
   function persistRunStateNow(): boolean {
     if (statePersistTimer) {
       clearTimeout(statePersistTimer);
       statePersistTimer = null;
     }
+    if (!writesRunState) return false;
+    const temporary = `${statePath}.${process.pid}.tmp`;
     try {
       mkdirSync(dirname(statePath), { recursive: true });
       const state = Object.fromEntries(
         jobs.map(job => [job.id, job._state ?? { consecutiveErrors: 0 }]),
       );
-      writeFileSync(statePath, JSON.stringify({ version: 1, jobs: state }, null, 2) + '\n');
+      writeFileSync(temporary, JSON.stringify({ version: 1, jobs: state }, null, 2) + '\n');
+      renameSync(temporary, statePath);
       return true;
     } catch (err) {
+      try { rmSync(temporary, { force: true }); } catch { /* the previous snapshot stays either way */ }
       console.error({ ts: new Date().toISOString(), level: 'error', module: 'scheduler', msg: 'persistRunState failed', error: String(err) });
       return false;
     }
@@ -106,7 +127,7 @@ export function createJobStore(initialJobs: ScheduledJob[], configPath: string, 
     if (jobs.some(j => j.id === input.id)) {
       throw new Error(`Job id "${input.id}" already exists`);
     }
-    if (!cronValidate(input.schedule.expr)) {
+    if (input.schedule.expr === undefined || !cronValidate(input.schedule.expr)) {
       throw new Error(`Invalid cron expression: "${input.schedule.expr}"`);
     }
     const job: ScheduledJob = { ...input, _state: { consecutiveErrors: 0 } };

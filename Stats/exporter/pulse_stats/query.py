@@ -25,7 +25,7 @@ from pathlib import Path
 import re
 import stat
 
-from . import agy_quota, context_compactions
+from . import agy_quota, context_compactions, platform_health, quota_window
 from .cost_dashboard import (SCHEMA as COST_SCHEMA, _validate as validate_cost, expand_transport_cost_dashboard,
                              load_cost_dashboard, period_window)
 
@@ -66,8 +66,9 @@ WI_COUNT_METRICS = {
     'month': ('harness.wi.month_created', 'harness.wi.month_closed'),
 }
 QUOTA_METRICS = {
-    'codex': ('relay.codex.used_percent', 'relay.codex.resets_at'),
-    'cc': ('relay.cc.used_percent', 'relay.cc.resets_at', 'relay.cc.5h_used_percent'),
+    'codex': ('relay.codex.used_percent', 'relay.codex.resets_at', 'relay.codex.5h_used_percent',
+              'relay.codex.5h_resets_at'),
+    'cc': ('relay.cc.used_percent', 'relay.cc.resets_at', 'relay.cc.5h_used_percent', 'relay.cc.5h_resets_at'),
     'grok': ('relay.grok.used_percent', 'relay.grok.resets_at', 'relay.grok.period_start',
              'relay.grok.plan_label'),
 }
@@ -241,19 +242,63 @@ def _metric(m):
                                   'window', 'scope') if k in m}
 
 
+# Reasons about which WI the usage belongs to. The publisher lists them with the cost
+# reasons, but every event behind the amount is still priced (App: QueryMachineCost.attributionReasons).
+ATTRIBUTION_REASONS = frozenset({'attribution_unknown'})
+
+
 def amount(cost):
-    """The App's displayed amount: full when complete, else the same query's priced total."""
+    """The App's displayed amount: full when complete, else the same query's priced total.
+
+    Complete as the App judges it (QueryMachineCost.amountIsIncomplete): the full amount, or a
+    priced amount whose only reasons are attribution ones. Any other reason, a coverage gap
+    included, leaves it the priced part. A publication-level backlog is applied by the callers
+    (`collected`).
+    """
     if not isinstance(cost, dict):
         return None, False
     if cost.get('machine_cash_usd') is not None:
         return cost['machine_cash_usd'], True
     if 'priced_event_count' in cost or 'priced_machine_cash_usd' in cost:
-        return cost.get('priced_machine_cash_usd'), False
-    return cost.get('partial_machine_cash_usd'), False
+        value = cost.get('priced_machine_cash_usd')
+    else:
+        value = cost.get('partial_machine_cash_usd')
+    reasons = cost.get('reasons') or []
+    return value, value is not None and bool(reasons) and ATTRIBUTION_REASONS.issuperset(reasons)
 
 
-def _row(group, titles):
+def collected(cost):
+    """False while the publication carries a collection backlog: then every amount in it is incomplete.
+
+    Like the App's 未收齐 banner and total, this marks the whole publication: totals, rows, groups,
+    filtered totals, parent-WI family totals and per-WI PR costs. It keeps the priced amounts and
+    their own reasons.
+    """
+    return not (cost or {}).get('collection_backlog')
+
+
+def _uncollected(items):
+    """Copies of published amounts with `cost_complete`, marked incomplete; the amounts stay."""
+    return [{**i, 'cost_complete': False} if isinstance(i, dict) and 'cost_complete' in i else i for i in items]
+
+
+def _collected_view(view, complete_collection):
+    """The view as answered: under a collection backlog its parent-WI family totals and per-WI
+    PR costs are incomplete too. A copy; the publication itself is left as published."""
+    if complete_collection or view is None:
+        return view
+    view = dict(view)
+    if isinstance(view.get('work_item_families'), list):
+        view['work_item_families'] = _uncollected(view['work_item_families'])
+    outputs = view.get('pull_request_outputs')
+    if isinstance(outputs, dict) and isinstance(outputs.get('work_items'), list):
+        view['pull_request_outputs'] = {**outputs, 'work_items': _uncollected(outputs['work_items'])}
+    return view
+
+
+def _row(group, titles, complete_collection=True):
     value, complete = amount(group.get('cost'))
+    complete = complete and complete_collection
     usage = group.get('usage') or {}
     outcomes = group.get('outcomes') or {}
     key = group.get('key') or {}
@@ -442,11 +487,12 @@ def _titles(cost):
     return {item['id']: item for item in (cost or {}).get('work_items', []) if isinstance(item, dict)}
 
 
-def _summary(view):
+def _summary(view, complete_collection=True):
     if view is None:
         return None
     s = view.get('summary') or {}
     value, complete = amount(s.get('cost'))
+    complete = complete and complete_collection
     return {'amount_usd': value, 'amount_complete': complete, 'cost': s.get('cost'), 'usage': s.get('usage'),
             'from_date': view['query'].get('from_date'), 'to_date': view['query'].get('to_date'),
             'timezone': view['query'].get('timezone'), 'watermark': view.get('watermark'),
@@ -515,12 +561,14 @@ def q_cost(src, a):
         view = _view(cost, a.period, dimension)
         if view is None:
             return {'period': a.period, 'status': 'view_unavailable'}
-    rows = [_row(g, titles) for g in view.get('groups', [])]
-    only = [_row(g, titles) for g in view.get('outcome_only_groups', [])]
+    whole = collected(cost)
+    view = _collected_view(view, whole)
+    rows = [_row(g, titles, whole) for g in view.get('groups', [])]
+    only = [_row(g, titles, whole) for g in view.get('outcome_only_groups', [])]
     # WIs with merged PRs but no usage or Outcome this period: no cost, never dropped.
-    pr_only = [_row(g, titles) for g in view.get('pull_request_only_groups', [])]
+    pr_only = [_row(g, titles, whole) for g in view.get('pull_request_only_groups', [])]
     # Entries against closed weeks on keys without own usage in this window.
-    adj_only = [_row(g, titles) for g in view.get('adjustment_only_groups') or []]
+    adj_only = [_row(g, titles, whole) for g in view.get('adjustment_only_groups') or []]
     for name, value in (('agent', a.agent), ('wi', a.work_item_id), ('runtime', a.runtime)):
         if value is not None:
             rows = [r for r in rows if r['key'].get(name) == value]
@@ -542,12 +590,12 @@ def q_cost(src, a):
         result['scope'] = 'filtered'
         result['summary'] = scoped_summary(view, rows, only, adj_only)
         result['outcomes'] = scoped_outcomes(view.get('outcomes'), rows + only)
-        result['platform'] = {'scope': 'global', 'summary': _summary(view),
+        result['platform'] = {'scope': 'global', 'summary': _summary(view, whole),
                               'outcomes': view.get('outcomes'), 'stages': view.get('stages'),
                               'pull_requests': outputs}
         result['work_item_families'] = scoped_families(view, wis)
     else:
-        result.update(scope='global', summary=_summary(view), outcomes=view.get('outcomes'),
+        result.update(scope='global', summary=_summary(view, whole), outcomes=view.get('outcomes'),
                       stages=view.get('stages'), pull_requests=outputs,
                       work_item_families=scoped_families(view))
     result['family_note'] = ('A parent WI\'s family total adds its children; its own rows keep their own '
@@ -578,20 +626,21 @@ def q_wi(src, a):
     titles = _titles(cost)
     item = titles.get(a.work_item_id)
     periods = {}
+    whole = collected(cost)
     for period in PERIODS:
-        view = _view(cost, period)
+        view = _collected_view(_view(cost, period), whole)
         if view is None:
             periods[period] = None
             continue
         mine = [g for g in view.get('groups', []) if (g.get('key') or {}).get('wi') == a.work_item_id]
         only = [g for g in view.get('outcome_only_groups', [])
                 if (g.get('key') or {}).get('wi') == a.work_item_id]
-        rows = [_row(g, titles) for g in mine]
-        only_rows = [_row(g, titles) for g in only]
-        pr_rows = [_row(g, titles) for g in view.get('pull_request_only_groups', [])
+        rows = [_row(g, titles, whole) for g in mine]
+        only_rows = [_row(g, titles, whole) for g in only]
+        pr_rows = [_row(g, titles, whole) for g in view.get('pull_request_only_groups', [])
                    if (g.get('key') or {}).get('wi') == a.work_item_id]
         # Entries against closed weeks on this WI's keys without own usage in the period.
-        adj_rows = [_row(g, titles) for g in view.get('adjustment_only_groups') or []
+        adj_rows = [_row(g, titles, whole) for g in view.get('adjustment_only_groups') or []
                     if (g.get('key') or {}).get('wi') == a.work_item_id]
         total = aggregate(rows, 'wi', only_rows, pr_rows, adj_rows)
         items = [o for o in (view.get('outcomes') or {}).get('items', []) if o.get('wi') == a.work_item_id]
@@ -655,39 +704,123 @@ def q_compactions(src, a):
 
 
 def _agy_quota_now(metric, now):
-    """The agy reading as of the query time, not of the snapshot.
+    """The agy reading as of the query time, under the App's rule.
 
-    A snapshot outlives a 5-hour bucket and the reading's own hour: buckets
-    that have reset are dropped, and a reading past ``MAX_AGE_SECONDS`` or
-    with no current bucket is unknown, as the snapshot itself would show it.
+    The reading as a whole first: a missing, invalid or future read time is
+    unknown with that reason, one past ``MAX_AGE_SECONDS`` is stale. Then each
+    bucket: rows that reset (or reset beyond the horizon) are dropped, and no
+    current bucket is unknown with ``agy_quota.withheld_reason``.
     """
-    if not metric or metric.get('status') != 'available' or not isinstance(metric.get('value'), list):
+    if not metric:
         return metric
-    try:
-        observed = agy_quota.observed_at(metric)
-    except agy_quota.QuotaError:
-        observed = None
-    if observed is None or (now - observed).total_seconds() >= agy_quota.MAX_AGE_SECONDS:
-        return {**metric, 'value': None, 'status': 'unknown', 'reason': 'quota_reading_stale', 'observed_at': None}
-    rows = [row for row in metric['value'] if isinstance(row, dict) and type(row.get('resets_at')) is int
-            and row['resets_at'] > now.timestamp()]
-    if not rows:
-        return {**metric, 'value': None, 'status': 'unknown', 'reason': 'quota_window_elapsed'}
-    return {**metric, 'value': rows}
+    if metric.get('status') != 'available':
+        state, reason = quota_window.judge(now, value=None, status=metric.get('status'), reason=metric.get('reason'))
+        return {**metric, 'state': state, 'reason': reason}
+    if not isinstance(metric.get('value'), list):
+        # "Available" without bucket rows is a broken reading, not a figure to pass on.
+        return {**metric, 'value': None, 'status': 'unknown', 'state': quota_window.UNKNOWN,
+                'reason': 'invalid_quota_window', 'observed_at': None}
+    state, reason = quota_window.judge(now, value=0, observed_at=metric.get('observed_at'),
+                                       max_age_seconds=agy_quota.MAX_AGE_SECONDS, scale='fraction')
+    if state != quota_window.CURRENT:
+        return {**metric, 'value': None, 'status': 'unknown', 'state': state, 'reason': reason, 'observed_at': None}
+    rows = agy_quota.current_rows(metric['value'], now)
+    if not any('remaining_fraction' in row for row in rows):
+        # Elapsed only when some bucket's reset truly passed; otherwise the buckets' own reason.
+        return {**metric, 'value': None, 'status': 'unknown', 'state': quota_window.UNKNOWN, 'observed_at': None,
+                'reason': agy_quota.withheld_reason(metric['value'], now)}
+    # Every known group stays: one whose weekly window has no current reading is a ``withheld`` row.
+    return {**metric, 'value': agy_quota.published_rows(metric['value'], now), 'state': quota_window.CURRENT}
+
+
+# Judged windows per subscription: (value key, reset key, period start key, window length).
+QUOTA_WINDOWS = {
+    'codex': (('used_percent', 'resets_at', None, quota_window.WEEK_SECONDS),
+              ('5h_used_percent', '5h_resets_at', None, quota_window.FIVE_HOUR_SECONDS)),
+    'cc': (('used_percent', 'resets_at', None, quota_window.WEEK_SECONDS),
+           ('5h_used_percent', '5h_resets_at', None, quota_window.FIVE_HOUR_SECONDS)),
+    'grok': (('used_percent', 'resets_at', 'period_start', quota_window.WEEK_SECONDS),),
+}
+# A Grok account with no personal weekly quota has no such window.
+GROK_NOT_APPLICABLE = frozenset({'pooled_enterprise_allowance', 'no_personal_allowance'})
+
+
+def _judge_section(name, section, now):
+    """Each window as of the query time under ``quota_window.judge``, the App's rule.
+
+    A snapshot outlives its windows: a reading past its reset, read before its
+    window opened, timed in the future or older than its window without a
+    reset is unknown here exactly as the App shows it. ``state`` names the
+    verdict; a figure that is not current carries no value.
+    """
+    for used, resets, start, window in QUOTA_WINDOWS[name]:
+        metric = section.get(used) or {}
+        applicable = not (name == 'grok' and metric.get('reason') in GROK_NOT_APPLICABLE)
+        state, reason = quota_window.judge(
+            now, value=metric.get('value'), status=metric.get('status', 'unknown'), reason=metric.get('reason'),
+            observed_at=metric.get('observed_at'), resets_at=(section.get(resets) or {}).get('value'),
+            period_start=(section.get(start) or {}).get('value') if start else None,
+            window_seconds=window, applicable=applicable)
+        section[used] = {**metric, 'id': metric.get('id'), 'state': state, 'reason': reason or metric.get('reason')}
+        if state != quota_window.CURRENT:
+            status = 'not_applicable' if state == quota_window.NOT_APPLICABLE else 'unknown'
+            for key in (used, resets, start):
+                if key and section.get(key) is not None:
+                    section[key] = {**section[key], 'value': None, 'status': status, 'reason': reason}
+            section[used]['state'] = state
+    return section
+
+
+def _failed_section(keys):
+    """One subscription whose reading could not be judged: unknown, never a crash of the others."""
+    return {key: {'value': None, 'status': 'unknown', 'state': quota_window.UNKNOWN, 'reason': 'quota_query_failed'}
+            for key in keys}
+
+
+def _quota_sections(metrics, now):
+    result = {}
+    for name, ids in QUOTA_METRICS.items():
+        keys = [mid.rsplit('.', 1)[-1] for mid in ids]
+        try:
+            result[name] = _judge_section(name, {key: _metric(metrics.get(mid)) for key, mid in zip(keys, ids)}, now)
+        except Exception:  # noqa: BLE001 - a malformed subscription degrades only itself
+            result[name] = _failed_section(keys)
+    return result
 
 
 def q_quotas(src, a):
     snap, cost = src.app(), src.cost()
     metrics = metric_map(snap)
-    result = {name: {mid.rsplit('.', 1)[-1]: _metric(metrics.get(mid)) for mid in ids}
-              for name, ids in QUOTA_METRICS.items()}
+    result = _quota_sections(metrics, src.now)
     # agy: one row per current bucket (group, window, remaining_fraction, resets_at).
-    result['agy'] = {'quota': _agy_quota_now(_metric(metrics.get('relay.agy.quota')), src.now)}
+    try:
+        result['agy'] = {'quota': _agy_quota_now(_metric(metrics.get('relay.agy.quota')), src.now)}
+    except Exception:  # noqa: BLE001 - a malformed Antigravity reading degrades only itself
+        result['agy'] = _failed_section(['quota'])
     if snap is None:
         result = {name: None for name in (*QUOTA_METRICS, 'agy')}
     result['subscriptions'] = (cost or {}).get('subscriptions')
     result['openrouter'] = (cost or {}).get('openrouter')
     return result
+
+
+def _oikos_verdict(snap):
+    """The publisher's verdict on the Oikos report: its source error code, or stale from the capability."""
+    sources = ((snap.get('provenance') or {}).get('sources') or []) if isinstance(snap.get('provenance'), dict) else []
+    source = next((s for s in sources if isinstance(s, dict) and s.get('id') == 'oikos-platform-health'), None)
+    if source is not None:
+        return 'stale' if source.get('freshness') == 'stale' else source.get('error_code')
+    capability = next((c for c in snap.get('capabilities', []) if isinstance(c, dict)
+                       and c.get('id') == platform_health.CAPABILITY_ID and isinstance(c.get('freshness'), dict)), None)
+    return 'stale' if capability and capability['freshness'].get('state') == 'stale' else None
+
+
+def _oikos_evidence(snap, metrics, now):
+    freshness = _oikos_verdict(snap)
+    try:
+        return platform_health.evidence((metrics.get(platform_health.METRIC_ID) or {}).get('value'), freshness, now)
+    except Exception:  # noqa: BLE001 - a malformed report degrades only this field
+        return 'incomplete'
 
 
 def q_health(src, a):
@@ -701,6 +834,8 @@ def q_health(src, a):
             'capabilities': [{k: c.get(k) for k in ('id', 'health', 'implementation_status', 'freshness', 'reason')}
                              for c in snap.get('capabilities', [])],
             'incidents': snap.get('incidents'), 'oikos_nodes': _metric(metrics.get('oikos.platform.nodes')),
+            # The App's resource verdict at query time (current / expired / time_anomaly / incomplete / missing).
+            'oikos_evidence': _oikos_evidence(snap, metrics, src.now),
             'relay_runtime': {mid: _metric(metrics.get(mid)) for mid in RUNTIME_METRICS},
             'provenance_sources': (snap.get('provenance') or {}).get('sources')}
 
@@ -779,7 +914,7 @@ def q_overview(src, a):
     snap, cost = src.app(), src.cost()
     metrics = metric_map(snap)
     created, closed = WI_COUNT_METRICS[a.period]
-    summary = _summary(_view(cost, a.period))
+    summary = _summary(_view(cost, a.period), collected(cost))
     return {'period': a.period,
             'platform_runtime': (snap or {}).get('overall', {}).get('runtime_health') if snap else None,
             'wi_created': _metric(metrics.get(created)), 'wi_closed': _metric(metrics.get(closed)),
@@ -788,7 +923,8 @@ def q_overview(src, a):
             'total_cost_complete': summary['amount_complete'] if summary else None,
             'active_agents': summary['active_agents'] if summary else None,
             'alert_tiers': (snap or {}).get('alert_tiers'),
-            'quota_used_percent': {name: (metrics.get(ids[0]) or {}).get('value') for name, ids in QUOTA_METRICS.items()}}
+            'quota_used_percent': {name: (section.get('used_percent') or {}).get('value')
+                                   for name, section in _quota_sections(metrics, src.now).items()}}
 
 
 HANDLERS = {'overview': q_overview, 'cost': q_cost, 'wi': q_wi, 'quotas': q_quotas, 'health': q_health,

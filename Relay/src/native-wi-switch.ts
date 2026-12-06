@@ -1,12 +1,12 @@
 import {randomUUID} from 'node:crypto';
 import type {StateManager, WorkItemSession, SessionIdentityUnit, PersistedSession} from './types.js';
 import type {CommandRuntime} from './commands.js';
-import type {NativeChannelResult} from './native-work-item-command.js';
+import {workItemFacts,type NativeChannelResult,type StartFacts} from './native-work-item-command.js';
 import {replaceConversation} from './conversation-acquisition.js';
 import {nativeCommandSource,type NativeSourceCandidate} from './session-identity.js';
 
-type Control = (request:{ref:string;pid?:number;native_id?:string;tenant?:string;phase:'leave'|'enter'|'readback'}) =>
-  Promise<NativeChannelResult & {left?:string|null}>;
+type Control = (request:{ref:string;pid?:number;native_id?:string;tenant?:string;phase:'leave'|'enter'|'readback'},
+  options?:{timeoutMs?:number}) => Promise<NativeChannelResult & {left?:string|null}>;
 type Live = NonNullable<ReturnType<CommandRuntime['get']>>;
 
 /** Every field that identifies a native session to acquisition and usage binding, with its /think level. */
@@ -159,9 +159,12 @@ async function switchLocked(options:Parameters<typeof switchWorkItem>[0]):Promis
     }
     if(entered!.error&&entered!.status==='unknown'){
       // Ask the kernel whether the original enter request committed, as the same target session.
-      const committed=await readBack(options.control,{ref,...nativeSource(started,poolKey),phase:'readback'});
+      // Read as the target session itself, so its start card names this session's own grant.
+      const back=await readBack(options.control,{ref,...nativeSource(started,poolKey),phase:'readback'});
+      const committed=back?.committed;
       if(committed===false)return restore('enter_not_committed：'+entered!.error.code);
-      if(committed===true)entered={status:'local_committed',work_item:{id:target}};
+      if(committed===true)entered={status:'local_committed',work_item:{id:target},
+        ...(back?.start_card?{start_card:back.start_card}:{})};
       else
         // Never start business in a session whose authority is unconfirmed: return to the
         // original session and keep the record; the handover pass reads it back until it settles.
@@ -171,12 +174,16 @@ async function switchLocked(options:Parameters<typeof switchWorkItem>[0]):Promis
     }
     if(entered!.error)return restore(entered!.error.code ?? 'enter_failed');
     // Committed: from here the switch stands; bookkeeping failures are reported only.
+    const enteredAnswer=entered!;
     let note='';
     try {
       const entered=unitOf(stateManager.getSession(poolKey),started);
       sessions[target]={unit:entered,at:new Date().toISOString()};
       // Settled on the target; the record stays until its continuation is admitted (deliverSwitchContinuation).
-      stateManager.updateSession(poolKey,{workItemSessions:sessions,pendingWiSwitch:{...pending,dest:entered,phase:'entered'}});
+      const facts=workItemFacts(enteredAnswer);
+      const start={...facts,...(enteredAnswer.work_item?.business_progress==='draft'?{draft:true as const}:{})};
+      stateManager.updateSession(poolKey,{workItemSessions:sessions,pendingWiSwitch:{...pending,dest:entered,phase:'entered',
+        ...(Object.keys(start).some(key=>start[key as keyof typeof start]!==undefined)?{start}:{})}});
       stateManager.flushStrict();
     } catch(error) {
       note='\n本地会话对照表写入失败（'+(error instanceof Error ? error.message : 'unknown')+'），切换本身已生效。';
@@ -191,17 +198,62 @@ async function switchLocked(options:Parameters<typeof switchWorkItem>[0]):Promis
 /** `phase` absent: the session may be replaced and enter is not settled. `entered`: the conversation
  * stands on `dest` with the target's authority; the continuation is not yet admitted. */
 export type PendingWiSwitch = {ref:string;target:string;origin:SessionIdentityUnit;dest:SessionIdentityUnit;
-  resumed:boolean;left?:string;agent?:true;at:string;phase?:'entered'};
+  resumed:boolean;left?:string;agent?:true;at:string;phase?:'entered';
+  /** The start facts the entering session read (`start_card` of its enter answer or of its own
+   * readback); absent when that read failed, and the continuation then says 未确认. */
+  start?:StartFacts&{draft?:true};
+  /** Settled by a readback made on another session: the entered session has not read its start card yet. */
+  startUnread?:true};
 
-/** true or false once the kernel answers whether enter committed; undefined while unknown. */
-async function readBack(control:Control,request:Parameters<Control>[0]):Promise<boolean|undefined>{
+/** The one read of an optional start card after settling: short, never retried, outside the slot. */
+export const START_READ_MS=10_000;
+
+/**
+ * Before a continuation goes out, the entered session reads its own start card once when the
+ * settling readback was made elsewhere (`startUnread`). It holds no acquisition slot and waits at
+ * most START_READ_MS; a timeout, an error or no card leaves `start` absent, so the card says 未确认.
+ */
+export async function readStartCard(options:{poolKey:string;runtime:CommandRuntime;stateManager:StateManager;
+  control:Control}):Promise<void>{
+  const {poolKey,runtime,stateManager}=options;
+  const pending=stateManager.getSession(poolKey)?.pendingWiSwitch;
+  const live=runtime.get(poolKey);
+  if(pending?.phase!=='entered'||!pending.startUnread||!live||live.sessionId!==pending.dest.sessionId)return;
+  let timer:ReturnType<typeof setTimeout>|undefined;
+  const answer=await Promise.race([
+    options.control({ref:pending.ref,...nativeSource(live,poolKey),phase:'readback'},{timeoutMs:START_READ_MS})
+      .catch(()=>undefined),
+    new Promise<undefined>(resolve=>{timer=setTimeout(()=>resolve(undefined),START_READ_MS);}),
+  ]).finally(()=>clearTimeout(timer));
+  const start=!answer?.error&&answer?.committed===true ? startOf(answer.start_card) : undefined;
+  try {
+    const record=stateManager.getSession(poolKey)?.pendingWiSwitch;
+    if(record?.ref!==pending.ref||record.at!==pending.at||record.phase!=='entered')return;
+    const {startUnread:_read,...rest}=record;
+    stateManager.updateSession(poolKey,{pendingWiSwitch:{...rest,...(start?{start}:{})}});
+    stateManager.flushStrict();
+  } catch {/* The switch stands; its continuation then says 未确认. */}
+}
+
+type ReadBack={committed:boolean;start_card?:NativeChannelResult['start_card']};
+
+/** Whether enter committed, with the start card as the reading session sees the target;
+ * undefined while unknown. */
+async function readBack(control:Control,request:Parameters<Control>[0]):Promise<ReadBack|undefined>{
   for(let attempt=0;attempt<ENTER_READBACKS;attempt++){
     try {
       const answer=await control(request);
-      if(!answer.error&&typeof answer.committed==='boolean')return answer.committed;
+      if(!answer.error&&typeof answer.committed==='boolean')
+        return {committed:answer.committed,...(answer.committed&&answer.start_card?{start_card:answer.start_card}:{})};
     } catch {/* read again */}
   }
   return undefined;
+}
+
+function startOf(card:NativeChannelResult['start_card']):StartFacts|undefined {
+  if(!card)return undefined;
+  const facts=workItemFacts({start_card:card});
+  return Object.values(facts).some(value=>value!==undefined) ? facts : undefined;
 }
 
 export type SettleOutcome = SwitchOutcome & {settled:'entered'|'returned'|'abandoned'; agent?:true; ref:string};
@@ -277,8 +329,10 @@ export async function settleInterruptedSwitch(options:{poolKey:string;runtime:Co
       if(!live)return undefined;
     }
     const identity=nativeIdentity(live),boundary=options.boundary?.();
-    const committed=await readBack(options.control,{ref:pending.ref,...nativeSource(live,poolKey),phase:'readback'});
-    if(committed===undefined)return undefined;
+    const back=await readBack(options.control,{ref:pending.ref,...nativeSource(live,poolKey),phase:'readback'});
+    if(back===undefined)return undefined;
+    const committed=back.committed;
+    const readOnDest=live.sessionId===pending.dest.sessionId;
     const unit=committed?pending.dest:pending.origin;
     return await replaceConversation(runtime as any,poolKey,async():Promise<SettleOutcome|undefined>=>{
       const saved=stateManager.getSession(poolKey);
@@ -290,7 +344,11 @@ export async function settleInterruptedSwitch(options:{poolKey:string;runtime:Co
         return undefined; // A new turn or input arrived during the readback: keep it all for a later pass.
       const sessions={...(saved?.workItemSessions ?? {})};
       if(committed)sessions[pending.target]={unit:pending.dest,at:new Date().toISOString()};
-      const patch:any={workItemSessions:sessions,pendingWiSwitch:committed?{...pending,phase:'entered'}:undefined};
+      // The start card is the entering session's own read: a readback made on dest gives it with
+      // the entered record; one made elsewhere leaves `startUnread`, read before delivery (readStartCard).
+      const start=committed&&readOnDest ? startOf(back.start_card) : undefined;
+      const patch:any={workItemSessions:sessions,pendingWiSwitch:committed?{...pending,phase:'entered',
+        ...(start?{start}:readOnDest?{}:{startUnread:true as const})}:undefined};
       for(const key of UNIT_KEYS)patch[key]=unit[key];
       if(now&&now.sessionId!==unit.sessionId)await runtime.kill(poolKey);
       stateManager.updateSession(poolKey,patch);

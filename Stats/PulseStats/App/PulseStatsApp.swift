@@ -106,7 +106,7 @@ struct PulseStatsApp: App {
                     hasSnapshot: store.snapshot != nil,
                     presentation: store.presentation,
                     requestSourceCurrent: store.snapshot?.capabilities.first(where: { $0.id == "notify.action_package" })?.freshness.state == .fresh,
-                    resources: OikosPlatformViewModel(metrics: SnapshotMetrics(store.snapshot), now: store.presentationTime),
+                    resources: OikosPlatformViewModel(snapshot: store.snapshot, now: store.presentationTime),
                     now: store.presentationTime
                 )
             )

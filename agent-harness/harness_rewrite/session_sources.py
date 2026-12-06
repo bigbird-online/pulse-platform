@@ -112,6 +112,58 @@ def user_text(row: Json, runtime: str) -> str | None:
     return "\n".join(texts) if texts else None
 
 
+def agent_text(row: Json, runtime: str) -> str | None:
+    """The Agent's visible reply text in one native row, as the human sees it; else None.
+
+    Thinking, reasoning, tool calls and sub-agent rows are never part of it.
+    """
+    if runtime == "agy":
+        if row.get("type") != "PLANNER_RESPONSE" or row.get("source") != "MODEL":
+            return None
+        content = row.get("content")
+        return content if isinstance(content, str) else None
+    if runtime == "codex":
+        message = row.get("payload", {}) if row.get("type") == "response_item" else {}
+        kinds = {"output_text"}
+        if message.get("type") != "message":
+            return None
+    else:
+        if row.get("type") != ("assistant" if runtime == "cc" else "message"):
+            return None
+        if runtime == "cc" and (row.get("isMeta") or row.get("isSidechain")):
+            return None
+        message = row.get("message", {})
+        kinds = {"text"}
+    if not isinstance(message, dict) or message.get("role") != "assistant":
+        return None
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return None
+    texts = [
+        part.get("text", "")
+        for part in content
+        if isinstance(part, dict) and part.get("type") in kinds
+    ]
+    return "\n".join(texts) if texts else None
+
+
+def reply_before_latest_user(path: Path, runtime: str) -> str:
+    """The Agent's visible replies between the last two human messages of this native
+    log: what the human saw before answering with the latest one."""
+    turn: list[str] = []
+    answered = ""
+    for _, row in rows(path):
+        if user_text(row, runtime) is not None:
+            answered, turn = "\n".join(turn), []
+            continue
+        text = agent_text(row, runtime)
+        if text:
+            turn.append(text)
+    return answered
+
+
 def original_user(
     path: Path, runtime: str, native_id: str, ref: str | None, *, latest: bool = False
 ) -> tuple[str, bytes]:

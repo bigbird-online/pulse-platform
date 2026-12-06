@@ -1,5 +1,7 @@
 """A new inspected Host uses the receipt contract, not a second node roster."""
 from copy import deepcopy
+import json
+from pathlib import Path
 import unittest
 
 from pulse_compute_cost.receipts import ReceiptError
@@ -49,3 +51,13 @@ class ActorNodeRegistrationTests(unittest.TestCase):
         self.assertIsNone(actor_receipt(self.usage, node=None, observed=AT).payload['context']['node'])
         with self.assertRaises(ReceiptError):
             actor_candidate_registry(self.registry, self.surfaces, site=None)
+
+    def test_each_resident_site_registers_its_own_execution_workspace(self):
+        """回归：Oracle 的执行面登记缺 pulse_home，oracle-pulse-space 里的用量（如那里起的 codex exec）认不出 Pulse。
+        仓里的执行面登记：每个仍在部署、有本机 PULSE 根的站点，都把自己的执行工作区登记给 Pulse。"""
+        surfaces = json.loads((Path(__file__).resolve().parents[2] / 'config/scl-surfaces.yaml').read_text())
+        registry = {'schema': 'computecost_source_registry/v1', 'sources': [{'id': 'cc', 'kind': 'cc', 'path': '/x'}]}
+        for site, home, workspace in (('oracle-node-1', '/home/pulse/Coevolution/Bigbird/PULSE', 'oracle-pulse-space'),
+                                      ('ownermac', '/Users/owner/Coevolution/Bigbird/PULSE', 'local-pulse-space')):
+            rules = actor_candidate_registry(registry, surfaces, site=site)['sources'][0]['workspace_actors']
+            self.assertIn((f'{home}/{workspace}', 'pulse'), {(r['workspace_root'], r['agent']) for r in rules}, site)

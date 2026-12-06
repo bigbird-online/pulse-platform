@@ -301,8 +301,8 @@
 - CC 存活灯：近 24 小时撞过限流即红；进程数读不到或为 0 即灰；
   进程在跑但**限流状态未知**时仍是灰，**不得**给绿——「不知道有没有出事」不是「没出事」。
   `@anchor test Bigbird/Stats/PulseStatsTests/LampRulesTests.swift :: testCCIsGrayWhenRateLimitStateIsUnknown`
-- 配额灯**不得**混入进程存活与限流状态：`ccLamp` 只看百分比，
-  存活另有 `ccLivenessLamp`。混在一起会让同一个配额数字在菜单栏与面板不一致。
+- 配额灯**不得**混入进程存活与限流状态：`ccLamp` 只看百分比。
+  混在一起会让同一个配额数字在菜单栏与面板不一致。
   `@anchor test Bigbird/Stats/PulseStatsTests/PanelViewModelTests.swift :: testCCQuotaLampDoesNotMixInProcessOrRateLimitHealth`
 - wi 批次灯：停滞 > 14 天红、> 7 天黄；新建数读不到即灰。
   `@anchor const staleWorkItemDays :: 7`
@@ -310,8 +310,8 @@
 - 完成率灯：≥ 0.95 绿、< 0.80 红、中间黄；**当日新建为 0 时必须灰**——
   没有分母就没有完成率，那既不是红也不是 100% 的绿。
   `@anchor test Bigbird/Stats/PulseStatsTests/LampRulesTests.swift :: testZeroCreatedTodayMakesCompletionLampGray`
-- 同一个阈值必须在规则层、菜单栏、面板、提醒四处读数一致，不得各判一次。
-  `@anchor test Bigbird/Stats/PulseStatsTests/PanelViewModelTests.swift :: testQuotaBoundariesAgreeAcrossRuleMenuPanelAndConcerns`
+- 同一个阈值必须在规则层、菜单栏、面板三处读数一致，不得各判一次。
+  `@anchor test Stats/PulseStatsTests/PanelViewModelTests.swift :: testQuotaBoundariesAgreeAcrossRuleMenuAndPanel`
 
 ---
 
@@ -321,27 +321,56 @@
 渲染 `PulseMenuBarLabel`。形态：`MenuBarArtwork` 画四个等宽槽，依次为
 `CODEX`、`CC`、`AGY`、`WI`（小字标签在上、读数在下），其后是可选状态标记。
 
-- AGY 槽读 `MenuBarViewModel.menuAgyText`：取 `RelayViewModel.agyLowestRemainingPercent`
-  （所有当前桶中最低的剩余比例），换成已用比例显示，与左侧 CODEX、CC 同为「已用」口径，
-  例如最低剩 7% 显示 `AGY 93%`；`agyLamp` 与面板「agy 额度」行同灯。读数过期、读取失败、
-  无发布物或全部桶已重置时显示 `—`，**不以 0% 或旧数顶替**；
-  无障碍标签读「agy 额度待更新，不以旧数或零替代」。
-  `@anchor test Bigbird/Stats/PulseStatsTests/PanelViewModelTests.swift :: testAgyMenuBarSlotReadsLowestRemainingBucket`
+- AGY 槽读 `MenuBarViewModel.menuAgyText`：与 CODEX、CC 一样只看周配额，取
+  `RelayViewModel.agyWeeklyRemainingPercent`（只取 Gemini 组 `Gemini Models` 的周配额剩余比例），换成已用比例显示，
+  例如 Gemini 周配额剩 31%、Claude/GPT 组未用（剩 100%）时显示 `AGY 69%`；Claude/GPT、Argon 等其他组和
+  5 小时窗口（含暂停）都不参与，各组用量看面板的分组配额行。`agy -p /quota` 不给组 ID，按组名认 Gemini 组。
+  发布物里没有 Gemini 组，或它的周读数缺失、无效、被发布端扣下或窗口刚重置时显示 `—`；读数过期、读取失败、
+  无发布物或全部桶已重置时同样显示 `—`，**不以 0% 或旧数顶替**；
+  无障碍标签读「Antigravity 周配额：N%」，无读数时读「Antigravity 周配额：未知」。
+  `@anchor test Bigbird/Stats/PulseStatsTests/PanelViewModelTests.swift :: testAgyMenuBarSlotReadsTheGeminiWeeklyWindowOnly`
   `@anchor test Bigbird/Stats/PulseStatsTests/PanelViewModelTests.swift :: testAgyMenuBarSlotUnknownShowsDashNeverZero`
-- GROK 不进菜单栏，只留面板「GROK 周额度」行。
+- GROK 不进菜单栏，只留面板「GROK」配额行。
   `@anchor test Bigbird/Stats/PulseStatsTests/PanelViewModelTests.swift :: testGrokQuotaStaysInPanelButLeavesMenuBar`
   `@anchor test Bigbird/Stats/PulseStatsTests/PanelViewModelTests.swift :: testGrokQuotaUnavailableShowsDashAndReasonNeverZero`
-- 面板「GROK 周额度」行：有读数时「已用 N%」，不适用时「不适用」，其余「待更新」；
-  展开后显示重置时间、额度读取时间（失败事实显示那次读取的时间）、套餐名与原因白话，
-  并注明这是账号级周额度、不计入成本合计。
+- 面板配额行以订阅名为标签：「Codex」「CC」「GROK」，Antigravity 每组一行
+  （「Antigravity · Gemini」「Antigravity · Claude/GPT」，未登记的组用原组名）。值统一由
+  `QuotaFigure.summary` 写成「周 / 5 小时配额：N% / M%」（已用百分比）。单个窗口的状态：
+  「未知」= 有该窗口但没有当前读数；「待更新」= 读数已过有效期（Antigravity 超过 1 小时的读数）；
+  「—」= 订阅没有该窗口或提供方暂停该窗口。三者都不补成 0%。菜单无障碍标签写「Codex 周配额：N%」。
+  已用百分比一律向下取整（`StatsFormat.usedPercent`，菜单栏、无障碍标签与面板行共用）：还有余量时最多显示 99%，如剩 0.4% 显示 99%；只有用尽才显示 100%。
+  Antigravity 按剩余比例发布，先用原始剩余值判断：恰为 0 才是用尽，任何正余量（即使 1e-17）都最多显示 99%，
+  不先算 100 − 剩余再取整（`StatsFormat.usedPercentOfRemaining(_:)`）。
+  `@anchor test Stats/PulseStatsTests/PanelViewModelTests.swift :: testQuotaRowsShareOneWordingWithBothWindows`
+- 每个窗口（Codex、CC 的周与 5 小时，GROK 周，Antigravity 每个桶）都由 `QuotaWindowRule.judge`
+  判定，与查询的 `quota_window.judge` 同一规则、同一张用例表
+  （`Stats/exporter/tests/fixtures/quota-window-cases.json`），规则全文见
+  [仪表盘规范](../../specs/stats-query-dashboard.md)配额行一段。5 小时读数带重置时间
+  （`relay.codex.5h_resets_at`、`relay.cc.5h_resets_at`），窗口一重置即转「未知」，不沿用上一窗口的读数。
+  展开列 5 小时配额重置时间；周配额有读数而 5 小时缺失时另起一行「5 小时配额：原因」；
+  读取时间在未来、缺失或无效时原因照实写，不说成窗口已重置。
+  `@anchor test Stats/PulseStatsTests/PanelViewModelTests.swift :: testEveryCaseInTheSharedTable`
+  `@anchor test Stats/PulseStatsTests/PanelViewModelTests.swift :: testFiveHourWindowStopsAtItsPublishedReset`
+- GROK 无 5 小时窗口，恒为「—」；账号没有个人周配额时周配额也写「—」。
+  展开后显示周配额重置时间、配额读取时间（失败事实显示那次读取的时间）、套餐名与原因白话。
   `@anchor test Bigbird/Stats/PulseStatsTests/PanelViewModelTests.swift :: testGrokPooledAllowanceIsNotApplicableNotAFabricatedQuota`
   `@anchor test Bigbird/Stats/PulseStatsTests/CostDashboardTests.swift :: testGrokQuotaPanelShowsResetReadTimeOrReason`
-- App 侧新鲜度与 Codex / CC 同规则：读取时刻不晚于现在 60 秒、`resets_at` 在未来、
-  读取时刻不早于 `period_start`；否则视为过期，面板显示「待更新」与「当前周期内尚无 GROK 额度读数」。
-- 面板「agy 额度」行：有读数时显示所有当前桶中最低的剩余比例「最低剩 N%」，否则「待更新」；
-  展开后按组列出「<组名> · 周」与「<组名> · 5 小时」的剩余比例和重置时间（Argon 组只有周），
-  再列额度读取时间；无读数时显示原因白话。`RelayViewModel.agyQuotaGroups` 只收重置时间在未来的桶，
-  读取时刻须在 1 小时内且不晚于现在 60 秒，否则不显示旧数。
+- GROK 同一规则，窗口起点取服务给的 `period_start`（容差 60 秒）；不是当前读数时面板写「未知」
+  与对应原因，如「当前周期内尚无 GROK 配额读数」。
+- Antigravity 报剩余比例，面板显示已用 = 100 − 剩余。周配额用尽的组，其 5 小时桶以
+  `disabled` 发布、没有重置时间，显示「—」；Argon 组没有 5 小时窗口，显示「—」；有 5 小时窗口而当前缺读数的组才显示「未知」。
+  尚未用过的桶以满额、无重置时间发布，是当前读数（已用 0%），展开后其重置时间写「未开始」。
+  展开后列该组周配额与 5 小时配额的重置时间及配额读取时间；无读数时只有一行「Antigravity」，
+  展开写原因白话。整份读数先按共享规则判定：缺读取时间、读取时间无效或晚于现在 60 秒为「未知」并写明
+  原因，只有读取已满 1 小时才是「待更新」。`RelayViewModel.agyQuotaGroups` 再逐桶判定，只收形态合格的桶：
+  带重置时间的桶须重置时间在未来 8 天内，满额、无重置时间的未用桶不做逐桶到期判定，随整份读数有效；同组重复窗口保留第一条；disabled 桶只在同组周桶仍有效时保留。
+  发布物里出现过的组都保留一行，桶读不出或已重置的窗口写「未知」，不因丢弃而整行消失；没有任何一桶可读时才只剩一行「Antigravity」。
+  发布端（`agy_quota.published_rows`，快照与查询共用）为每个已知但没有当前周读数的组发一行
+  `{group, window: "weekly", withheld: quota_window_elapsed | invalid_quota_window}`，不是读数；
+  周配额刚重置的组（如 Argon，或 5 小时桶为 disabled 的 Gemini）因此不会从发布物里消失。
+  `@anchor test Stats/PulseStatsTests/PanelViewModelTests.swift :: testAgyGroupsWithoutACurrentWeeklyReadingKeepTheirRowAndBlankTheSlot`
+  `@anchor test Stats/PulseStatsTests/PanelViewModelTests.swift :: testAgyDisabledFiveHourBucketKeepsTheGroupWithoutAReading`
+  `@anchor test Stats/PulseStatsTests/PanelViewModelTests.swift :: testAgyUnusedBucketsAreFullWithNoResetTime`
   `@anchor test Bigbird/Stats/PulseStatsTests/PanelViewModelTests.swift :: testAgyQuotaShowsThreeGroupsWithRemainingAndReset`
   `@anchor test Bigbird/Stats/PulseStatsTests/PanelViewModelTests.swift :: testAgyQuotaFailureOrStaleReadingShowsReasonNotOldFigure`
   `@anchor test Bigbird/Stats/PulseStatsTests/CostDashboardTests.swift :: testAgyQuotaPanelShowsGroupsOrReason`
@@ -375,6 +404,8 @@
 
 固定尺寸 420 × 580，结构自上而下：头部 → 分隔线 → 可滚动正文（四段）→ 分隔线 → 页脚。
 
+- 现行卡片顺序与「要你出手」并入在办（主身标签与筛选）见 `specs/stats-presentation.md`；
+  本节以下顺序为历史约定，独立「要你出手」卡片已于 WI991 合同 op_96d14f7d 取消。
 - 正文四段的顺序必须是：①仪表盘 ②未闭环事故 ③要你出手 ④在飞项。
   顺序即优先级，且**与 07-28 那版相反**：那次把「要你出手」放第一因为它最紧急，
   但紧急的东西大多数时候是空的，于是打开面板第一眼常是一片「没事」，
@@ -394,14 +425,14 @@
 - `state == unknown` 的事故**不得**混进可见的开放列表，但也不得让它把
   `open_incident_count` 说小——两者是独立的事实。
   `@anchor test Bigbird/Stats/PulseStatsTests/PanelViewModelTests.swift :: testUnknownStateCannotHideAReportedOpenIncidentCount`
-- 仪表盘必须显示 canonical carrier 的跨端真源状态。只有受支持的嵌套 schema、
-  `validated/global/fresh` 与完整端覆盖同时成立时才可显示「四端真源已验证」；
-  缺 carrier 显示「真源范围未知」，版本不兼容单独标明，二者均不得画绿。
+- 仪表盘只在原生 WI 账本读数不可信时说话：只有受支持的嵌套 schema、
+  `validated/global/fresh` 与完整端覆盖同时成立、且快照未过期时，仪表盘不加提示；
+  否则（缺 carrier、版本不兼容、部分覆盖或过期）四格下方整行写「WI 账本读数不可信：在办、要你出手、WI 数暂不准」。
   `@anchor symbol GlobalAuthorityViewModel`
   `@anchor test Bigbird/Stats/PulseStatsTests/PanelViewModelTests.swift :: testUnsupportedNestedAuthoritySchemaCannotClaimValidatedGlobalTruth`
 - 「在飞项」卡片及其人工 / 自动两档已于 2026-10-26 退役（WI422），由「在办」看板替代，
   现行契约见 `specs/stats-presentation.md` 的「在办」一节。`harness.wi.in_flight` 仍导出
-  全部非终态 WI，供「要你出手」显示 WI 身份与创建时长，以及 WI 日巡读取。
+  全部非终态 WI，供 WI 日巡读取。
 - 每个在飞条目必须带 `work_item_id` 与 `status` 两个字段并可单独选中复制。
   大鸟 2026-07-29「缺少 wi id 等信息」：只有天数/负责人/标题时，要去 harness 里
   找它得拿被截断的标题去猜 id；而 `draft` 与 `in_progress` 的处置完全不同，
@@ -561,10 +592,10 @@
   `@anchor manual 菜单栏四槽齐全 :: 看屏幕右上角菜单栏。应同时读到「CODEX nn%」「CC nn%」「AGY nn%」与「WI n」四个槽；某个配额读不到时该槽显示「—」而不是 0%。缺槽或出现 0% 顶替都是违约`
 - 菜单栏数字必须不被 22pt 栏高裁切。
   `@anchor manual 菜单栏字不被裁 :: 菜单栏高约 22pt。凑近看「51%」这类数字的上下缘，字形不得被切掉一截；与旁边系统项（时钟、电池）的基线比，应大致齐平`
-- 仪表盘 wi 四格必须都在。
-  `@anchor manual wi 四格齐全 :: 点开面板，看最上面的仪表盘段。「今天收口 / 今天新建 / 本周收口 / 本周新建」四个方格必须同时存在，缺任何一个 = 2026-07-31 那次误删复发；四个格子上方还应有一句「今天 收口 N 件 · 新建 N 件 · …」的中文结论`
+- 仪表盘必须同时显示所选期间的新增与关闭 WI 数。
+  `@anchor manual wi 新建与收口 :: 点开面板，看最上面的仪表盘段。「WI 数」格的数值是所选期间「新增数 / 关闭数」，副标题为「今日新增/关闭」（本周、本月同理）；切换今日／本周／本月两者一起变。缺关闭数 = 2026-07-31 那次误删复发`
 - 跨端真源状态必须与 live exporter 同一份快照一致。
-  `@anchor manual 四端真源可见 :: 先在生产 exporter 的同一份 live snapshot 核对 global_authority.status/scope/freshness 与端覆盖；再点开 App 仪表盘。只有 validated/global/fresh 且 4/4 时可见「四端真源已验证」绿灯与同 revision 前缀；carrier 缺失、过期、部分覆盖或版本不兼容时必须显示未知/不完整且不绿。Agent 回复或单机 exporter 输出不能替代这一眼。`
+  `@anchor manual WI 账本不可信提示 :: 先在生产 exporter 的同一份 live snapshot 核对 global_authority.status/scope/freshness 与端覆盖；再点开 App 仪表盘。只有 validated/global/fresh 且 4/4 时四格下方不出现「WI 账本读数不可信：在办、要你出手、WI 数暂不准」；carrier 缺失、过期、部分覆盖或版本不兼容时必须出现这一行。Agent 回复或单机 exporter 输出不能替代这一眼。`
 - 在飞项默认只能是一份折叠库存摘要。
   `@anchor manual 在飞库存不重复行动 :: 点开面板看「要你出手」与底部「在飞项库存」。库存默认只显示总数及「人工 N · 自动 N」，不得默认再铺一份人工 WI 清单；点「展开下钻」后应能看到全部在飞 WI，且可复制 WI ID/status。`
 - 事故卡片必须是中文。
@@ -594,8 +625,6 @@
 它们是 v2「双菜单栏 + 五段面板」形态被 v3 合并后留下的残骸。
 本 spec 只登记，清不清是另一件事——但**不得**把它们当作「已实现的能力」。
 
-- `RelayPanelView`（261 行，整个文件）确实无生产调用点。
-  `@anchor wire RelayPanelView :: unwired`
 - `HarnessPanelView`（137 行，整个文件）确实无生产调用点。
   `@anchor wire HarnessPanelView :: unwired`
 - `RelayMenuBarLabel` 确实无生产调用点（v2 的 ⚡ 栏）。
@@ -605,11 +634,9 @@
 - `MenuBarSlot` 只被那份「上小下大两行槽」的注释提到，实际未被 `PulseMenuBarLabel` 用。
   `@anchor symbol MenuBarSlot`
 
-> 连带影响：`PanelComponents.swift` 里的 `PanelSection` / `ConcernList` /
-> `DualFigure` / `MeterBar` / `Sparkline` / `UsageBarRow` / `PanelFooter` 七个组件
-> 也只被这两个死面板引用。`StatRow` / `QuadStats` / `LampDot` 三个仍在用。
-> **这意味着 v2 §2.3 那条「24 小时曲线」在现在的面板上根本没有渲染点**——
-> `Sparkline` 活着，被 `RelayPanelView` 调着，而 `RelayPanelView` 本身没人调。
+> 连带影响：`PanelComponents.swift` 里的 `PanelSection` / `ConcernList` / `Sparkline` /
+> `PanelFooter` / `StatRow` 五个组件只被 `HarnessPanelView` 引用；`LampDot` 仍在用。
+> **v2 §2.3 那条「24 小时曲线」在现在的面板上没有渲染点。**
 >
 > **这七个组件刻意没绑 `wire` 锚点**，因为工具在这里会给出误导性的 `holds`：
 > `wire` 判据是「在 `--src-glob` 范围内有没有调用点」，它答不了「调用它的那个人
@@ -625,7 +652,7 @@
 | # | 出处 | 文档说 | 代码实际 | 性质 |
 |---|---|---|---|---|
 | 1 | v2 spec §2.1 | 两个 `MenuBarExtra`（⚡ Relay + 🔧 harness），**必须**共享 store | 只有一个 `MenuBarExtra`（v3 §3 合并），共享问题已消失 | v3 已推翻 v2，v2 未标注作废 |
-| 2 | v2 spec §2.2 | Relay 面板五块：要你操心的 / 算力 / 今天用量 / 谁在烧 / 投递质量 | 该面板（`RelayPanelView`）**零引用**，实际面板是四段式 | 死代码，见 §8 |
+| 2 | v2 spec §2.2 | Relay 面板五块：要你操心的 / 算力 / 今天用量 / 谁在烧 / 投递质量 | 该面板（`RelayPanelView`）已删除，实际面板是四段式 | 已删除 |
 | 3 | v2 spec §2.5 | harness 面板四块 | `HarnessPanelView` **零引用** | 死代码 |
 | 4 | v2 spec §2.3 | 一条 24 小时曲线，「本面板唯一需要曲线的地方」 | `Sparkline` 存在但无调用点，现面板不画曲线 | 能力存在但未接线 |
 | 5 | v3 spec §4 | 面板三段：要你出手 / 我在盯 / 已经过去 | 实际四段：仪表盘 / 未闭环事故 / 要你出手 / 在飞项；`watch` `done` **不再渲染**（07-28 大鸟「我不用看」） | v3 之后又改过，v3 未回写 |
@@ -707,10 +734,9 @@ python3 src/scan.py --repo /Users/owner/Coevolution/Bigbird/PULSE \
 Swift 的 `wire` 判定路径此前从未经真实检验（今天刚补方言支持）。本次实跑
 24 个探针符号，发现两类判定不可直接采信——**记在这里免得下一个人被它误导**。
 
-1. **`wire` 抓不到传递性死代码。** `Sparkline` / `PanelSection` / `MeterBar` /
-   `DualFigure` / `UsageBarRow` / `PanelFooter` / `ConcernList` 七个组件全判 `holds`
-   （「有 N 处生产调用点」），但调用它们的唯一去处是 `RelayPanelView` 与
-   `HarnessPanelView`——而这两个面板自己**零引用**。
+1. **`wire` 抓不到传递性死代码。** `Sparkline` / `PanelSection` / `PanelFooter` /
+   `ConcernList` 等组件会判 `holds`（「有 N 处生产调用点」），但调用它们的唯一去处是
+   `HarnessPanelView`——而它自己**零引用**。
    判据是「有没有人调我」，答不了「调我的人自己是不是活的」。
    这不是误判逻辑错，是 `wire` 的表达能力边界；要抓这类得做可达性分析
    （从 `@main` 出发算传递闭包）。**结论：`holds` 的 wire 锚点不能单独当「这段代码活着」的证据。**

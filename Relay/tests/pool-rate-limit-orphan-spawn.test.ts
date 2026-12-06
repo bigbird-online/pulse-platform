@@ -120,6 +120,7 @@ describe('pool — rate-limit backoff cannot spawn orphan children', () => {
     // production would call spawnProcess. We simulate that here directly.
     const proc2 = createMockProcess(9002);
     mockSpawn.mockReturnValueOnce(proc2);
+    expect(pool.custodyKeys?.()).toContain(ken.tenantId); // Normal continuation, not a quiesced owner.
     await pool.spawn({ ...ken, resume: true });
     expect(pool.get('owner:ken')?.process.pid).toBe(9002);
 
@@ -181,6 +182,7 @@ describe('pool — rate-limit backoff cannot spawn orphan children', () => {
 
     // While the backoff sleeps, simulate the new-message path: spawn a fresh
     // CC for the tenant. spawnProcess MUST cancel the pending backoff.
+    expect(pool.custodyKeys?.()).toContain(ken.tenantId); // Normal continuation, not a quiesced owner.
     await pool.spawn({ ...ken, resume: true });
     expect(pool.get('owner:ken')?.process.pid).toBe(9102);
 
@@ -226,6 +228,38 @@ describe('pool — rate-limit backoff cannot spawn orphan children', () => {
     expect(proc1.killed).toBe(true);
     expect(pool.get('owner:ken')?.process.pid).toBe(9202);
   });
+
+  it('preserves an ordinary unfrozen FIFO through a same-session public spawn', async () => {
+    pool=createPool({cleanupIntervalMs:999999,ccMode:'print'});
+    const original=createMockProcess(9251),replacement=createMockProcess(9252);let input='';
+    replacement.stdin.on('data',chunk=>{input+=String(chunk);});
+    mockSpawn.mockReturnValueOnce(original).mockReturnValueOnce(replacement);
+    await pool.spawn(ken);await pool.send(ken.tenantId,{type:'human',content:'old head'});
+    const queued=pool.send(ken.tenantId,{type:'human',content:'ordinary queued tail'});
+    expect(pool.custodyKeys!()).toContain(ken.tenantId);
+    await pool.spawn({...ken,resume:true});await queued;
+    expect(input.split('ordinary queued tail')).toHaveLength(2);
+    expect(original.killed).toBe(true);expect(mockSpawn).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps a strict-unconfirmed head frozen after hold release, even with no queued tail', async () => {
+    let strictFails = true;
+    pool = createPool({cleanupIntervalMs:999999,ccMode:'print',onShutdownQueued:()=>{},
+      onShutdownInterrupt:()=>{if(strictFails)throw new Error('strict custody not confirmed');}});
+    const original=createMockProcess(9301),replacement=createMockProcess(9302);
+    mockSpawn.mockReturnValueOnce(original).mockReturnValueOnce(replacement);
+    await pool.spawn(ken);await pool.send(ken.tenantId,{type:'human',content:'executing head'});
+    const batch=pool.prepareCustody!(undefined,'resume')[0]!;
+    expect(pool.custodyKeys!()).toEqual([]); // The active head is interruption metadata, not FIFO.
+    expect(()=>batch.confirm!()).toThrow('strict custody not confirmed');pool.releaseCustody!();
+    await expect(pool.spawn({...ken,resume:true})).rejects.toThrow('runtime_custody_frozen');
+    expect(original.kill).not.toHaveBeenCalled();expect(mockSpawn).toHaveBeenCalledTimes(1);
+    strictFails=false;const confirmed=pool.prepareCustody!(ken.tenantId,'resume')[0]!;
+    confirmed.confirm!();confirmed.commit('durable-pending');
+    await pool.spawn({...ken,resume:true});expect(mockSpawn).toHaveBeenCalledTimes(2);
+    expect(pool.get(ken.tenantId)?.process.pid).toBe(9302);
+  });
+
 });
 
 // Pool behavior is isolated from OS process ownership, tested with real processes separately.

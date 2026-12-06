@@ -596,6 +596,23 @@ describe('CodexConversationRuntime', () => {
     ]);
   });
 
+  it('transfers fault fallback head and tail exactly once without retaining a second pending copy or deleting shared attachments',async()=>{
+    const dir=mkdtempSync(join(tmpdir(),'codex-fallback-custody-')),key='fixture:codex',headImage=join(dir,'head.jpg'),tailImage=join(dir,'tail.jpg');writeFileSync(headImage,'head');writeFileSync(tailImage,'tail');
+    const state=createRealStateManager(join(dir,'state.json'));state.updateSession(key,{poolKey:key,agentId:'codex',runtime:'codex',sessionId:'original',status:'active',lastActivity:1,turnCount:0,maxTurns:100});
+    const child=createMockProcess();mockSpawn.mockReturnValue(child);const manager=createConversationRuntimeManager(),events=new EventEmitter(),sent:string[]=[];let replacement:any;
+    manager.on('error',()=>{});manager.register(createCodexConversationRuntime({codexBin:'codex-test',stateManager:state}));
+    manager.register({id:'cc',spawn:async(config:any)=>(replacement={tenantId:key,runtime:'cc',sessionId:config.sessionId,state:'ready'}),get:()=>replacement,getAll:()=>replacement?[replacement]:[],getStatus:()=>[],send:async(_key:string,message:any)=>{sent.push(message.content);for(const attachment of message.attachments??[])expect(existsSync(attachment.path)).toBe(true);},kill:async()=>{replacement=undefined;},killAll:async()=>{},on:events.on.bind(events),dispose:()=>{},emitShutdown:()=>new Set()} as never);
+    try{
+      await manager.spawn({tenantId:key,runtime:'codex',conversationRuntimePreference:['codex','cc'],workspace:'/tmp',sessionId:'original'});
+      await manager.send(key,{type:'human',content:'head',attachments:[{kind:'image',path:headImage,cleanup:true,cleanupRoot:dir}]});
+      await manager.send(key,{type:'human',content:'tail',attachments:[{kind:'image',path:tailImage,cleanup:true,cleanupRoot:dir}]});
+      child.emit('error',new Error('transport failed before response'));
+      await vi.waitFor(()=>expect(sent).toEqual(['head','tail']));
+      expect(state.getSession(key)?.pendingMaintenanceTurns??[]).toEqual([]);
+      expect(await replayPendingTurns(state,key,(message,submit)=>manager.send(key,message,submit))).toBe(0);expect(sent).toEqual(['head','tail']);
+    }finally{manager.dispose();state.dispose();rmSync(dir,{recursive:true,force:true});}
+  });
+
   it('serializes queued turns while one codex child is in-flight', async () => {
     const first = createMockProcess();
     const second = createMockProcess();
@@ -706,11 +723,75 @@ describe('CodexConversationRuntime', () => {
       expect(mockSpawn).toHaveBeenCalledTimes(1);
 
       const replayed: unknown[] = [];
-      expect(await replayPendingTurns(session, 'owner:pulse', async message => { replayed.push(message.content); })).toBe(2);
+      expect(await replayPendingTurns(session, 'owner:pulse', async (message,submit) => { replayed.push(message.content);submit?.onAccepted?.(); })).toBe(2);
       expect(replayed).toEqual(['queued one', 'queued two']);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('replays the queue first returned by restart kill before opening the key to new ordinary input',async()=>{
+    const {createMaintenanceBarrier}=await import('../src/maintenance-barrier.js');
+    const {handleRestart}=await import('../src/commands.js');
+    const dir=mkdtempSync(join(tmpdir(),'codex-restart-returned-queue-')),key='owner:pulse',state=createRealStateManager(join(dir,'state.json'));
+    state.updateSession(key,{poolKey:key,agentId:'pulse',runtime:'codex',sessionId:'original',turnCount:0,maxTurns:100,lastActivity:Date.now(),status:'active'});
+    const children=[createMockProcess(),createMockProcess(),createMockProcess()];mockSpawn.mockReturnValueOnce(children[0]).mockReturnValueOnce(children[1]).mockReturnValueOnce(children[2]);
+    const barrier=createMaintenanceBarrier(),start=barrier.startupResumeByKey(),manager=createConversationRuntimeManager({barrier});manager.on('error',()=>{});
+    const adapter=createCodexConversationRuntime({codexBin:'codex-test',stateManager:state}),kill=adapter.kill.bind(adapter);
+    let killed!:()=>void,release!:()=>void;const paused=new Promise<void>(resolve=>{release=resolve;}),returned=new Promise<void>(resolve=>{killed=resolve;});let pause=true;
+    adapter.kill=async tenant=>{await kill(tenant);if(pause){pause=false;killed();await paused;}};manager.register(adapter);
+    const agent={id:'pulse',name:'Pulse',emoji:'P',workspace:'/tmp',runtime:'codex',sessionId:'original'},router={getAgents:()=>[agent],getActiveAgent:()=>agent,poolKey:()=>key};
+    const writes:string[]=[];for(const [i,child] of children.entries())child.stdin.on('data',chunk=>writes.push(`${i}:${chunk}`));
+    try{
+      start(register=>{register(key,async ticket=>{if(!state.getSession(key)?.pendingMaintenanceTurns?.length)return;
+        if(!manager.get(key))await manager.spawn({tenantId:key,runtime:'codex',workspace:'/tmp',sessionId:'original',recoveryTicket:ticket});
+        await replayPendingTurns(state,key,(message,submit)=>manager.send(key,message,submit),ticket);
+      });});await manager.waitForRecovery(key);
+      await manager.spawn({tenantId:key,runtime:'codex',workspace:'/tmp',sessionId:'original'});
+      await manager.send(key,{type:'human',content:'old in flight'});
+      await manager.send(key,{type:'human',content:'old queued'},{seq:750,onAccepted:()=>{}});
+      expect(state.getSession(key)?.pendingMaintenanceTurns?.length??0).toBe(0);
+      const restarting=handleRestart('owner','pulse',{router:router as never,runtime:manager,stateManager:state});await returned;
+      expect(state.getSession(key)?.pendingMaintenanceTurns?.map(t=>t.message.content)).toEqual(['old queued']);
+      let newAccepted=false;const newer=manager.send(key,{type:'human',content:'new ordinary'},{onAccepted:()=>{newAccepted=true;}});void newer.catch(()=>{});
+      await tick();expect(newAccepted).toBe(false);release();
+      expect((await restarting).text).toContain('恢复保留消息');await newer;
+      expect(state.getSession(key)?.pendingMaintenanceTurns).toEqual([]);expect(manager.get(key)?.sessionId).toBe('original');
+      expect(writes.filter(text=>text.includes('old queued'))).toHaveLength(1);expect(writes.filter(text=>text.includes('new ordinary'))).toEqual([]);
+      emitJsonl(children[1]!,[{type:'turn.completed'}]);children[1]!.emit('exit',0,null);await tick();
+      expect(writes.filter(text=>text.includes('new ordinary'))).toHaveLength(1);
+      expect(writes.findIndex(text=>text.includes('old queued'))).toBeLessThan(writes.findIndex(text=>text.includes('new ordinary')));
+    }finally{release();for(const child of children){emitJsonl(child,[{type:'turn.completed'}]);child.emit('exit',0,null);}await tick();manager.dispose();state.dispose();rmSync(dir,{recursive:true,force:true});}
+  });
+
+  for(const command of ['kill','reset'] as const)it(`retains admitted queued attachments through ${command} and keeps reset audit readable after restart`,async()=>{
+    const dir=mkdtempSync(join(tmpdir(),'codex-control-custody-')),key='owner:pulse',image=join(dir,'queued.jpg');writeFileSync(image,'retained image');
+    const child=createMockProcess({exitOnKill:false});mockSpawn.mockReturnValue(child);
+    const state=createRealStateManager(join(dir,'state.json'));
+    state.updateSession(key,{poolKey:key,agentId:'pulse',runtime:'codex',sessionId:'old-session',turnCount:0,maxTurns:100,lastActivity:Date.now(),status:'active'});
+    const manager=createConversationRuntimeManager();manager.on('error',()=>{});manager.register(createCodexConversationRuntime({codexBin:'codex-test',stateManager:state}));
+    const agent={id:'pulse',name:'Pulse',emoji:'P',workspace:'/tmp',sessionId:'old-session',runtime:'codex'};
+    const router={getAgents:()=>[agent],getActiveAgent:()=>agent,poolKey:()=>key,resetSession:()=>{agent.sessionId='reset-session';return agent.sessionId;}};
+    try{
+      await manager.spawn({tenantId:key,runtime:'codex',workspace:'/tmp',sessionId:'old-session'});
+      await manager.send(key,{type:'human',content:'in flight'});
+      let accepted=0;await manager.send(key,{type:'human',content:'retained queued',attachments:[{kind:'image',path:image,cleanup:true,cleanupRoot:dir}]},{seq:750,onAccepted:()=>{accepted++;}});
+      expect(accepted).toBe(1);
+      const {handleKill,handleReset}=await import('../src/commands.js');
+      const result=await (command==='kill'?handleKill:handleReset)('owner','pulse',{runtime:manager,router:router as never,stateManager:state});
+      expect(result.text).not.toContain('失败');
+      expect(existsSync(image)).toBe(true);
+      state.flushStrict();const restarted=createRealStateManager(join(dir,'state.json'));restarted.load();
+      const session=restarted.getSession(key)!;
+      const retained=command==='reset'?session.forcedSessionResets?.at(-1)?.pendingTurns:session.pendingMaintenanceTurns;
+      expect(retained?.map(turn=>[turn.seq,turn.message.content])).toEqual([[750,'retained queued']]);
+      expect(retained?.[0]?.message.attachments?.[0]?.path).toBe(image);expect(readFileSync(image,'utf8')).toBe('retained image');
+      if(command==='reset'){expect(session.sessionId).toBe('reset-session');expect(session.pendingMaintenanceTurns).toEqual([]);}
+      // An old child's late exit cannot remove or rewrite the replacement conversation.
+      await manager.spawn({tenantId:key,runtime:'codex',workspace:'/tmp',sessionId:command==='reset'?'reset-session':'old-session'});
+      child.emit('exit',1,'SIGTERM');await tick();expect(manager.get(key)?.sessionId).toBe(command==='reset'?'reset-session':'old-session');
+      restarted.dispose();
+    }finally{manager.dispose();state.dispose();rmSync(dir,{recursive:true,force:true});}
   });
 
   it('sends SIGTERM on timeout and SIGKILL after grace period', async () => {

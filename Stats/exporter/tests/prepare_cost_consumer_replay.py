@@ -272,6 +272,61 @@ def prepare(output, revision, native_pi=None, catalog_path=None):
             kernel_merge_enforced_since='2026-09-16')
         assert_query_parity(outcome_ledger,outcome_doc,catalog)
         cases.append(record_case(output,'outcome-dashboard',outcome_doc,activity_at))
+        # A WI with no usage in the period whose only Outcome is merely submitted,
+        # beside one kernel-merged PR: the publisher gives it an Outcome-only row
+        # and no PR-only row, so the table must keep that row for the PR.
+        submitted_ledger = UsageLedger(Path(temp) / 'outcome-submitted', clock=lambda: activity_at-timedelta(seconds=1))
+        submitted = Receipt.make('delivery','outcome-submitted-demo',
+            {**d.payload,'wi':'wi_20260916_778','responsible':'aki','status':'submitted'},
+            occurred_at=d.occurred_at,observed_at=actual_at,producer='synthetic_test.v1')
+        submitted_ledger.ingest_receipts([*outcome_rows,submitted,empty_execution])
+        submitted_kernel = deepcopy(kernel)
+        submitted_kernel['items'][1] = {'id':'wi_20260916_778','owner':'aki','merged_pull_requests':[
+            {'repository':'bigbird-online/PULSE','number':1430,'head_sha':'b'*40,'merge_commit':'9'*40,
+             'merged_at':actual_at,'observed_at':actual_at,'score':90,'reviewed_rounds':1,'decision':'review'}]}
+        submitted_doc=build_dashboard(submitted_ledger,subscriptions=facts,source_revision=revision,
+            now=activity_at,catalog_snapshot=catalog,identity_dimensions=True,activity_table=True,
+            pull_requests=read_merged(submitted_kernel),pull_request_audit=audit,audit_pull_requests=True,
+            kernel_merge_enforced_since='2026-09-16')
+        assert_query_parity(submitted_ledger,submitted_doc,catalog)
+        today = next(v for v in submitted_doc['views'] if v['period'] == 'today' and v['dimension'] == 'activity')
+        assert [g['key']['wi'] for g in today['outcome_only_groups']] == ['wi_20260916_778'], today['outcome_only_groups']
+        assert [i['status'] for i in today['outcomes']['items'] if i['wi'] == 'wi_20260916_778'] == ['submitted']
+        assert [w['count'] for w in today['pull_request_outputs']['work_items'] if w['wi'] == 'wi_20260916_778'] == [1]
+        assert not [g for g in today['pull_request_only_groups'] if g['key']['wi'] == 'wi_20260916_778']
+        cases.append(record_case(output,'outcome-submitted-pr',submitted_doc,activity_at))
+        # Two WIs without usage, each with one accepted Outcome; only wi_20260916_721
+        # has complete quality coverage. Each Outcome-only row carries its own WI's
+        # projection (as a single-WI query of the same window and watermark finds
+        # it), not the view-wide status.
+        mixed_ledger = UsageLedger(Path(temp) / 'outcome-mixed', clock=lambda: activity_at-timedelta(seconds=1))
+        mixed_rows = [Receipt.make('delivery','outcome-mixed-'+wi,{**d.payload,'wi':wi,'responsible':agent},
+                                   occurred_at=d.occurred_at,observed_at=actual_at,producer='synthetic_test.v1')
+                      for wi, agent in (('wi_20260916_721','aki'),('wi_20260916_722','hestia'))]
+        quality_source = reference('source','outcome-mixed-quality')
+        mixed_rows.append(Receipt.make('coverage',[quality_source,'quality','wi_20260916_721'],dict(domain='quality',
+            wi='wi_20260916_721',source_ref=quality_source,status='complete',expected=1,observed=1,
+            watermark='1',reason=None,source_detail=None),occurred_at=None,observed_at=actual_at,
+            producer='registered_collector.v1'))
+        mixed_ledger.ingest_receipts([*mixed_rows,empty_execution])
+        mixed_kernel = {**deepcopy(kernel),'items':[{'id':'wi_20260916_721','owner':'aki','merged_pull_requests':[]},
+                                                     {'id':'wi_20260916_722','owner':'hestia','merged_pull_requests':[]}]}
+        mixed_doc=build_dashboard(mixed_ledger,subscriptions=facts,source_revision=revision,
+            now=activity_at,catalog_snapshot=catalog,identity_dimensions=True,activity_table=True,
+            pull_requests=read_merged(mixed_kernel))
+        assert_query_parity(mixed_ledger,mixed_doc,catalog)
+        for view in (v for v in mixed_doc['views'] if v['dimension'] == 'activity'):
+            assert view['outcomes']['status'] != 'complete', view['outcomes']
+            rows = {g['key']['wi']: g['outcomes'] for g in view['outcome_only_groups']}
+            assert set(rows) == {'wi_20260916_721','wi_20260916_722'}, rows
+            for wi, row in rows.items():
+                args = dict(view['query']); args['group_by'] = (); args['work_items'] = (wi,)
+                single = query_collaboration(mixed_ledger, CollaborationQuery(**args),
+                    catalog=catalog['catalog'], catalog_observed_at=catalog['retrieved_at'])['summary']['outcomes']
+                assert (row['status'], row['count'], row['known_count']) == (single['status'], single['count'], single['known_count']), (wi, row, single)
+            assert (rows['wi_20260916_721']['status'], rows['wi_20260916_721']['count']) == ('complete', 1), rows
+            assert rows['wi_20260916_722']['status'] != 'complete', rows
+        cases.append(record_case(output,'outcome-mixed-coverage',mixed_doc,activity_at))
         # WI550: real receipt/query/publisher path; no production WI is created.
         stage_at = datetime(2026, 10, 10, 8, tzinfo=timezone.utc)
         stage_ledger = UsageLedger(Path(temp) / 'stages', clock=lambda: stage_at-timedelta(seconds=1))

@@ -219,13 +219,25 @@ class HostContext:
     observed_revision: int = 0
     observed_work_item: str | None = None
     admission_policy: Json | None = None
+    # The policy file exists even though `admission_policy` is None (it holds an
+    # explicit null): the shape check refuses it instead of reporting it missing.
+    admission_policy_present: bool = False
     runtime_observations: tuple[RuntimeObservation, ...] = ()
     # Actual Host-controlled session handover, never an execute-envelope field.
     session_handover: Json | None = None
+    # "relay_host" when the installed Relay itself submitted this command (a /wi
+    # channel command, an Agent switch Relay carries out, a session handover
+    # step), set only after the Host authenticated that path; None for a
+    # session's own tool call. Never an envelope field: the request_id text
+    # proves nothing about who sent it. Recorded in the journal semantics and
+    # exported with each session write (stats.session_writes).
+    submitted_via: str | None = None
     # Host-attested Agent switch into this WI (`self_switch`), never an envelope field.
     session_switch: Json | None = None
     # How the native session was entered (Relay channel, "scheduler", "cli").
-    # It grants nothing; an unattended "scheduler" run is refused main-only work.
+    # An unattended "scheduler" run is refused main-only work. On an active WI its
+    # one write is escalating a main-only request to its own Agent (collaboration.escalation);
+    # on a draft, which nobody holds, it keeps the owner Agent's rights (collaboration.holder).
     entry: str | None = None
     # Host-observed model and reasoning effort of this session, read from its own
     # native record, and the Relay review profile resolution (PR review gate).
@@ -242,6 +254,9 @@ class HostContext:
     recipient_work: Json | None = None
     # The request_switch target as the kernel read it in the same transaction.
     switch_target: Json | None = None
+    # Kernel-read exploratory WIs on the operating area an exploratory create or
+    # start names, {operating_area, work: [{id, status, owner}]}; never Host input.
+    exploratory_area: Json | None = None
     # Operator-installed producer workspaces, {actor: [absolute roots]}: the
     # layout the family read rule checks (access.family); never Host input.
     agent_workspaces: Json | None = None

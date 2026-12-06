@@ -8,12 +8,17 @@
  * The delivery is settled there: `consumed` once the turn has really started in the routed
  * conversation, `refused` when it is routed elsewhere or fails before it starts. The collaboration ledger records the delivery only when consumed,
  * so a refused one is offered again by the next gate run.
+ *
+ * A turn may also be fenced to one runtime process instance (`expect_process`, the CC pool's
+ * spawn instance): only a live conversation carrying that same `instance` takes it, so a crash,
+ * respawn or resume of the same session in a new process refuses it (cc-compact.ts).
  */
 import { conversationNativeIds, type NativeIdSource } from './session-identity.js';
 import type { StreamJsonMessage } from './types.js';
 
 const TARGET = 'expect_native_ids';
 const REF = 'internal_delivery_ref';
+const PROCESS = 'expect_process';
 /** Result subtype of a refused internal turn; the result is control-only, no channel shows it. */
 export const INTERNAL_TURN_REFUSED = 'internal_turn_refused';
 
@@ -21,27 +26,35 @@ export type InternalTurnOutcome = 'consumed' | 'refused';
 
 const watchers = new Map<string, (outcome: InternalTurnOutcome) => void>();
 
-/** The message as an internal delivery for the conversation known by one of `ids`. */
-export function fencedInternalTurn(message: StreamJsonMessage, ids: string[], ref?: string): StreamJsonMessage {
-  return { ...message, [TARGET]: [...ids], ...(ref ? { [REF]: ref } : {}) };
+/** The message as an internal delivery for the conversation known by one of `ids`, and by `instance` when given. */
+export function fencedInternalTurn(message: StreamJsonMessage, ids: string[], ref?: string, instance?: string): StreamJsonMessage {
+  return { ...message, [TARGET]: [...ids], ...(ref ? { [REF]: ref } : {}), ...(instance ? { [PROCESS]: instance } : {}) };
+}
+
+/** The message fenced to process instance `to` when it is fenced to `from`; unchanged otherwise. */
+export function refencedToProcess(message: StreamJsonMessage, from: string, to: string): StreamJsonMessage {
+  return message[PROCESS] === from ? { ...message, [PROCESS]: to } : message;
 }
 
 /** The message without the fence, as written to a runtime. */
 export function withoutInternalTurnFence(message: StreamJsonMessage): StreamJsonMessage {
-  if (!(TARGET in message) && !(REF in message)) return message;
-  const { [TARGET]: _target, [REF]: _ref, ...rest } = message;
+  if (!(TARGET in message) && !(REF in message) && !(PROCESS in message)) return message;
+  const { [TARGET]: _target, [REF]: _ref, [PROCESS]: _process, ...rest } = message;
   return rest as StreamJsonMessage;
 }
 
-function target(message: StreamJsonMessage): string[] | undefined {
+/** The native IDs an internal delivery is fenced to; undefined for any other message. */
+export function internalTurnTarget(message: StreamJsonMessage): string[] | undefined {
   const ids = message[TARGET];
   return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string') : undefined;
 }
 
-/** True when the message is an internal delivery and `live` is not the conversation it is meant for. */
-export function internalTurnRefused(message: StreamJsonMessage, live: NativeIdSource | undefined): boolean {
-  const ids = target(message);
+/** True when the message is an internal delivery and `live` is not the conversation (or process) it is meant for. */
+export function internalTurnRefused(message: StreamJsonMessage, live: (NativeIdSource & { instance?: string }) | undefined): boolean {
+  const ids = internalTurnTarget(message);
   if (!ids) return false;
+  const instance = message[PROCESS];
+  if (instance !== undefined && live?.instance !== instance) return true;
   return !live || !conversationNativeIds(live).some(id => ids.includes(id));
 }
 
@@ -68,7 +81,8 @@ export function settleInternalTurn(message: StreamJsonMessage, outcome: Internal
  * settled `refused` here; a turn that passes is settled by the runtime only once it has really
  * started (`consumed`), or `refused` if it fails before that, so the delivery is offered again.
  */
-export function refuseMisroutedTurn(message: StreamJsonMessage, live: NativeIdSource | undefined, tenantId: string): boolean {
+export function refuseMisroutedTurn(message: StreamJsonMessage, live: (NativeIdSource & { instance?: string }) | undefined,
+  tenantId: string): boolean {
   if (!internalTurnRefused(message, live)) return false;
   settleInternalTurn(message, 'refused');
   console.warn({ ts: new Date().toISOString(), level: 'warn', tenant: tenantId,

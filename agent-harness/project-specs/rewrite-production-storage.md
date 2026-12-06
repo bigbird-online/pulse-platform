@@ -69,6 +69,11 @@ and dropping any of it changes no result.
   commit. A write transaction ends the reuse; the write and every later read
   fetch again. The final observation after a command's effects is again one
   revision.
+- An observation first reads the advertised production head (`git ls-remote`,
+  no objects). When that commit is already local, because the ref is unchanged
+  or this checkout pushed it, it is the observation and nothing is fetched;
+  the presence check never lazily fetches from a promisor remote.
+  `@anchor test agent-harness/tests_rewrite/test_repository_maintenance.py :: test_unchanged_production_head_is_observed_without_a_fetch`
 - Each fetch writes the production ref to a fresh private ref and lets Git move
   the remote-tracking ref as usual. Concurrent readers on one checkout (several
   Agents' inbox gates in the same minute) race only on that tracking ref; the
@@ -88,6 +93,60 @@ and dropping any of it changes no result.
   replays each parent once for all of its children.
 - A known set of blobs is requested from one `git cat-file --batch` process at
   once and read back in request order, with every frame and object ID checked.
+
+## Checkout maintenance
+
+The registered checkout is bounded with Git's own tools, outside the tick's
+work. A private read ref is named `<unix seconds>-<uuid>`. Its reader holds an
+flock on `<git common dir>/harness-core/read-locks/<name>.lock` from before the
+ref exists. Reader and sweep end in one order: delete the ref, confirm it is
+gone, remove the lock file, release the flock. A ref that is still present,
+for example while another Git process holds `packed-refs.lock`, keeps its lock
+file, and a later sweep retries it.
+`@anchor test agent-harness/tests_rewrite/test_repository_maintenance.py :: test_a_reader_whose_ref_deletion_fails_keeps_its_lock_file_for_a_retry`
+
+The sweep starts from lock files dated more than ten minutes back whose flock
+it can take, so their reader has exited. A held lock keeps its ref however long
+the reader paused, whether or not the ref was packed.
+`@anchor test agent-harness/tests_rewrite/test_repository_maintenance.py :: test_a_paused_reader_keeps_its_packed_ref_past_any_clock`
+It deletes their refs in one `git update-ref --stdin` transaction, each with
+its observed object ID; if that fails, nothing counts as deleted. It removes
+the lock file of every such ref confirmed absent, including a reader's that
+exited before its fetch wrote a ref.
+`@anchor test agent-harness/tests_rewrite/test_repository_maintenance.py :: test_orphan_lock_files_of_readers_that_never_wrote_a_ref_are_reclaimed`
+A ref without a lock file (older than this protocol) is kept. One sweep takes
+at most 60 seconds and 512 locks; the rest waits for the next pass.
+
+Only an automatic installation with a protected service cache root maintains:
+the tick and the pass entry check this before any read, sweep, state write or
+repack, and an audit installation is refused with `policy_read_only`
+([execution policy](rewrite-execution-policy.md)).
+`@anchor test agent-harness/tests_rewrite/test_repository_maintenance.py :: test_an_audit_installation_refuses_the_pass_and_writes_nothing`
+
+Each effect-service tick, under its lock, deletes nothing and takes no Git
+lock: it reads object counts and lists the read-lock directory. Beyond 16 packs
+or 6,700 loose objects, or with an expired lock file and no sweep in the last
+ten minutes, it starts one detached pass and returns. Git lock contention
+therefore never holds a tick.
+`@anchor test agent-harness/tests_rewrite/test_repository_maintenance.py :: test_a_due_roll_up_is_started_detached_and_never_twice`
+`@anchor test agent-harness/tests_rewrite/test_repository_maintenance.py :: test_contended_git_locks_never_hold_the_tick_and_the_pass_retries`
+
+The pass holds its own repository lock, never the tick lock, so ticks keep
+draining effects meanwhile. It sweeps first, then runs
+`git repack -d --geometric=2` when packs or loose objects are over the limit: pack count
+stays logarithmic and objects duplicated across fetched packs collapse.
+Promisor packs stay promisor packs; a Git too old for that roll-up refuses it.
+A live Git gc or maintenance lock defers the pass. A failure or timeout is
+recorded and backs off from the pass's end: 15 minutes, doubling up to a day;
+no pass starts inside the backoff. The tick response carries the last
+outcome; nothing raises.
+`@anchor test agent-harness/tests_rewrite/test_repository_maintenance.py :: test_many_fetched_packs_are_rolled_up_below_the_limit`
+
+Concurrent kernel Git use needs no further lock. The pass prunes nothing.
+`repack -d` deletes only the packs it rolled up, after their objects are in
+the new pack. A fetch or push that adds a pack meanwhile is not among them.
+A reader that loses an opened pack still holds its mapping; Git looks up a
+vanished pack's objects again in the current packs.
 
 ## Acceptance
 

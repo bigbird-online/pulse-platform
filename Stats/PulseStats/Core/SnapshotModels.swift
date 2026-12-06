@@ -466,6 +466,22 @@ struct Metric: Codable, Equatable, Identifiable, Sendable {
     let scope: String
     let observedAt: Date?
     let reason: String?
+    /// True when a quota window metric carried an unparseable `observed_at`;
+    /// nil otherwise. Kept through the cache so the rule still says invalid.
+    let observedAtInvalid: Bool?
+
+    /// Quota window metrics: a malformed read time makes only that window
+    /// unknown (`invalid_quota_time`); any other metric still rejects the snapshot.
+    static let quotaWindowIDs: Set<String> = [
+        MetricID.codexUsedPercent, MetricID.codexResetsAt, MetricID.codexFiveHourUsedPercent,
+        MetricID.codexFiveHourResetsAt, MetricID.ccUsedPercent, MetricID.ccResetsAt,
+        MetricID.ccFiveHourUsedPercent, MetricID.ccFiveHourResetsAt, MetricID.grokUsedPercent,
+        MetricID.grokResetsAt, MetricID.grokPeriodStart, MetricID.agyQuota]
+
+    /// The read time as the quota rule sees it: missing, invalid or a time.
+    var observed: QuotaWindowRule.Observed {
+        observedAtInvalid == true ? .invalid : .init(observedAt)
+    }
 
     /// `value` is absent in some fixtures; a missing key must not fail decode.
     init(from decoder: Decoder) throws {
@@ -479,8 +495,18 @@ struct Metric: Codable, Equatable, Identifiable, Sendable {
         sampleCount = try container.decodeIfPresent(Int.self, forKey: .sampleCount)
         quality = try container.decode(MetricQuality.self, forKey: .quality)
         scope = try container.decode(String.self, forKey: .scope)
-        observedAt = try container.decodeIfPresent(Date.self, forKey: .observedAt)
         reason = try container.decodeIfPresent(String.self, forKey: .reason)
+        var time: Date?
+        var invalid = try container.decodeIfPresent(Bool.self, forKey: .observedAtInvalid) == true
+        do {
+            time = try container.decodeIfPresent(Date.self, forKey: .observedAt)
+        } catch DecodingError.dataCorrupted(_) where Self.quotaWindowIDs.contains(id) {
+            invalid = true
+        } catch DecodingError.typeMismatch(_, _) where Self.quotaWindowIDs.contains(id) {
+            invalid = true
+        }
+        observedAt = invalid ? nil : time
+        observedAtInvalid = invalid ? true : nil
     }
 
     init(
@@ -494,7 +520,8 @@ struct Metric: Codable, Equatable, Identifiable, Sendable {
         quality: MetricQuality,
         scope: String,
         observedAt: Date? = nil,
-        reason: String? = nil
+        reason: String? = nil,
+        observedAtInvalid: Bool? = nil
     ) {
         self.id = id
         self.capabilityID = capabilityID
@@ -507,6 +534,7 @@ struct Metric: Codable, Equatable, Identifiable, Sendable {
         self.scope = scope
         self.observedAt = observedAt
         self.reason = reason
+        self.observedAtInvalid = observedAtInvalid == true ? true : nil
     }
 }
 
@@ -525,6 +553,9 @@ struct Alert: Codable, Equatable, Identifiable, Sendable {
     let tier: AlertTier
     /// Optional explicit relation; old cached prose is never treated as identity.
     let workItemID: String?
+    /// Owner-action alerts only: bounded multi-line original (newlines kept).
+    /// Absent from older exporters and from watch/done alerts.
+    let detail: String?
 
     /// Hand-written so an absent **or unrecognised** `tier` degrades to
     /// `watch` instead of failing the decode.
@@ -554,6 +585,7 @@ struct Alert: Codable, Equatable, Identifiable, Sendable {
         occurredAt = try container.decode(Date.self, forKey: .occurredAt)
         reason = try container.decode(String.self, forKey: .reason)
         workItemID = try? container.decodeIfPresent(String.self, forKey: .workItemID)
+        detail = (try? container.decodeIfPresent(String.self, forKey: .detail)).flatMap { $0 }
         tier = (try? container.decodeIfPresent(AlertTier.self, forKey: .tier)).flatMap { $0 } ?? AlertTier.fallback
     }
 
@@ -566,7 +598,8 @@ struct Alert: Codable, Equatable, Identifiable, Sendable {
         occurredAt: Date,
         reason: String,
         tier: AlertTier = AlertTier.fallback,
-        workItemID: String? = nil
+        workItemID: String? = nil,
+        detail: String? = nil
     ) {
         self.eventID = eventID
         self.projectionStatus = projectionStatus
@@ -577,6 +610,7 @@ struct Alert: Codable, Equatable, Identifiable, Sendable {
         self.reason = reason
         self.tier = tier
         self.workItemID = workItemID
+        self.detail = detail
     }
 }
 

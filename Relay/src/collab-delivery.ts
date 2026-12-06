@@ -27,6 +27,19 @@
  * says then. A contract settled or a round superseded meanwhile is not sent.
  * A wake alone is queued and sent once the conversation is idle.
  *
+ * An idle holder answers `accepted` as soon as the turn is handed over: resuming
+ * a conversation can take longer than the gate waits, so the answer never waits
+ * for the turn to start. The ledger records the delivery once it starts there; a
+ * turn refused or failed meanwhile is not recorded, and the next gate run is
+ * offered it again. Asked again while the turn is still starting, the answer is
+ * `accepted` once more (a queued wake: `queued`) and nothing is sent twice; only a
+ * mark the ledger holds answers `duplicate`, so a gate may count that one delivered.
+ *
+ * A wake names the scheduler run that sent it (`run_id`). The scheduler asks
+ * `wakeOutcome` for that run: `consumed` once the turn started in the holding
+ * conversation, `refused` when the channel or the runtime refused it, a queued wake
+ * dropped or expired; a repeat of a wake still starting shares its outcome.
+ *
  * Each contract is delivered once per role and status. The delivered marks live
  * in a ledger file under the Relay data directory, so a restart or the gate's
  * periodic re-ask never repeats a delivery; only a new status delivers again.
@@ -57,17 +70,22 @@ export const DELIVERY_LEDGER_LIMIT = 1000;
 const LEDGER_SCHEMA = 'pulse.collab_delivery_ledger/v1';
 
 const OPTION = /^[a-z_]{1,32}$/;
+const CLOSING_ACTION = /^(reject|complete|return)$/;
 
-/** `suppressed`: nothing is due for this status (an accepted recipient contract
+/** `accepted`: handed to the idle holder; its turn is starting (see above).
+ * `suppressed`: nothing is due for this status (an accepted recipient contract
  * whose deadline is absent or not yet near). `deferred`: the holding conversation
  * is busy; nothing was kept or sent, the gate asks again once it is idle.
  * `queued`: a wake waits for the busy conversation (its prompt is the job's own,
  * not a reading of the kernel, so it cannot go stale). */
-export type CollabDeliveryStatus = 'started' | 'deferred' | 'queued' | 'duplicate' | 'suppressed' | 'not_hosted' | 'ambiguous';
+export type CollabDeliveryStatus = 'accepted' | 'deferred' | 'queued' | 'duplicate' | 'suppressed' | 'not_hosted' | 'ambiguous';
+/** A scheduler run's wake: started in the holding conversation, refused, not settled within the
+ * wait, or unknown here (no wake under that run reached this Relay). */
+export type WakeOutcome = InternalTurnOutcome | 'pending' | 'untracked';
 export type CollabRole = 'recipient' | 'requester' | 'submitter' | 'wake';
 const REPOSITORY = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
 const SHA = /^[0-9a-f]{40}$/;
-const PR_STATUS = new Set(['merged', 'changes_requested', 'checks_failed', 'merge_failed', 'merge_blocked', 'human_confirmation_required']);
+const PR_STATUS = new Set(['merged', 'changes_requested', 'checks_failed', 'merge_failed', 'merged_outside_kernel', 'merge_blocked', 'human_confirmation_required']);
 
 export interface CollabDeliveryRequest {
   actor: string;
@@ -91,6 +109,10 @@ export interface CollabDeliveryRequest {
   /** Requester deliveries: the Agents that answered and the settlement options. */
   answered_by?: string[];
   options?: string[];
+  /** Recipient deliveries on an offering WI no longer draft or active: its status
+   * and the closing answers left (reject; complete or return). */
+  origin_status?: string;
+  actions?: string[];
   /** Submitter deliveries (`contract_id` is the round's candidate ID). */
   repository?: string;
   number?: number;
@@ -104,6 +126,8 @@ export interface CollabDeliveryRequest {
   review_summary?: string;
   /** Wake deliveries: the job, and its prompt, which Relay reads from the job itself. */
   job_id?: string;
+  /** Wake deliveries: the scheduler run that sent it (absent from older gates). */
+  run_id?: string;
   prompt?: string;
 }
 
@@ -188,7 +212,7 @@ export function parseDeliveryRequest(body: unknown): CollabDeliveryRequest {
   if (offeredBy !== undefined && (typeof offeredBy !== 'string' || !ID.test(offeredBy))) throw new Error('invalid_offered_by');
   const settlement = role === 'requester'
     ? { answered_by: stringList(b['answered_by'], ID, 'answered_by'), options: stringList(b['options'], OPTION, 'options') }
-    : role === 'submitter' ? parsePullRequest(b) : role === 'wake' ? { job_id: wakeJob(b['job_id']) } : {};
+    : role === 'submitter' ? parsePullRequest(b) : role === 'wake' ? wakeFields(b) : closingFields(b);
   return {
     ...out, ...(key !== undefined ? { holder_key: key } : {}), ...(author !== undefined ? { author_key: author } : {}),
     ...(deadline ? { deadline } : {}), role,
@@ -197,9 +221,20 @@ export function parseDeliveryRequest(body: unknown): CollabDeliveryRequest {
   } as CollabDeliveryRequest;
 }
 
-function wakeJob(value: unknown): string {
-  if (typeof value !== 'string' || !ID.test(value)) throw new Error('invalid_job_id');
-  return value;
+/** A recipient contract on a WI no longer open: both fields or neither. */
+function closingFields(b: Record<string, unknown>): Partial<CollabDeliveryRequest> {
+  const status = b['origin_status'];
+  if (status === undefined && b['actions'] === undefined) return {};
+  if (typeof status !== 'string' || !OPTION.test(status)) throw new Error('invalid_origin_status');
+  return { origin_status: status, actions: stringList(b['actions'], CLOSING_ACTION, 'actions') };
+}
+
+function wakeFields(b: Record<string, unknown>): Partial<CollabDeliveryRequest> {
+  const job = b['job_id'];
+  if (typeof job !== 'string' || !ID.test(job)) throw new Error('invalid_job_id');
+  const run = b['run_id'];
+  if (run !== undefined && (typeof run !== 'string' || !ID.test(run))) throw new Error('invalid_run_id');
+  return { job_id: job, ...(run !== undefined ? { run_id: run } : {}) };
 }
 
 /** Ledger entry per contract and role: both sides of a contract may be due. */
@@ -235,9 +270,7 @@ function settlePrompt(r: CollabDeliveryRequest): string {
     `你在 WI ${r.work_item_id} 上发起的合同 ${r.contract_id}（${r.kind}）已被 ${(r.answered_by ?? []).join('、')} 答复为 ${r.status}${r.deadline ? `，截止 ${r.deadline}` : ''}，等你验收结清。`,
     `先声明本请求属于 WI ${r.work_item_id}，再读取该 WI 的 collaborations 视图，核对答复与证据。`,
     `可选结清动作：${options}。`,
-    r.main_only
-      ? '这是主身合同：向人类说明答复和你的验收建议，由人类决定后再结清；这条投递本身不是人类授权。'
-      : '核对后直接结清；证据不足时用 resend 或 reassign 并在 reason 写明缺什么。',
+    ...(r.main_only ? [] : ['核对后直接结清；证据不足时用 resend 或 reassign 并在 reason 写明缺什么。']),
   ].join('\n');
 }
 
@@ -246,7 +279,7 @@ function deadlinePrompt(r: CollabDeliveryRequest): string {
     '[系统投递：协作合同截止提醒，不是人类消息]',
     `你已接受的合同临近截止：合同 ${r.contract_id}，发起方 WI ${r.work_item_id}，在你的 WI ${r.target_work_item_id} 上处理（${r.kind}，当前 accepted，截止 ${r.deadline}）。`,
     `先声明本请求属于 WI ${r.target_work_item_id}，再读取 WI ${r.work_item_id} 的 collaborations 视图，核对合同目的与进度。`,
-    '合同已接受，临近截止：请推进办理；办完后带实际证据用 respond_collaboration complete，办不完则 return 并在 reason 写明原因。这条投递本身不是人类授权。',
+    '合同已接受，临近截止：请推进办理；办完后带实际证据用 respond_collaboration complete，办不完则 return 并在 reason 写明原因。',
   ].join('\n');
 }
 
@@ -255,8 +288,9 @@ const PR_OUTCOME: Record<string, string> = {
   changes_requested: '审核未通过',
   checks_failed: '检查失败，内核未合并',
   merge_failed: '合并失败',
+  merged_outside_kernel: '已在内核外合并，无需动作',
   merge_blocked: '合并受阻（重试已用尽）',
-  human_confirmation_required: '需要人类确认才能合并',
+  human_confirmation_required: '待确认合并或关闭',
 };
 
 export function pullRequestName(r: Pick<CollabDeliveryRequest, 'repository' | 'number'>): string {
@@ -269,7 +303,13 @@ function pullRequestPrompt(r: CollabDeliveryRequest): string {
     return [
       '[系统投递：PR 结果，不是人类消息]',
       `${pullRequestName(r)} 已由内核合并（head ${head}，WI ${r.work_item_id}${r.at ? `，${r.at}` : ''}）。`,
-      `先声明本请求属于 WI ${r.work_item_id}，再按该 WI 继续后续步骤（部署、回复合同等）。这条投递本身不是人类授权。`,
+      `先声明本请求属于 WI ${r.work_item_id}，再按该 WI 继续后续步骤（部署、回复合同等）。`,
+    ].join('\n');
+  }
+  if (r.status === 'merged_outside_kernel') {
+    return [
+      '[系统投递：PR 结果，不是人类消息]',
+      `${pullRequestName(r)}（head ${head}，WI ${r.work_item_id}${r.at ? `，${r.at}` : ''}）已在内核外合并，无需动作。`,
     ].join('\n');
   }
   return [
@@ -279,16 +319,14 @@ function pullRequestPrompt(r: CollabDeliveryRequest): string {
     ...(r.failed_checks?.length ? [`失败的检查：${r.failed_checks.join('；')}`
       + (r.failed_checks_omitted ? `（另有 ${r.failed_checks_omitted} 项未列出）` : '')] : []),
     ...(r.next_intent ? [`内核给的下一步：${r.next_intent}${r.agent_action ? `：${r.agent_action}` : ''}`] : []),
-    `先声明本请求属于 WI ${r.work_item_id}，读取该 WI 的 pull_requests 视图后处理。`
-      + (r.status === 'human_confirmation_required' ? '向人类说明情况，由人类决定；' : '')
-      + '这条投递本身不是人类授权。',
+    `先声明本请求属于 WI ${r.work_item_id}，读取该 WI 的 pull_requests 视图后处理。`,
   ].join('\n');
 }
 
 function wakePrompt(r: CollabDeliveryRequest): string {
   return [
     '[系统投递：定时唤醒，不是人类消息]',
-    `定时任务 ${r.job_id} 按计划唤醒你在 WI ${r.target_work_item_id} 上的会话。先声明本请求属于 WI ${r.target_work_item_id}，再按下面的任务说明办理；这条投递本身不是人类授权。`,
+    `定时任务 ${r.job_id} 按计划唤醒你在 WI ${r.target_work_item_id} 上的会话。先声明本请求属于 WI ${r.target_work_item_id}，再按下面的任务说明办理。`,
     '',
     r.prompt ?? '',
   ].join('\n');
@@ -303,8 +341,19 @@ export function collabPrompt(r: CollabDeliveryRequest): string {
     '[系统投递：协作合同，不是人类消息]',
     `你有一份主身合同待处理：合同 ${r.contract_id}，发起方 WI ${r.work_item_id}，在你的 WI ${r.target_work_item_id} 上处理（${r.kind}，当前 ${r.status}${r.deadline ? `，截止 ${r.deadline}` : ''}）。`,
     `先声明本请求属于 WI ${r.target_work_item_id}，再读取 WI ${r.work_item_id} 的 collaborations 视图，了解合同目的与资源。`,
-    '向人类说明合同内容和你的建议，由人类决定后再用 respond_collaboration 答复；这条投递本身不是人类授权，不要自行接受或完成。',
+    ...(r.origin_status ? [`发起方 WI 已是 ${r.origin_status}：只能 ${(r.actions ?? []).join(' 或 ')}，accept 会被拒绝。`] : []),
   ].join('\n');
+}
+
+/**
+ * The WI the prompt of `r` tells the agent to declare ("先声明本请求属于 WI …"); none for a PR
+ * merged outside the kernel, which asks for nothing. The delivery carries it as message metadata
+ * (session-wi-guard.ts NAMED_REQUEST_WI), so the runtime adds no declaration reminder.
+ */
+export function collabNamedWi(r: CollabDeliveryRequest): string | undefined {
+  if (r.role === 'submitter') return r.status === 'merged_outside_kernel' ? undefined : r.work_item_id;
+  if (r.role === 'requester') return r.work_item_id;
+  return r.target_work_item_id;
 }
 
 /** What the human sees when the turn starts; the prompt itself is unchanged. */
@@ -322,6 +371,7 @@ export function collabTurnNotice(r: CollabDeliveryRequest, displayName: AgentDis
     ...(r.offered_by ? { offeredBy: name(r.offered_by) } : {}),
     ...(r.answered_by ? { answeredBy: r.answered_by.map(name) } : {}),
     ...(r.role === 'submitter' ? { pullRequest: pullRequestName(r) } : {}),
+    ...(r.role === 'submitter' && r.next_intent ? { nextIntent: r.next_intent } : {}),
     ...(r.role === 'wake' && r.job_id ? { jobId: r.job_id } : {}),
   };
 }
@@ -341,8 +391,9 @@ export interface DeliveryChannel {
    * under `deliveryRef` (internal-turn-fence.ts). Returns false when the channel does not own this
    * conversation or its native session changed. `notice` shapes the human-visible line; without it
    * a generic line is sent. */
+  /** `namedWi`: the WI the prompt names for declaration, set on the delivered message (collabNamedWi). */
   deliverInternalTurn(poolKey: string, prompt: string, expectNativeIds: string[], notice?: CollabTurnNotice,
-    deliveryRef?: string): Promise<boolean>;
+    deliveryRef?: string, namedWi?: string): Promise<boolean>;
 }
 
 export interface CollabDeliveryDeps {
@@ -423,7 +474,20 @@ export function createCollabDelivery(deps: CollabDeliveryDeps) {
   /** Handed to a conversation, not yet started or refused there: not offered again meanwhile.
    *  The ledger records a delivery only once its turn starts in the routed conversation. */
   const handed = new Map<string, { mark: string; since: number; outcome?: InternalTurnOutcome; cancel: () => void }>();
+  /** Scheduler runs' wakes by run ID, until WAIT_LIMIT_MS old with no run waiting on them. */
+  const wakeRuns = new Map<string, { key: string; since: number; outcome?: InternalTurnOutcome;
+    waiters: Set<(outcome: InternalTurnOutcome) => void> }>();
   let timer: NodeJS.Timeout | undefined;
+
+  /** Settle every scheduler run waiting on the wake under `key`. */
+  function settleWakes(key: string, outcome: InternalTurnOutcome): void {
+    for (const run of wakeRuns.values()) {
+      if (run.key !== key || run.outcome !== undefined) continue;
+      run.outcome = outcome;
+      for (const waiter of run.waiters) waiter(outcome);
+      run.waiters.clear();
+    }
+  }
 
   function handedMark(id: string): string | undefined {
     const entry = handed.get(id);
@@ -479,6 +543,7 @@ export function createCollabDelivery(deps: CollabDeliveryDeps) {
       entry.outcome = outcome;
       if (handed.get(id) === entry) handed.delete(id);
       if (outcome === 'consumed') ledger.touch(id, now(), mark);
+      settleWakes(id, outcome);
       log({ level: outcome === 'consumed' ? 'info' : 'warn', contract: r.contract_id, msg: outcome === 'consumed'
         ? 'collaboration delivered'
         : 'collaboration delivery refused where the turn would start; the next gate run offers it again' });
@@ -487,27 +552,39 @@ export function createCollabDelivery(deps: CollabDeliveryDeps) {
     let sent = false;
     try {
       sent = await deps.channelFor(poolKey)!.deliverInternalTurn(poolKey, collabPrompt(r), ids,
-        collabTurnNotice(r, deps.displayName), ref);
+        collabTurnNotice(r, deps.displayName), ref, collabNamedWi(r));
     } finally {
       if (!sent) {
         entry.cancel();
         if (handed.get(id) === entry) handed.delete(id);
+        settleWakes(id, 'refused');
       }
     }
     if (!sent) log({ level: 'warn', msg: 'collaboration delivery refused by channel', contract: r.contract_id });
     return sent && entry.outcome !== 'refused';
   }
 
+  /** Drop queued wakes past the limit, settling their runs as refused first. */
+  function expireQueued(): void {
+    for (const [key, entry] of [...queued]) {
+      if (now() - entry.since > WAIT_LIMIT_MS) { queued.delete(key); settleWakes(key, 'refused'); }
+    }
+  }
+
   /** Idle conversations: queued wakes go out, and the Agents waited on read the inbox again. */
   async function drain(): Promise<void> {
+    expireQueued();
     for (const [key, entry] of [...queued]) {
-      if (now() - entry.since > WAIT_LIMIT_MS) { queued.delete(key); continue; }
+      // An earlier dispatch awaited the channel: another drain or wake may have taken or expired this one.
+      if (queued.get(key) !== entry) continue;
+      if (now() - entry.since > WAIT_LIMIT_MS) { queued.delete(key); settleWakes(key, 'refused'); continue; }
       if (busy(entry.poolKey)) continue;
       queued.delete(key);
       // The holder may have moved (rollover, another session) while queued.
       const ids = matches(entry.poolKey, entry.request);
       if (!ids || !deps.channelFor(entry.poolKey)) {
         log({ level: 'warn', msg: 'collaboration delivery dropped: holder no longer here', contract: entry.request.contract_id });
+        settleWakes(key, 'refused');
         continue;
       }
       await dispatch(entry.poolKey, ids, entry.request, entry.mark).catch(error =>
@@ -527,30 +604,65 @@ export function createCollabDelivery(deps: CollabDeliveryDeps) {
     if (waiting.size === 0 && queued.size === 0 && timer) { clearInterval(timer); timer = undefined; }
   }
 
+  async function route(r: CollabDeliveryRequest): Promise<CollabDeliveryStatus> {
+    const id = deliveryKey(r);
+    const mark = deliveryMark(r, now());
+    ledger.touch(id, now());
+    if (mark === undefined) return 'suppressed';
+    // Only what the ledger holds was delivered; what is still waiting or starting answers as it did.
+    if (ledger.get(id)?.mark === mark) return 'duplicate';
+    if (queued.get(id)?.mark === mark) return 'queued';
+    if (handedMark(id) === mark) return 'accepted';
+    const target = find(r);
+    if (typeof target === 'string') return target;
+    if (!deps.channelFor(target.poolKey)) return 'not_hosted';
+    if (busy(target.poolKey) && r.role === 'wake') {
+      queued.set(id, { poolKey: target.poolKey, request: r, mark, since: now() });
+      timer ??= setInterval(() => { void drain(); }, POLL_MS);
+      timer.unref?.();
+      return 'queued';
+    }
+    if (busy(target.poolKey)) {
+      const key = `${r.actor}\0${target.poolKey}`;
+      if (!waiting.has(key)) waiting.set(key, { actor: r.actor, poolKey: target.poolKey, since: now() });
+      timer ??= setInterval(() => { void drain(); }, POLL_MS);
+      timer.unref?.();
+      return 'deferred';
+    }
+    // Handed over before dispatch first waits, so a repeat meanwhile answers `accepted` and sends nothing.
+    void dispatch(target.poolKey, target.ids, r, mark).catch(error =>
+      log({ level: 'error', msg: 'collaboration delivery failed', contract: r.contract_id, error: String(error) }));
+    return 'accepted';
+  }
+
   return {
     async deliver(r: CollabDeliveryRequest): Promise<CollabDeliveryStatus> {
-      const id = deliveryKey(r);
-      const mark = deliveryMark(r, now());
-      ledger.touch(id, now());
-      if (mark === undefined) return 'suppressed';
-      if (queued.get(id)?.mark === mark || ledger.get(id)?.mark === mark || handedMark(id) === mark) return 'duplicate';
-      const target = find(r);
-      if (typeof target === 'string') return target;
-      if (!deps.channelFor(target.poolKey)) return 'not_hosted';
-      if (busy(target.poolKey) && r.role === 'wake') {
-        queued.set(id, { poolKey: target.poolKey, request: r, mark, since: now() });
-        timer ??= setInterval(() => { void drain(); }, POLL_MS);
-        timer.unref?.();
-        return 'queued';
+      const run = r.role === 'wake' ? r.run_id : undefined;
+      if (run === undefined) return route(r);
+      // Expired queued wakes settle their runs before old records go; one still waited on stays.
+      expireQueued();
+      for (const [id, entry] of wakeRuns) {
+        if (now() - entry.since > WAIT_LIMIT_MS && entry.waiters.size === 0) wakeRuns.delete(id);
       }
-      if (busy(target.poolKey)) {
-        const key = `${r.actor}\0${target.poolKey}`;
-        if (!waiting.has(key)) waiting.set(key, { actor: r.actor, poolKey: target.poolKey, since: now() });
-        timer ??= setInterval(() => { void drain(); }, POLL_MS);
-        timer.unref?.();
-        return 'deferred';
-      }
-      return await dispatch(target.poolKey, target.ids, r, mark) ? 'started' : 'not_hosted';
+      // Tracked before the turn is handed over: a channel may refuse it at once.
+      const entry = { key: deliveryKey(r), since: now(), waiters: new Set<(outcome: InternalTurnOutcome) => void>() };
+      wakeRuns.set(run, entry);
+      const status = await route(r);
+      if (status === 'duplicate') settleWakes(entry.key, 'consumed');
+      else if (status !== 'accepted' && status !== 'queued' && wakeRuns.get(run) === entry) wakeRuns.delete(run);
+      return status;
+    },
+    /** The outcome of the wake scheduler run `runId` sent, waiting up to `waitMs` for it to settle. */
+    wakeOutcome(runId: string, waitMs: number): Promise<WakeOutcome> {
+      const run = wakeRuns.get(runId);
+      if (!run) return Promise.resolve('untracked');
+      if (run.outcome) return Promise.resolve(run.outcome);
+      return new Promise(resolve => {
+        const settled = (outcome: InternalTurnOutcome) => { clearTimeout(timeout); resolve(outcome); };
+        const timeout = setTimeout(() => { run.waiters.delete(settled); resolve('pending'); }, waitMs);
+        timeout.unref?.();
+        run.waiters.add(settled);
+      });
     },
     /** Call when a conversation may have become idle (turn result). */
     drain,

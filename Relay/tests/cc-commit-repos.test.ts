@@ -7,9 +7,10 @@ import { describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import {
   CLOSED_COMMON_GIT, CLOSED_WORKTREE_GIT, COMMON_GIT_WRITES, WORKTREE_GIT_WRITES, addCcWriteBoundarySettings, ccBashAccess, ccPiState, ccPiWrites, ccCommitRepoPaths, ccPolicyPaths, ccRepoAccessProblems, ccWriteBoundarySettings,
+  ccWriteDenials, ccWriteGitData, ccWriteRoots,
 } from '../src/cc-write-boundary.js';
 import { ConfigValidationError, validateConfig, type RelayConfig } from '../src/types.js';
 import { createRouter } from '../src/router.js';
@@ -37,11 +38,20 @@ function repository(): { root: string; repo: string } {
 
 const SANDBOX = process.platform === 'darwin' && existsSync('/usr/bin/sandbox-exec') ? '/usr/bin/sandbox-exec' : undefined;
 
-/** Run a command as CC's Bash sandbox would: no writes under `root` except the allowed paths, never the denied ones. */
+/** Every directory above `path`, up to `/`. */
+const ancestors = (path: string): string[] => (dirname(path) === path ? [] : [dirname(path), ...ancestors(dirname(path))]);
+
+/**
+ * Run a command as CC's Bash sandbox would: no writes under `root` except the
+ * allowed paths, never the denied ones, and, as CC's Seatbelt profile does,
+ * no creating or removing any directory or file above a denied path.
+ */
 function sandboxed(root: string, allow: string[], deny: string[], command: string[]) {
   const quoted = (paths: string[]) => paths.map((path) => `(subpath "${path}")`).join(' ');
+  const pinned = [...new Set(deny.flatMap(ancestors))].map((path) => `(literal "${path}")`).join(' ');
   const profile = `(version 1)(allow default)(deny file-write* (subpath "${root}"))`
-    + `(allow file-write* ${quoted(allow)})(deny file-write* ${quoted(deny)})`;
+    + `(allow file-write* ${quoted(allow)})(deny file-write* ${quoted(deny)})`
+    + (pinned ? `(deny file-write-create file-write-unlink ${pinned})` : '');
   return spawnSync(SANDBOX!, ['-p', profile, ...command], { encoding: 'utf8' });
 }
 
@@ -158,6 +168,56 @@ describe('commit repositories in the CC write boundary', () => {
     }
     writeFileSync(join(root, 'other', 'agent-space', 'a.txt'), 'foreign\n');
     expect(sandboxedGit(root, [tree, ...write], deny, join(root, 'other'), 'add', '-A').status).not.toBe(0);
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('commits in the workspace the kernel allocated, with or without commit repositories, and opens no other branch without them', () => {
+    const { root, repo } = repository();
+    const workspace = join(repo, 'agent-space');
+    const branch = 'harness/wi_1/op_1.0';
+    const tree = join(root, 'managed', 'workspace.op_1.0');
+    git(repo, 'worktree', 'add', '-q', '-b', branch, tree);
+    const common = join(repo, '.git');
+    const admin = git(tree, 'rev-parse', '--absolute-git-dir');
+    const ref = join(common, 'refs', 'heads', branch);
+    // The row harness_rewrite/workspaces.py writable() gives for it.
+    const row = { write: [tree, admin, join(common, 'objects'), ref, `${ref}.lock`, join(common, 'logs', 'refs', 'heads', branch)],
+      deny: [join(tree, '.git'), ...['config.worktree', 'commondir', 'gitdir'].map((name) => join(admin, name)),
+        join(common, 'objects', 'pack'), join(common, 'objects', 'info')] };
+    const roots = ccWriteRoots({ workspace, allocatedWorkspaces: [row] });
+    const filesystem = (bash?: ReturnType<typeof ccBashAccess>, gitData = ccWriteGitData([row])) =>
+      (ccWriteBoundarySettings(roots, '/node', ccWriteDenials([row]), bash, 'darwin', gitData) as Record<string, any>)
+        .sandbox.filesystem as { allowWrite: string[]; denyWrite: string[] };
+    const fixed = filesystem();
+    expect(ccWriteGitData([row])).toEqual(row.write.slice(1));
+    // Nothing is denied inside the branch's ref, lock or reflog, so CC does not pin them; the worktree keeps its entries.
+    expect(fixed.denyWrite.filter((path) => row.write.slice(3).some((file) => path.startsWith(`${file}/`)))).toEqual([]);
+    for (const path of [join(tree, '.claude'), join(tree, '.git', 'hooks'), join(workspace, '.claude')]) expect(fixed.denyWrite).toContain(path);
+    if (SANDBOX) {
+      const commit = (fs: { allowWrite: string[]; denyWrite: string[] }, message: string) => {
+        writeFileSync(join(tree, 'agent-space', 'a.txt'), `${message}\n`);
+        return [['add', '-A'], ['commit', '-qm', message]].map((args) => sandboxedGit(root, fs.allowWrite, fs.denyWrite, tree, ...args));
+      };
+      // Before: a policy entry under the ref lock pinned the lock, and the commit could not lock the branch.
+      const [, refused] = commit(filesystem(undefined, []), 'pinned');
+      expect(refused!.status).not.toBe(0);
+      expect(refused!.stderr).toMatch(/cannot lock ref/);
+      for (const [name, fs] of [['allocated only', fixed], ['with commit repositories', filesystem(ccBashAccess({ commitRepos: [repo] }))]] as const) {
+        for (const run of commit(fs, name)) {
+          expect(run.status, `${name}: ${run.stderr}`).toBe(0);
+          // The row opens no packed-refs: Git (2.56) still commits when it cannot take that lock on the way.
+          const refusals = run.stderr.split('\n').filter((line) => /Operation not permitted/.test(line));
+          expect(refusals.filter((line) => !(fs === fixed && line.includes(join(common, 'packed-refs.lock')))), name).toEqual([]);
+        }
+        expect(git(tree, 'log', '-1', '--format=%s')).toBe(name);
+      }
+      // Without commit repositories only this branch's ref opens: no other branch can be made or moved.
+      for (const args of [['branch', 'agent/other'], ['update-ref', 'refs/heads/main', 'HEAD']]) {
+        expect(sandboxedGit(root, fixed.allowWrite, fixed.denyWrite, tree, ...args).status, args.join(' ')).not.toBe(0);
+      }
+      expect(git(repo, 'branch', '--list', 'agent/other')).toBe('');
+      expect(git(repo, 'rev-parse', 'main')).not.toBe(git(tree, 'rev-parse', 'HEAD'));
+    }
     rmSync(root, { recursive: true, force: true });
   });
 

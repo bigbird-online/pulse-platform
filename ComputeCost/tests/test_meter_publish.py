@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from contextlib import redirect_stdout
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import io
 from decimal import Decimal
 import json
@@ -161,6 +161,51 @@ class PublishTests(unittest.TestCase):
         self.assertEqual(publish.money(1), '0.000000000001')
         self.assertEqual(publish.money(5 * 10 ** 12), '5')
 
+    def test_antigravity_rows_are_priced_at_their_model_family(self):
+        """This month's agy rows: Relay Host turns without a turn id, model ids with a thinking level."""
+        snapshot = catalog_snapshot()
+        snapshot['catalog']['data'].append({'id': 'google/gemini-4-neon', 'pricing': {
+            'prompt': '0.000003', 'completion': '0.000015', 'input_cache_read': '0.00000015'}})
+        self.catalog.write_text(json.dumps(snapshot))
+        host = dict(runtime='agy', source='host', granularity='turn', turn_id='', sid='c1')
+        self.f.usage('g1', model='gemini-4-neon-xhigh', tokens=(225907, 2933516, 0, 23625), **host)
+        self.f.usage('g2', model='gemini-4-neon-high', tokens=(10150, 0, 0, 457), request_id='r2', **host)
+        # A Claude step's cache writes are inside its input (extract_host records the class as 0).
+        self.f.usage('c1', model='claude-opus-5-5-high', tokens=(31845, 57551, 0, 3186), request_id='r3', **host)
+        doc = self.build()
+        _validate(doc)
+        conn = publish.connect(self.f.path)
+        try:
+            rows = {r['event_id']: r for r in publish.events(conn, date(2026, 11, 20), date(2026, 11, 21))}
+        finally:
+            conn.close()
+        self.assertEqual({k: (r['state'] == 'unpriced', r['unpriced_reason']) for k, r in rows.items()},
+                         {'g1': (False, None), 'g2': (False, None), 'c1': (False, None)})
+        self.assertEqual({prices.model_key(r['model']) for r in rows.values()},
+                         {'google/gemini-4-neon', 'anthropic/claude-opus-5.5'})
+        cost = self.view(doc)['summary']['cost']
+        # 225907×3e-6 + 2933516×1.5e-7 + 23625×1.5e-5, plus 10150×3e-6 + 457×1.5e-5,
+        # plus 31845×4e-6 + 57551×2e-7 + 3186×2e-5
+        self.assertEqual(Decimal(cost['priced_machine_cash_usd']),
+                         Decimal('1.4721234') + Decimal('0.037305') + Decimal('0.2026102'))
+        self.assertEqual(cost['priced_event_count'], 3)
+        self.assertEqual(cost['unpriced'], [])
+        self.assertNotIn('incomplete_price_or_quantity', cost['reasons'])
+
+    def test_registered_subscriptions_are_published_apart_from_token_cost(self):
+        """Subscription fees stand in their own list; Token cost stays at OpenRouter standard rates."""
+        self.f.claim('t', WI)
+        self.f.usage('e1', tokens=(3, 7, 11, 13))
+        doc = self.build()
+        _validate(doc)
+        antigravity = next(s for s in doc['subscriptions'] if s['id'] == 'antigravity_pro')
+        self.assertEqual(antigravity, {'id': 'antigravity_pro', 'name': 'Antigravity Pro', 'status': 'active_user_confirmed',
+                                       'monthly_amount_usd': '20', 'billing_day': None, 'confirmed_on': '2026-11-29'})
+        self.assertEqual([s['id'] for s in doc['subscriptions']], ['chatgpt_pro_max', 'claude_code', 'antigravity_pro'])
+        # The fee is not spread over usage: the row's amount is its Token cost alone.
+        group = next(g for g in self.view(doc)['groups'] if g['key']['wi'] == WI)
+        self.assertEqual(group['cost']['machine_cash_usd'], '0.0003284')
+
     def test_unpriced_over_eight_is_summarised(self):
         self.f.claim('t', WI)
         for i in range(11):
@@ -188,6 +233,22 @@ class PublishTests(unittest.TestCase):
         self.assertEqual(self.view(doc)['summary']['usage']['source_coverage'], 'unknown')
         self.published(doc)
 
+    def test_inventory_coverage_requires_a_complete_kernel_list(self):
+        for status, items, expected in (
+            ('partial', [WI], 'unknown'),
+            ('complete', [], 'complete'),
+            ('complete', [WI], 'complete'),
+        ):
+            with self.subTest(status=status, items=items):
+                facts = wi_facts(coverage=status)
+                facts['items'] = [item for item in facts['items'] if item['id'] in items]
+                self.facts.write_text(json.dumps(facts))
+                doc = self.build()
+                _validate(doc)
+                self.assertTrue(doc['views'])
+                for view in doc['views']:
+                    self.assertEqual(view['summary']['usage']['wi_inventory_coverage'], expected)
+
     def test_missing_database_is_unavailable(self):
         doc = publish.build(self.root / 'none.sqlite', now=NOW, source_revision=REV, catalog_path=None)
         _validate(doc)
@@ -212,6 +273,7 @@ class PublishTests(unittest.TestCase):
         f.usage('e1')
         f.launch('j', 'scheduled_session', sid='s9', job_id='nightly', job_name='夜跑', entrypoint='automation')
         f.usage('e2', sid='s9', turn_id='')
+        f.claim('bad', 'WI675', sid='s8', listed=False)                         # 证据不可用：未关联
         f.usage('e3', sid='s8', turn_id='')
         doc = self.build()
         groups = {g['key']['wi']: g for g in self.view(doc)['groups']}
@@ -246,6 +308,29 @@ class PublishTests(unittest.TestCase):
         self.assertEqual(prs['status'], 'complete')
         self.published(doc)
 
+    def test_a_published_view_reproduces_its_report_digest(self):
+        # 只有 PR 的 WI（无用量、无验收）在算出 report_sha256 之后才并入视图，并把它的 owner 加进 active_agents。
+        facts = wi_facts()
+        facts['items'].append({**facts['items'][1], 'id': 'wi_20261121_003', 'owner': 'duke', 'completions': [],
+                               'merged_pull_requests': [{**facts['items'][0]['merged_pull_requests'][0],
+                                                         'number': 10}]})
+        self.facts.write_text(json.dumps(facts))
+        self.f.claim('t', WI)
+        self.f.usage('e1')
+        doc = self.build()
+        today = self.view(doc)
+        self.assertEqual([g['key']['wi'] for g in today['pull_request_only_groups']], ['wi_20261121_003'])
+        self.assertIn('duke', today['active_agents'])
+        loaded = self.published(doc)            # 经线上编码、落盘、读取端装载之后
+        for view in loaded['views']:
+            self.assertEqual(publish.report_digest(view), view['report_sha256'], view['period'])
+        # 视图内容被改动（金额、行、水位任一）就对不上 report_sha256
+        changed = json.loads(json.dumps(self.view(loaded)))
+        changed['summary']['usage']['event_count'] += 1
+        self.assertNotEqual(publish.report_digest(changed), changed['report_sha256'])
+        moved = {**self.view(loaded), 'watermark': today['watermark'] + 1}
+        self.assertNotEqual(publish.report_digest(moved), moved['report_sha256'])
+
     def test_prices_load_appends_on_change_only(self):
         conn = publish.connect(self.f.path)
         try:
@@ -277,6 +362,7 @@ class PublishTests(unittest.TestCase):
         f.claim('t', WI)
         for i in range(97):
             f.usage(f'k{i}')
+        f.claim('bad', 'WI675', sid='lost', listed=False)
         f.usage('u1', sid='lost', turn_id='')
         f.usage('u2', sid='lost', turn_id='', request_id='x')
         f.usage('p1', model='nope')
@@ -284,7 +370,7 @@ class PublishTests(unittest.TestCase):
         diag = publish.diagnostics(rows)
         self.assertEqual(diag['unlinked_top'][0]['session_id'], 'lost')
         self.assertEqual(diag['unlinked_top'][0]['event_count'], 2)
-        self.assertEqual(diag['unlinked_top'][0]['reason'], 'no_turn')
+        self.assertEqual(diag['unlinked_top'][0]['reason'], 'declared_wi_unknown')
         self.assertEqual(diag['unpriced_top'][0]['reason'], 'price_unavailable')
         result = publish.anomaly_ratios(rows)
         self.assertEqual(result['event_ratio'], '0.030000')
@@ -307,11 +393,12 @@ class PublishTests(unittest.TestCase):
                                            explanations={'codex/gpt-x': {'usd': '2', 'events': 4, 'reason': '缺原始记录'}})
         self.assertEqual((explained['gap_unexplained_usd'], explained['gap_unexplained_events']), ('0', 0))
 
-    def test_undeclared_is_reported_apart_and_not_an_anomaly(self):
+    def test_undeclared_is_reported_apart_from_unassigned_with_its_cost_complete(self):
+        """未声明 WI 单独计数，是要处理的归属缺口；金额完整，不进未关联与计价原因。"""
         f = self.f
-        f.origin('h1', 'human', '2026-11-20T01:00:00.000Z', sid='hs')
-        f.usage('u1', sid='hs', turn_id='h1', at='2026-11-20T01:10:00.000Z')          # 人类请求未声明
-        f.usage('x1', sid='lost', turn_id='')                                          # 真正未关联
+        f.usage('u1', sid='hs', turn_id='h1', at='2026-11-20T01:10:00.000Z')          # 会话没有任何 WI 证据
+        f.claim('bad', 'WI675', sid='lost', listed=False)
+        f.usage('x1', sid='lost', turn_id='')                                          # 证据不可用：未关联
         f.claim('t', WI)
         f.usage('k1')
         doc = self.build()
@@ -319,7 +406,7 @@ class PublishTests(unittest.TestCase):
         groups = {g['key']['wi']: g for g in self.view(doc)['groups']}
         undeclared = groups['undeclared']
         self.assertEqual(undeclared['attribution']['sources']['undeclared']['event_count'], 1)
-        self.assertEqual(undeclared['cost']['reasons'], [])               # 不算异常：金额完整
+        self.assertEqual(undeclared['cost']['reasons'], [])               # 金额完整，不报计价原因
         self.assertIsNotNone(undeclared['cost']['machine_cash_usd'])
         self.assertEqual(groups['unassigned']['cost']['reasons'], ['attribution_unknown'])
         usage = self.view(doc)['summary']['usage']

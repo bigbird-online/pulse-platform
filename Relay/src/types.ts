@@ -39,7 +39,7 @@ export interface AgentConfig {
   ccModel?: string;
   /** Emergency per-agent CC process mode override. Default is provider-aware auto mode. */
   ccMode?: CCMode;
-  /** CC prompt trims that cost something (`cc-session-settings.ts`); absent keeps CC's default prompt. Legacy `cc` runtime only (not `cc-sdk`); a change reaches new sessions only. */
+  /** CC prompt trims that cost something (`cc-session-settings.ts`); absent keeps CC's default prompt. Legacy `cc` runtime only (not `cc-sdk`); a change reaches new sessions only. Scheduled CC runs of the Agent's principal apply `gitStatus` alone. */
   ccPrompt?: import('./cc-session-settings.js').CcPromptOptions;
   runtime?: ConversationRuntimeId; // conversation runtime; default 'codex' (codex-defaults.ts)
   conversationRuntimePreference?: ConversationRuntimeId[]; // TG conversation runtime fallback order
@@ -87,6 +87,45 @@ export function harnessPrincipalForAgent(agent: Pick<AgentConfig, 'id' | 'harnes
     throw new ConfigValidationError(`Agent "${agent.id}" has an invalid Harness principal`);
   }
   return principal;
+}
+
+/**
+ * The `ccPrompt` that every Agent of one Harness principal shares, for its
+ * scheduled CC runs. Channel aliases that differ give none: CC's default prompt.
+ * An Agent whose principal cannot be resolved is skipped, as in `ownerIsolation`:
+ * it proves nothing about this owner and must not stop the owner's job.
+ */
+export function principalCcPrompt(
+  agents: Array<Pick<AgentConfig, 'id' | 'harnessAgentId' | 'ccPrompt'>>, principal: string,
+): import('./cc-session-settings.js').CcPromptOptions | undefined {
+  const owned = agents.filter(agent => {
+    try { return harnessPrincipalForAgent(agent) === principal; } catch {
+      console.warn(`[ccPrompt] skipped Agent "${agent.id}": its Harness principal cannot be resolved`);
+      return false;
+    }
+  });
+  const prompts = [...new Set(owned.map(agent => JSON.stringify(agent.ccPrompt
+    ? { systemPrompt: agent.ccPrompt.systemPrompt, gitStatus: agent.ccPrompt.gitStatus } : null)))];
+  return prompts.length === 1 ? JSON.parse(prompts[0]!) ?? undefined : undefined;
+}
+
+/**
+ * `principalCcPrompt` over a Router's current Agents: the one resolver the resident Relay and
+ * `relay-jobs run --local` share. It never throws: a scheduled run (Codex too) starts with CC's
+ * default prompt rather than fail on a ccPrompt it cannot resolve.
+ */
+export function ccPromptFromRouter(router: {
+  getAllUsers(): Array<{ userId: string }>;
+  getAgents(userId: string): Array<Pick<AgentConfig, 'id' | 'harnessAgentId' | 'ccPrompt'>>;
+}): (owner: string) => import('./cc-session-settings.js').CcPromptOptions | undefined {
+  return owner => {
+    try {
+      return principalCcPrompt(router.getAllUsers().flatMap(user => router.getAgents(user.userId)), owner);
+    } catch (error) {
+      console.warn(`[ccPrompt] owner "${owner}" keeps CC's default prompt: ${error instanceof Error ? error.message : String(error)}`);
+      return undefined;
+    }
+  };
 }
 
 export interface UserConfig {
@@ -253,10 +292,30 @@ export interface ConversationRuntimeSessionBinding {
 
 export type ConversationTurnEffect = 'no-effect' | 'read-only-effect' | 'side-effect-observed';
 
-/**
- * One turn handed to the conversation runtime: its place in the arrival order
- * and its admission receipt.
- */
+/** Local conversation epoch; cancellation invalidates late recovery work, not WI authority. */
+export interface RecoveryEpoch {
+  readonly signal: AbortSignal;
+  isCurrent(): boolean;
+}
+
+/** Permission to submit new recovery work; admission does not extend this permission. */
+export interface RecoveryTicket extends RecoveryEpoch {
+  readonly poolKey: string;
+  canSubmit(): boolean;
+}
+
+export interface RecoveryControl extends RecoveryTicket {
+  /** ready opens this key; retry/failed keep it blocked for an explicit canonical retry. */
+  finish(outcome: 'ready' | 'retry' | 'failed'): Promise<void>;
+}
+
+/** Local bot registration ownership; stopping/replacing the bot retires this owner. */
+export interface RecoveryOwner { isCurrent(): boolean }
+
+/** Host recovery operations are registered synchronously, then run in order per conversation. */
+export type RecoveryTaskRunner = (poolKey: string, operation: (ticket: RecoveryTicket) => void | Promise<unknown>, owner?: RecoveryOwner) => Promise<void>;
+
+/** One turn's place in arrival order and its runtime admission receipt. */
 export interface TurnArrival {
   /** Process-wide monotonic arrival number (see nextTurnSeq). Orders turns
    *  recorded at shutdown across the barrier and the runtime queues, and
@@ -266,14 +325,18 @@ export interface TurnArrival {
    *  shutdown hands over for resume: the barrier, a runtime queue, a runtime's
    *  dispatch preparation or its in-flight turn. */
   accepted(): void;
+  /** Runtime dispatch failed before admission; the durable owner keeps its record for retry. */
+  failed?(error: unknown): void;
   /** A durable record upstream (channel intake journal, pending list or
    *  durable entry) holds the turn until `accepted`; the switch barrier then
    *  withholds the receipt instead of recording the turn itself. */
   owned?: boolean;
-  /** Sent by the channel resume pass (its resume prompt or a pending-list
-   *  record): passes while the maintenance barrier holds other turns back
-   *  for that pass. */
+  /** Host recovery traffic: channel resume/pending replay or a rollover
+   *  bootstrap (including timer, command and inbound recovery). It may pass
+   *  the recovery gate, but never an actual maintenance/switch/shutdown hold. */
   resume?: boolean;
+  /** Conversation-scoped recovery liveness ticket; not WI authority. Cancellation never acknowledges the turn. */
+  recovery?: RecoveryTicket;
 }
 
 /** What a channel may attach to a turn it submits. */
@@ -282,8 +345,10 @@ export interface TurnSubmitOptions {
   seq?: number;
   /** Admission receipt; see TurnArrival.accepted. */
   onAccepted?: () => void;
-  /** Set by the channel resume pass; see TurnArrival.resume. */
+  /** Host recovery traffic; see TurnArrival.resume. */
   resume?: boolean;
+  /** The recovery attempt that owns this turn; checked again after any wait. */
+  recovery?: RecoveryTicket;
 }
 
 export interface ConversationTurnContext {
@@ -301,14 +366,18 @@ export interface ConversationTurnContext {
    *  a runtime process, a replay into a replacement process included, with the
    *  session and mode of the process that receives it. */
   prepareInput?: (message: StreamJsonMessage, receiver: TurnInputReceiver) => StreamJsonMessage;
+  /** The receiving session's latest WI for the declaration reminder, if known (ContextRolloverHints.declared). */
+  declaredWi?: (sessionId: string | undefined) => string | undefined;
 }
 
 /** The runtime process a turn's input is written to: the native session it
- *  was started with (exact in CC print mode before its init arrives) and its
- *  CC mode. */
+ *  was started with (exact in CC print mode before its init arrives), its
+ *  CC mode, and whether it offers request_compact. */
 export interface TurnInputReceiver {
   sessionId: string;
   mode?: 'print' | 'interactive';
+  /** The process registered request_compact (CC print mode with the compact server). */
+  compactEntry?: boolean;
 }
 
 /** Per-agent auth/endpoint selection for the cc-sdk runtime. Pure config; the
@@ -423,6 +492,33 @@ export interface DeliveryReceipt {
   deliveredAt?: string;
 }
 
+/** CC print mode: a turn attempt's main-thread occupancy (input + cache creation + cache read tokens of its
+ *  last main-thread assistant record), committed by that attempt's own successful result. */
+export interface ContextUsage {
+  tokens: number;
+  /** The result's session_id, when it names one. */
+  sessionId?: string;
+}
+
+/** Print mode: an Agent's confirmed request_compact, for the process that confirmed it (cc-compact.ts). */
+export interface CompactRequestEvent {
+  /** The session the process was spawned with. */
+  sessionId: string;
+  /** The process's spawn instance. */
+  instance: string;
+  note: string;
+  /** The process's compactions when the request was confirmed. */
+  boundaries: number;
+}
+
+/** Print mode: the compaction a compact turn ran is done, in the process that ran it (pool.ts observeCompactDone). */
+export interface CompactDoneEvent {
+  /** The session the process was spawned with. */
+  sessionId: string;
+  /** The process's spawn instance. */
+  instance: string;
+}
+
 export interface ContextSoftWarningEvent {
   tenantId: string;
   sessionId: string;
@@ -496,6 +592,10 @@ export interface CCProcess {
   restartWindowStart: number;
   /** Digest of the WI runtime usage binding injected into this child, if any. */
   usageBindingSha256?: string;
+  /** This spawn's own identity: a respawn of the same session is another instance. */
+  instance?: string;
+  /** The child registered request_compact (print mode with the compact server). */
+  compactEntry?: boolean;
 }
 
 // --- Fallback Context ---
@@ -514,9 +614,15 @@ export interface FallbackContext {
 // --- Spawn Configuration ---
 
 export interface SpawnConfig {
+  /** Adoption-only mutation fence; never permission to cross a recovery gate. */
+  adoptionFence?: RecoveryEpoch;
+  /** Liveness of this recovery spawn; adapters must check before adopting or persisting it. */
+  recoveryTicket?: RecoveryTicket;
   /** Original Host handover transport; never a business execution grant. */
   nativeHandoverRef?: string;
   tenantId: string;
+  /** The channel this conversation is launched for (conversationLaunch); its native proofs name it as the entry. */
+  conversationEntry?: 'telegram' | 'feishu';
   workspace: string;
   sessionId: string;
   maxTurns?: number;           // default 1000
@@ -628,6 +734,8 @@ export interface PoolOptions {
   sessionWiMcp?: import('./cc-session-wi-mcp.js').CcSessionWiMcp;
   /** Directory of each CC session's starting `ccPrompt` (cc-prompt-record.ts); default `<Relay dataDir>/cc-prompt-sessions`. */
   ccPromptRecordDir?: string;
+  /** ComputeCost's WI evidence root holding each session's current-WI pointer (runtime/session-wi-current.mjs); tests only. */
+  wiEvidenceRoot?: string;
 }
 
 export type TokenTier = 'primary' | 'fallback';
@@ -664,7 +772,10 @@ export interface Pool {
   /** Write raw keystrokes to an interactive CC's PTY stdin (e.g. AskUserQuestion
    *  answers). Optional so lightweight mocks stay valid; createPool always provides it. */
   injectInput?(tenantId: string, text: string): Promise<void>;
-  kill(tenantId: string): Promise<void>;
+  prepareCustody?(tenantId?:string,intent?:import('./turn-custody.js').CustodyIntent):import('./turn-custody.js').CustodyBatch[];
+  custodyKeys?():string[];
+  releaseCustody?():void;
+  kill(tenantId: string,options?:import('./turn-custody.js').RuntimeKillOptions): Promise<void>;
   killAll(): Promise<void>;
   get(tenantId: string): CCProcess | undefined;
   getAll(): CCProcess[];
@@ -687,6 +798,12 @@ export interface Pool {
   on(event: 'turn-effect', handler: (tenantId: string, effect: ConversationTurnEffect) => void): void;
   on(event: 'stream-delta', handler: (tenantId: string, delta: string, correlationId?: string) => void): void;
   on(event: 'native-trace', handler: (tenantId: string, trace: Record<string, unknown>) => void): void;
+  /** Print mode: the occupancy a turn attempt committed with its own successful result (ContextUsage). */
+  on(event: 'context-usage', handler: (tenantId: string, usage: ContextUsage) => void): void;
+  /** Print mode: a request_compact confirmed by its turn's own successful result. */
+  on(event: 'compact-request', handler: (tenantId: string, request: CompactRequestEvent) => void): void;
+  /** Print mode: the compaction a compact turn ran is done, with that turn's own successful result. */
+  on(event: 'compact-done', handler: (tenantId: string, done: CompactDoneEvent) => void): void;
   /** Emit relay-shutdown session-end for all active processes. Returns notified tenantIds. */
   emitShutdown(): Set<string>;
   /** Wait up to timeoutMs for all busy sessions to transition out of busy
@@ -883,7 +1000,10 @@ export interface PersistedSession {
    *  Replayed after that turn's resume; each is removed once the runtime
    *  accepted it. `seq` is the turn's arrival number (absent in records from
    *  before it existed). */
-  pendingMaintenanceTurns?: Array<{ queuedAt: number; seq?: number; message: StreamJsonMessage }>;
+  pendingMaintenanceTurns?: Array<{ queuedAt: number; seq?: number; message: StreamJsonMessage;
+    /** The human input proof bound to `message` when it was recorded; bound again on replay
+     *  only after Host custody verifies it (verifiedHumanInputProof). The text stays the human's. */
+    humanInput?: { ref: string; observedAtMs: number } }>;
   /** Crash-safe private host plan. Raw runtime identity remains local Relay state and
    * is never projected into Harness or Git. */
   pendingWorkItemEntry?: PendingWorkItemEntry;
@@ -908,6 +1028,7 @@ export interface PersistedSession {
   forcedSessionResets?: Array<{
     sessionId: string;
     resetAt: string;
+    pendingTurns?: NonNullable<PersistedSession['pendingMaintenanceTurns']>;
     binding?: ActiveWorkItemRuntimeBinding;
   }>;
   /** A signed Host stop revoked local execution before canonical settlement.
@@ -991,11 +1112,21 @@ export interface JobRunObservation {
   artifactVerified?: boolean;
   /** This run's own `agent.verify` outcome; absent when no verify ran. */
   verifyStatus?: 'passed' | 'failed';
+  /** The separately sent Feishu template caption (`delivery.caption`); absent when none was sent. */
+  captionStatus?: 'sent' | 'failed';
   /** First 500 characters of a skipping gate's output. */
   skipSummary?: string;
   skipped?: boolean;
   deferred?: boolean;
+  /** What started the run; absent in receipts written before it was recorded. */
+  trigger?: JobTriggerSource;
+  /** The run's own reason code (`JobResult.reasonCode`), e.g. `wake_not_delivered`. */
+  reasonCode?: string;
 }
+
+export type JobSchedule =
+  | { expr: string; at?: undefined; tz: string }   // 5-field cron expression; tz is an IANA zone
+  | { at: string; expr?: undefined; tz: string };  // ISO-8601 instant with Z or offset; tz is for display
 
 export interface ScheduledJob {
   id: string;                         // Unique ID, kebab-case
@@ -1015,10 +1146,12 @@ export interface ScheduledJob {
   wake?: { workItemId: string };
   /** Created through the Agent's own `pulse_jobs` tool (agent-jobs.ts); only such jobs it edits. */
   managedBy?: 'agent';
-  schedule: {
-    expr: string;                     // 5-field cron expression
-    tz: string;                       // IANA timezone, e.g. "Asia/Shanghai"
-  };
+  /**
+   * Either a recurring `expr` or a one-time `at`, never both. A one-time job is
+   * a plan of one slot: the scheduler records its claim in `_state.onceFiredFor`
+   * and never fires that instant again.
+   */
+  schedule: JobSchedule;
   agent: {
     workspace: string;                // CC process cwd (determines CLAUDE.md persona)
     prompt: string;                   // Task instruction injected into Agent
@@ -1136,6 +1269,8 @@ export interface ScheduledJob {
     failureAlerted?: boolean;
     /** Scheduled slots that hit the subscription limit, each run again after it resets. */
     quotaRetries?: QuotaRetry[];
+    /** The `schedule.at` a one-time job's run was claimed for; equal to it, the job is spent. */
+    onceFiredFor?: string;
   };
 }
 
@@ -1145,6 +1280,8 @@ export interface QuotaRetry {
   definitionHash?: string;            // definition the slot is retried under
   notBefore: string;                  // ISO8601, reset plus margin
   attempts: number;                   // retries scheduled for this slot so far
+  /** The attempt a retry run was started for, written before it starts: never started again. */
+  startedAttempt?: number;
 }
 
 /** Internal result of a single job execution (not persisted to JSON) */
@@ -1170,6 +1307,8 @@ export interface JobResult {
   deferredReason?: string;
   /** Outcome of `agent.verify` when it ran for this run; absent when it did not run. */
   verifyStatus?: 'passed' | 'failed';
+  /** The separately sent Feishu template caption (`delivery.caption`); absent when none was sent. */
+  captionStatus?: 'sent' | 'failed';
   /** ISO reset instant of a subscription limit read from stdout or stderr. */
   quotaResetAt?: string;
 }

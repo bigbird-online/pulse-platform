@@ -1,3 +1,4 @@
+import type {RuntimeKillOptions,CustodyBatch,CustodyIntent} from './turn-custody.js';
 import { stripRelaySecrets } from './relay-secrets.js';
 import {codexCoreArguments,forgetNativeProofOnExit,nativeCoreRuntime,observeNativeSession} from './native-core-runtime.js';
 import { reasoningControl } from './reasoning-control.js';
@@ -14,7 +15,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { recordQueuedAtShutdown } from './shutdown-interrupts.js';
+import { persistCustodyStrict, recordQueuedAtShutdown } from './shutdown-interrupts.js';
 import { nextTurnSeq } from './maintenance-barrier.js';
 import type { ChildProcess } from 'node:child_process';
 import type { StateManager, StreamJsonMessage, SessionEndReason, ConversationTurnContext } from './types.js';
@@ -298,9 +299,9 @@ export function createCodexConversationRuntime(
     return yoloDefaultByTenant.get(tenantId) ?? false;
   }
 
-  function persistThreadId(tenantId: string, threadId: string): void {
+  function persistThreadId(tenantId: string, threadId: string,proc:CodexProcess): void {
     const existing = options.stateManager?.getSession(tenantId);
-    if (!existing) return;
+    if (!existing||existing.sessionId!==proc.sessionId||processes.get(tenantId)!==proc) return;
     options.stateManager?.updateSession(tenantId, {
       codexThreadId: threadId,
       runtime: 'codex',
@@ -337,7 +338,8 @@ export function createCodexConversationRuntime(
   function processNext(tenantId: string): void {
     const proc = processes.get(tenantId);
     // After the shutdown began no queued turn starts in the stopping process.
-    if (shuttingDown || !proc || proc.state === 'dead' || proc.state === 'busy') return;
+    if(custodyFrozen||frozenCustodyKeys.has(tenantId)||shuttingDown||!proc||proc.state==='dead'||proc.state==='busy')return;
+    if(proc.queue[0]?.turn?.arrival?.recovery&&!proc.queue[0].turn.arrival.recovery.isCurrent())return;
     const item = proc.queue.shift();
     if (!item) return;
     // An internal delivery runs only in the conversation it was routed to.
@@ -349,6 +351,8 @@ export function createCodexConversationRuntime(
     }
     void runTurn(tenantId, proc, item);
   }
+
+  const transferredProcesses=new WeakSet<CodexProcess>();
 
   function finalizeTurn(
     tenantId: string,
@@ -388,8 +392,6 @@ export function createCodexConversationRuntime(
       fallbackText = '';
     }
 
-    cleanupAttachments(params.attachments);
-    rmSync(params.tempDir, { recursive: true, force: true });
 
     if (fallbackText && params.pendingAssistant && fallbackText !== params.pendingAssistant.text) {
       emitter.emit('response', tenantId, { type: 'work_process',
@@ -450,6 +452,14 @@ export function createCodexConversationRuntime(
       emitter.emit('exit', tenantId, 0, exitMetadata);
     }
 
+    // Error listeners can synchronously hand the active queue to a fallback.
+    // Its caller then owns both the head and tail attachment paths.
+    if(!transferredProcesses.has(proc)){
+      const kept=proc.queue.flatMap(item=>item.attachments.map(attachment=>attachment.path));
+      for(const attachment of params.attachments)if(attachment.cleanupRoot&&kept.some(path=>path.startsWith(attachment.cleanupRoot!)))attachment.cleanup=false;
+      cleanupAttachments(params.attachments);
+    }
+    rmSync(params.tempDir,{recursive:true,force:true});
     processNext(tenantId);
   }
 
@@ -535,7 +545,7 @@ export function createCodexConversationRuntime(
     // Codex declares once per session; the thread's own rollout is the record.
     const guarded = proc.sessionWiGuard && !(proc.codexThreadId && codexSessionDeclared(
       (sourceBoundary ?? captureCodexSourceBoundary(sessionsRoot, proc.codexThreadId))?.prefix?.bytes))
-      ? withSessionWiReminder({ type: 'user', content: item.prompt }).content as string
+      ? withSessionWiReminder({ ...item.message, content: item.prompt }).content as string
       : item.prompt;
     // Codex reads outside its write roots anyway; a new thread learns the shared
     // repositories and its standing grants once. Its write roots stay as they are.
@@ -646,7 +656,7 @@ export function createCodexConversationRuntime(
         if(child.pid) observeNativeSession(child.pid,event.thread_id,tenantId,'codex',proc.sessionId);
         if (!proc.codexThreadId) {
           proc.codexThreadId = event.thread_id;
-          persistThreadId(tenantId, event.thread_id);
+          persistThreadId(tenantId, event.thread_id,proc);
         }
         return;
       }
@@ -718,13 +728,39 @@ export function createCodexConversationRuntime(
     child.stdin?.end();
   }
 
+  let custodyFrozen=false;
+  const frozenCustodyKeys=new Set<string>();
+  const resumeCustody=new WeakSet<CodexProcess>();
+  function custodyKeys():string[]{return [...processes].filter(([,proc])=>proc.queue.length).map(([key])=>key);}
+  function prepareCustody(tenantId?:string,intent:CustodyIntent='cancel'):CustodyBatch[]{
+    if(tenantId===undefined)custodyFrozen=true;
+    const keys=tenantId===undefined?[...processes.keys()]:[tenantId];
+    return keys.flatMap(key=>{
+      frozenCustodyKeys.add(key);const proc=processes.get(key);if(!proc)return [];
+      const queued=[...proc.queue];
+      const batch:CustodyBatch={tenantId:key,runtime:'codex' as const,binding:{isCurrent:()=>processes.get(key)===proc,sessionId:()=>proc.sessionId},turns:queued.map(row=>({message:row.message,queuedAt:row.queuedAt,seq:row.seq,turn:row.turn})),
+        ...(intent==='resume'&&proc.currentItem?{interruption:{messageText:proc.currentItem.prompt.trim()}}:{}),
+        confirm(){if(!options.stateManager)throw new Error('Codex custody persistence unavailable');persistCustodyStrict(options.stateManager,[batch]);},
+        commit(owner){
+          if(intent==='resume')resumeCustody.add(proc);
+          const kept=queued.flatMap(row=>row.attachments.map(a=>a.path));
+          for(const a of proc.currentItem?.attachments??[])if(a.cleanupRoot&&kept.some(path=>path.startsWith(a.cleanupRoot!)))a.cleanup=false;
+          for(const row of queued){const index=proc.queue.indexOf(row);if(index>=0)proc.queue.splice(index,1);}
+        }};return [batch];
+    });
+  }
   let shuttingDown = false;
   const adapter: ConversationRuntimeAdapter = {
     id: 'codex',
     admitsTurns: true,
     fencesInternalTurns: true,
     async spawn(config: ConversationSpawnConfig): Promise<ConversationProcess> {
+      const check=()=>{if(custodyFrozen||frozenCustodyKeys.has(config.tenantId))throw new Error('runtime_custody_frozen');if((config.adoptionFence&&!config.adoptionFence.isCurrent())||(config.recoveryTicket&&(!config.recoveryTicket.isCurrent()||!config.recoveryTicket.canSubmit())))throw new Error('recovery_cancelled');};
+      if(custodyFrozen||custodyKeys().includes(config.tenantId))throw new Error('runtime_custody_frozen');
+      frozenCustodyKeys.delete(config.tenantId);
+      check();
       const standing = await standingAccessFor(config.harnessAgentId);
+      check();
       const existing = processes.get(config.tenantId);
       if (existing && existing.state !== 'dead') {
         throw new Error(`Process already exists for tenant ${config.tenantId}`);
@@ -760,6 +796,7 @@ export function createCodexConversationRuntime(
       return proc;
     },
     async send(tenantId: string, message: StreamJsonMessage, turn?: ConversationTurnContext): Promise<void> {
+      if(custodyFrozen||frozenCustodyKeys.has(tenantId))throw new Error('runtime_custody_frozen');
       const proc = processes.get(tenantId);
       if (!proc || proc.state === 'dead') {
         throw new Error(`No active codex conversation process for tenant ${tenantId}`);
@@ -809,17 +846,25 @@ export function createCodexConversationRuntime(
     async listThinkingLevels(): Promise<import('./types.js').ConversationReasoningLevel[]> {
       return reasoningControl('codex').levels();
     },
-    async kill(tenantId: string): Promise<void> {
-      const proc = processes.get(tenantId);
-      if (!proc) return;
-      proc.state = 'dead';
-      if (proc.currentItem) cleanupAttachments(proc.currentItem.attachments);
-      for (const item of proc.queue) cleanupAttachments(item.attachments);
-      proc.queue = [];
-      if (proc.currentChild && !proc.currentChild.killed) {
-        try { proc.currentChild.kill('SIGTERM'); } catch { /* ignore */ }
+    prepareCustody,
+    custodyKeys,
+    releaseCustody(){custodyFrozen=false;for(const key of [...frozenCustodyKeys])if(!custodyKeys().includes(key))frozenCustodyKeys.delete(key);},
+    async kill(tenantId:string,killOptions?:RuntimeKillOptions):Promise<void>{
+      const proc=processes.get(tenantId),batches=prepareCustody(tenantId,'cancel');
+      const transferring=killOptions?.queueDisposition==='transfer';
+      const rows=batches.flatMap(batch=>batch.turns);
+      if(!transferring&&rows.length){
+        if(options.stateManager)persistCustodyStrict(options.stateManager,batches);
+        else if(rows.some(row=>row.turn?.arrival))throw new Error('Cannot retain admitted Codex turns without session state');
       }
-      processes.delete(tenantId);
+      for(const batch of batches)batch.commit(transferring?'fallback-runtime':options.stateManager?'durable-pending':'cancelled');
+      if(!proc)return;
+      if(transferring)transferredProcesses.add(proc);
+      proc.state='dead';
+      if(proc.currentItem&&!transferring&&!resumeCustody.has(proc))cleanupAttachments(proc.currentItem.attachments);
+      if(!transferring&&!options.stateManager)for(const row of rows)cleanupAttachments((row.message.attachments??[]) as ConversationAttachment[]);
+      if(proc.currentChild&&!proc.currentChild.killed){try{proc.currentChild.kill('SIGTERM');}catch{}}
+      if(processes.get(tenantId)===proc)processes.delete(tenantId);
     },
     async killAll(): Promise<void> {
       await Promise.all(Array.from(processes.keys(), (tenantId) => adapter.kill(tenantId)));

@@ -2,6 +2,7 @@
 from __future__ import annotations
 import base64
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 import hashlib
 import json
 from pathlib import Path
@@ -213,9 +214,25 @@ def usage_metrics(document, *, now=None):
 
 
 
-# undeclared: a human request that declared no WI (not an anomaly; kept apart from unattributed).
-ATTRIBUTION_SOURCES = {'declared', 'holder_supplement', 'exploration', 'scheduled_job', 'classified', 'undeclared',
-                       'unattributed'}
+# The pulse_stats_cost_dashboard/v1 source values: a reader rejects the whole snapshot on any other, so
+# this set is frozen. classified is a launch record on a named WI's row, elsewhere confirmed non-WI work.
+# undeclared: a session with no WI evidence that is not a scheduled job (to be resolved; kept apart from unattributed).
+ATTRIBUTION_SOURCES = frozenset({'declared', 'holder_supplement', 'exploration', 'scheduled_job', 'classified',
+                                 'undeclared', 'unattributed'})
+# The row detail's optional attribution_sources split v1 values further (pulse_meter publish.V1_SOURCE):
+# launch (a Relay launch record) and workspace (the managed workspace path) both publish as classified.
+EXACT_SOURCES = {'launch': 'classified', 'workspace': 'classified'}
+
+
+def _source_rows(sources, allowed):
+    if not isinstance(sources, dict) or not set(sources) <= allowed:
+        raise ValueError('invalid attribution sources')
+    for row in sources.values():
+        if (not isinstance(row, dict) or set(row) != {'event_count', 'priced_machine_cash_usd'}
+                or type(row['event_count']) is not int or row['event_count'] < 1
+                or row['priced_machine_cash_usd'] is None):
+            raise ValueError('invalid attribution source amount')
+        _money(row['priced_machine_cash_usd'])
 
 
 def _attribution(group):
@@ -227,14 +244,19 @@ def _attribution(group):
     if not isinstance(value, dict) or set(value) != ({'sources', 'job'} if is_job else {'sources'}):
         raise ValueError('invalid attribution sources')
     sources = value['sources']
-    if not isinstance(sources, dict) or not set(sources) <= ATTRIBUTION_SOURCES:
-        raise ValueError('invalid attribution sources')
-    for row in sources.values():
-        if (not isinstance(row, dict) or set(row) != {'event_count', 'priced_machine_cash_usd'}
-                or type(row['event_count']) is not int or row['event_count'] < 1
-                or row['priced_machine_cash_usd'] is None):
-            raise ValueError('invalid attribution source amount')
-        _money(row['priced_machine_cash_usd'])
+    _source_rows(sources, ATTRIBUTION_SOURCES)
+    detail = group.get('detail')
+    exact = detail.get('attribution_sources') if isinstance(detail, dict) else None
+    if exact is not None:
+        _source_rows(exact, ATTRIBUTION_SOURCES | set(EXACT_SOURCES))
+        folded = {}
+        for name, row in exact.items():
+            count, amount = folded.get(EXACT_SOURCES.get(name, name), (0, Decimal(0)))
+            folded[EXACT_SOURCES.get(name, name)] = (count + row['event_count'],
+                                                     amount + Decimal(row['priced_machine_cash_usd']))
+        if folded != {name: (row['event_count'], Decimal(row['priced_machine_cash_usd']))
+                      for name, row in sources.items()}:
+            raise ValueError('exact attribution sources must fold into the published ones')
     if 'usage' in group and sum(r['event_count'] for r in sources.values()) != group['usage']['event_count']:
         raise ValueError('attribution sources must partition the row usage')
     if is_job:

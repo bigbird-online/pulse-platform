@@ -7,8 +7,8 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import fcntl
-import json
 import os
+import re
 from pathlib import Path
 import subprocess
 from typing import TYPE_CHECKING
@@ -17,8 +17,9 @@ if TYPE_CHECKING:
     from .pi_dispatch import PiDispatch
 
 from .model import Json, Query, encoded
-from .native_compute import (LAUNCH_FENCE, RUNNER, checksum, runner_bytes, launch_config,
-                             session_proof, unspawned, write_exclusive)
+from .native_compute import (LAUNCH_FENCE, RUNNER, checksum, json_object, runner_bytes,
+                             launch_config, session_matches, session_proof, unspawned,
+                             write_exclusive)
 from .runtime_presence import boot_identity, process_stamp, process_state
 
 
@@ -58,12 +59,12 @@ def recover(adapter: PiDispatch, *, proc: Path = Path("/proc")) -> list[Json]:
         if (candidate is None or view["candidates"]["active"] != effect["candidate_id"] or candidate["verification"] is not None
                 or observation_blocks_effect(view, effect["effect_id"])):
             continue
-        root = adapter.directory(effect)
-        if not (root / "launch.json").exists():
-            continue  # The existing effect dispatcher owns first launch.
         detail: Json = {"candidate_id": effect["candidate_id"], "assignment_id": effect["assignment_id"],
                         "native_session_id": effect["native_session_id"], "verdict": None}
         try:
+            root = adapter.directory(effect)
+            if not (root / "launch.json").exists():
+                continue  # The existing effect dispatcher owns first launch.
             fd = os.open(root / ".continuation.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
             with os.fdopen(fd, "rb") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
@@ -75,7 +76,17 @@ def recover(adapter: PiDispatch, *, proc: Path = Path("/proc")) -> list[Json]:
 
 
 def continue_locked(adapter: PiDispatch, effect: Json, root: Path, proc: Path) -> Json:
-    config = launch_config(root)
+    from .native_launch import INPUTS_ENV, MANIFEST_ENV
+    from .pi_dispatch import DIFFERS, inputs_changed
+
+    # The journal's manifest governs; without one (a dispatch begun by an
+    # earlier program) the directory's configuration is read as before.
+    manifest = adapter.journal_manifest(effect)
+    if manifest is None:
+        config = launch_config(root)
+        config_sha256 = checksum((root / "launch-config.json").read_bytes())
+    else:
+        config, config_sha256 = manifest.config, manifest.sha256
     if (config["effect_id"] != effect["effect_id"] or config["candidate_id"] != effect["candidate_id"]
             or config["native_session_id"] != effect["native_session_id"]):
         raise ValueError("Assignment differs")
@@ -95,10 +106,7 @@ def continue_locked(adapter: PiDispatch, effect: Json, root: Path, proc: Path) -
         # is not absence proof; only winning O_EXCL below proves non-execution.
         marker_path = last / 'launch.json'
         if marker_path.exists():
-            marker = json.loads(marker_path.read_bytes())
-            at = (datetime.fromisoformat(marker['at']).timestamp() if marker.get('at')
-                  else marker_path.stat().st_mtime)
-            if datetime.now(timezone.utc).timestamp() - at < 60:
+            if datetime.now(timezone.utc).timestamp() - launched_at(marker_path) < 60:
                 return {'state': 'unknown', 'reason': 'original_launch_result_unconfirmed',
                         'retry_after_seconds': 60}
         # The native wrapper MUST exclusively create and fsync spawn.json before
@@ -118,7 +126,7 @@ def continue_locked(adapter: PiDispatch, effect: Json, root: Path, proc: Path) -
         # can still write and exec (see empty_proof_unspawned): never continue.
         return {'state': 'unknown', 'reason': 'original_launch_result_unconfirmed'}
     # Here an empty proof means the wrapper failed before exec (see unspawned).
-    receipt: Json = json.loads(raw) if raw else {}
+    receipt: Json = json_object(raw) if raw else {}
     if raw and (receipt["effect_id"] != effect["effect_id"]
                 or receipt["native_session_id"] != config["native_session_id"]):
         raise ValueError("Process assignment differs")
@@ -130,19 +138,31 @@ def continue_locked(adapter: PiDispatch, effect: Json, root: Path, proc: Path) -
         for p in [root, *prior])
     if len(files) != 1 and not never_started:
         return {"state": "unknown", "reason": "original_session_unavailable"}
-    if files:
+    changed = inputs_changed(root)
+    if changed is not None:
+        return {"state": "failure", "reason": changed}  # Its verdict is void: never continued.
+    if files and manifest is not None:
+        matched = session_matches(root, files[0], config["native_session_id"], manifest.proof())
+        if matched is False:
+            return {"state": "failure", "reason": DIFFERS}
+        if matched is None:
+            return {"state": "unknown", "reason": "original_session_unavailable"}
+    elif files:
+        # The session's opening records anchor the selection and configuration.
         session_proof(root, files[0], config)
+    elif manifest is None:
+        # Nothing but this directory names what an unsealed first launch would run.
+        return {"state": "failure", "reason": "legacy_unsealed_never_started"}
     # Cumulative retries are bounded per installed adapter version. A changed
     # deployment can repair a deterministic failure without resetting history.
+    # A past attempt whose version is unreadable counts against this one.
     resource = runner_bytes()
-    same_version = [p for p in prior if not (p / 'launch-config.json').exists()
-                    or json.loads((p / "launch-config.json").read_bytes())["runner_sha256"] == checksum(resource)]
+    same_version = [p for p in prior if attempt_runner(p) in {checksum(resource), None}]
     if len(same_version) >= 4:
         return {"state": "interrupted", "reason": "repair_verifier_runtime_retry_budget_exhausted", "attempts": len(prior)}
     now = datetime.now(timezone.utc)
     if prior and (last / 'launch.json').exists():
-        marker = json.loads((last / "launch.json").read_bytes())
-        elapsed = (now - datetime.fromisoformat(marker["at"])).total_seconds()
+        elapsed = now.timestamp() - launched_at(last / "launch.json")
         if elapsed < min(1800, 30 * 2 ** (len(same_version))):
             return {"state": "interrupted", "reason": "continuation_backoff", "attempts": len(prior)}
     # Recheck facts and original process immediately before making an intention.
@@ -157,27 +177,68 @@ def continue_locked(adapter: PiDispatch, effect: Json, root: Path, proc: Path) -
         return {"state": "settled", "reason": "original_responsibility_no_longer_pending"}
     if presence(receipt, proc) != "absent":
         return {"state": "unknown", "reason": "original_process_presence_changed"}
+    # No process of this directory runs: rebuild its launch files from the
+    # journal, or verify an earlier program's against it.
+    handed: dict[str, str] = {}
+    if manifest is not None:
+        refused = adapter.materialize(root, effect, manifest)
+        if refused is not None:
+            return {"state": "failure", **refused[1]}
+    else:
+        inputs = adapter.legacy_inputs(effect, root)
+        if inputs is None:
+            return {"state": "failure", "reason": "legacy_continuation_inputs_differ"}
+        # The wrapper checks these journal digests again; the directory has none.
+        handed[INPUTS_ENV] = encoded(inputs).decode()
     attempt = f"{len(prior) + 1:06d}"
     target = attempts / attempt
     target.mkdir(mode=0o700)
     adapter.fixed_file(target / RUNNER, resource)
     adapter.fixed_file(target / "launch-config.json", encoded({**config,
         "argv": [config["argv"][0], str(target / RUNNER)], "runner_sha256": checksum(resource),
-        "original_config_sha256": checksum((root / "launch-config.json").read_bytes()),
+        "original_config_sha256": config_sha256,
         "session_file": str(files[0]) if files else None, "attempt": attempt}))
     adapter.fixed_file(target / "launch.json", encoded({"effect_id": effect["effect_id"],
         "candidate_id": effect["candidate_id"], "phase": "launch_requested", "at": now.isoformat(),
         "previous_process": receipt.get("process"),
         "previous_launch_fenced": receipt.get('schema') == LAUNCH_FENCE,
         "previous_launch_failed_before_exec": not raw,
-        "boot": boot_identity(proc)}))
+        "boot": boot_identity(proc), "runner_sha256": checksum(resource)}))
     from .pi_dispatch import dispatch_environment
 
     environment = {**dispatch_environment(), "PI_CODING_AGENT_DIR": config["agent_dir"],
-        "HARNESS_REWRITE_DISPATCH": effect["effect_id"], "HARNESS_REWRITE_ATTEMPT": attempt}
+        "HARNESS_REWRITE_DISPATCH": effect["effect_id"], "HARNESS_REWRITE_ATTEMPT": attempt,
+        MANIFEST_ENV: config_sha256, **handed}
     with (target / "native-output.jsonl").open("xb") as out:
         subprocess.Popen([adapter.policy["python"], "-I", "-B", "-c",
             "import sys; sys.path.insert(0, sys.argv[1]); from harness_rewrite.native_launch import main; main()",
             str(adapter.bundle), str(root), attempt], cwd=root, env=environment,
             stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
     return {"state": "continuation_requested", "reason": "same_assignment_same_session", "attempt": attempt}
+
+
+def launched_at(marker: Path) -> float:
+    """When the launch intention `marker` was made: its recorded time, else
+    (an older, unreadable or damaged record) its modification time."""
+    try:
+        at = json_object(marker.read_bytes())["at"]
+        if isinstance(at, str):
+            return datetime.fromisoformat(at).timestamp()
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return marker.stat().st_mtime
+
+
+def attempt_runner(attempt: Path) -> str | None:
+    """The runner SHA-256 a past attempt launched: its launch intention records
+    it; an older attempt's configuration names it. None when neither holds a
+    SHA-256 (64 lowercase hex digits): the caller counts that attempt against
+    the installed runner."""
+    for name in ("launch.json", "launch-config.json"):
+        try:
+            value = json_object((attempt / name).read_bytes()).get("runner_sha256")
+        except (OSError, ValueError):
+            continue
+        if isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value):
+            return value
+    return None

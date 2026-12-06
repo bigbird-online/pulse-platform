@@ -94,6 +94,18 @@ class StoreTest(unittest.TestCase):
         store.write_rows(conn, [("wi_claims", {**claim, "status": "rejected"})])
         store.write_rows(conn, [("wi_claims", {**claim, "status": "pending"})])
         self.assertEqual(conn.execute("SELECT status FROM wi_claims").fetchone()[0], "rejected")
+        # 解析规则修正后重读：同一调用此前误判为 accepted，读到 rejected 即改
+        conn = self.db("claim-fix.sqlite")
+        for status in ("accepted", "rejected", "accepted"):
+            store.write_rows(conn, [("wi_claims", {**claim, "status": status})])
+        self.assertEqual(conn.execute("SELECT status FROM wi_claims").fetchone()[0], "rejected")
+
+    def test_claim_wi_spelling(self):
+        self.assertEqual(store.claim_wi("wi_20261015_769"), "wi_20261015_769")
+        self.assertEqual(store.claim_wi("WI_20261015_769"), "wi_20261015_769")
+        self.assertEqual(store.claim_wi("none"), "none")
+        for value in ("WI675", "WI769", "wi_2026101_769", "ccf1_" + "0" * 64, "", None, 7):
+            self.assertEqual(store.claim_wi(value), "invalid")
 
     def test_receipt_and_workspace_idempotent(self):
         conn = self.db()
@@ -127,6 +139,40 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(store.write_rows(conn, [("session_entrypoints", {**base, "entrypoint": "cli"})])["session_entrypoints"], 0)
         store.write_rows(conn, [("session_entrypoints", {**base, "entrypoint": "sdk"})])
         self.assertEqual(sorted(r[0] for r in conn.execute("SELECT entrypoint FROM session_entrypoints")), ["cli", "sdk"])
+
+    def test_concurrent_first_open_of_an_old_db_migrates_once(self):
+        """两个连接同时首次打开缺 parser_version 的旧库：一个迁移时另一个等写锁、重读表结构后继续，不报重复列。"""
+        import sqlite3
+        import threading
+        import time
+        from pulse_meter import publish
+        conn = self.db()
+        conn.execute("ALTER TABLE wi_claims DROP COLUMN parser_version")
+        conn.close()
+        for opener in (lambda p: store.connect(p, node="n1"), publish.connect):
+            with self.subTest(opener):
+                other = sqlite3.connect(self.path, isolation_level=None)
+                other.execute("BEGIN IMMEDIATE")          # 另一个连接正在迁移：已改表、尚未提交
+                other.execute("ALTER TABLE wi_claims ADD COLUMN parser_version INTEGER NOT NULL DEFAULT 0")
+                errors, done = [], []
+
+                def open_db():
+                    try:
+                        opened = opener(self.path)
+                        done.append({r[1] for r in opened.execute("PRAGMA table_info(wi_claims)")})
+                        opened.close()
+                    except Exception as exc:              # noqa: BLE001 - 回归要看到原始错误
+                        errors.append(exc)
+
+                thread = threading.Thread(target=open_db)
+                thread.start()
+                time.sleep(0.5)                           # 让它读到旧表结构并等在写锁上
+                other.execute("COMMIT")
+                thread.join(30)
+                other.execute("ALTER TABLE wi_claims DROP COLUMN parser_version")   # 下一个子用例重新从旧库开始
+                other.close()
+                self.assertEqual(errors, [])
+                self.assertIn("parser_version", done[0])
 
 if __name__ == "__main__":
     unittest.main()

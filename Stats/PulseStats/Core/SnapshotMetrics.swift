@@ -73,8 +73,11 @@ enum MetricID {
     static let ccUsedPercent = "relay.cc.used_percent"
     static let ccResetsAt = "relay.cc.resets_at"
     static let ccFiveHourUsedPercent = "relay.cc.5h_used_percent"
+    static let ccFiveHourResetsAt = "relay.cc.5h_resets_at"
     static let codexUsedPercent = "relay.codex.used_percent"
     static let codexResetsAt = "relay.codex.resets_at"
+    static let codexFiveHourUsedPercent = "relay.codex.5h_used_percent"
+    static let codexFiveHourResetsAt = "relay.codex.5h_resets_at"
     /// Grok account weekly pool, read by the cost publisher. Not per-bot cost.
     static let grokUsedPercent = "relay.grok.used_percent"
     static let grokResetsAt = "relay.grok.resets_at"
@@ -136,6 +139,8 @@ enum MetricID {
     static let wiStalled = "harness.wi.stalled"
     static let wiInFlight = "harness.wi.in_flight"
     static let workBoard = "work.board"
+    /// 「产线 · PR审核与合并」：首行汇总来源与件数，其后在途 PR 与最近合并（`pipeline.py`）。
+    static let pipeline = "pipeline.pull_requests"
     static let handoffPending = "harness.handoff.pending"
 
     /// 聚合时跳过的坏 YAML 记录数。**只在 > 0 时才存在**——生产者那侧写着
@@ -273,10 +278,12 @@ struct InFlightWorkItem: Equatable, Identifiable, Sendable {
     let createdAt: Date?
     /// Current effective workflow profile proven by SCL. Missing/ambiguous proof stays nil.
     let workflowProfile: String?
+    /// A child WI's parent (kernel `parent`); nil for every other WI and for older exporters.
+    let parent: String?
     var summaryLine: String {
         let value = owner.trimmingCharacters(in: .whitespacesAndNewlines)
         let person = value == "?" || value.isEmpty ? "负责人未提供"
-            : value.prefix(1).uppercased() + value.dropFirst()
+            : StatsFormat.agentName(value)
         return person + " · " + workItemID
     }
     var statusAgeText: String {
@@ -319,6 +326,7 @@ struct InFlightWorkItem: Equatable, Identifiable, Sendable {
         title = row["title"]?.string ?? workItemID
         status = row["status"]?.string ?? "?"
         owner = row["owner"]?.string ?? "?"
+        parent = row["parent"]?.string.flatMap { $0.isEmpty ? nil : $0 }
     }
 }
 
@@ -367,12 +375,6 @@ extension SnapshotMetrics {
     var sessionUsage: [SessionUsage]? {
         guard let rows = rows(MetricID.bySession) else { return nil }
         return rows.compactMap(SessionUsage.init(row:)).sorted { $0.outputTokens > $1.outputTokens }
-    }
-
-    /// Sessions for one agent. v2-D will hang the drill-down off this; v2-C only
-    /// uses it to caption the leaderboard rows.
-    func sessions(for agent: String) -> [SessionUsage] {
-        (sessionUsage ?? []).filter { $0.agent == agent }
     }
 
     var stalledWorkItems: [StalledWorkItem]? {

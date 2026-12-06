@@ -40,7 +40,7 @@ modified: 2026-10-20
 
 每个原生来源记录入口：
 
-- Relay 写会话证明时加 `entry`：从自身会话键得出 `telegram` 或 `feishu`，无法解析的键记 `relay`；
+- Relay 写对话证明（含 agy 的保留记录）时加 `entry`，取该次运行的启动渠道：频道启动对话时按 Agent 的频道凭据定下 `telegram` 或 `feishu`，运行时管理器在拉起运行时之前记下，运行时启动中写的证明即已带上；每次启动各自持有这条记录：该次启动失败或被取消（含按会话键取消恢复），仍由它持有时恢复上一次运行的渠道；运行被结束或被适配器空闲回收即清除；迟到的失败、取消或清理只动自己持有的记录，不覆盖后继运行。没有记下渠道时按会话键回退：带 `:feishu` 后缀的记 `feishu`，不带后缀的记 `telegram`（只配飞书的 Agent 的飞书对话也用不带后缀的键，所以必须靠启动渠道）；无法解析为会话键的记 `relay`；
 - 早于本字段的 Relay 证明记 `relay`；
 - Relay 调度器拉起的 CC、Codex（含 cc-interactive）记 `scheduler`；
 - 无 Relay 证明的 CC、Codex、独立 Pi 记 `cli`；
@@ -105,6 +105,8 @@ macOS 不向非 root 读取者公开系统平台程序（如 `/bin/zsh`）的环
 主身合同（`main_only: true`）的只写 Agent 接收方带 `target_work_item_id`：接收方在自己的哪个 WI 上处理。它不能是发起合同的 WI，也不能用于完整责任或精确会话接收方；违反时返回 `invalid_input`。不写时，内核在发起前读取该 Agent 持有的进行中 WI（可读、非子 WI、不是发起合同的 WI）：恰有一个就记为它的 `target_work_item_id`；没有或多于一个返回 `invalid_input`，原因列出候选 WI 与标题（至多 10 个），或说明可改为指定对方的具体会话。记入合同后，该 WI 是否存在、由谁持有，在投递时读取。
 
 `offer_collaboration` 必须写 `main_only`（布尔）：`true` 表示只由主身（与人类对话的常驻会话）处理，`false` 表示可由自动任务（如收件箱定时任务唤起的会话，即分身）处理。合同要用到对方正在进行的工作（未合并改动、手上的授权、在推进的 WI）或需要写权限时写 `true`；只读、只依赖 main 上已有内容就能办完时写 `false`。缺省返回 `invalid_input`，原因写明这条判据与主身接收方的 WI 写法。该字段出现前发起的合同按 `false` 读取。`reassign_collaboration` 可选写 `main_only`，不写沿用原合同的值；主身合同的只写 Agent 接收方同样按上文选定 `target_work_item_id`。Relay 定时任务拉起的会话（来源 `entry` 为 `scheduler`）答复主身合同返回 `authority_denied`。
+
+定时任务分身升级给主身：Relay 定时任务拉起的会话（`entry` 为 `scheduler`，由 Relay 写在证明目录的调度证明认定，不读会话自报）不持有 WI。草稿 WI 没有持有者，owner Agent 的任何会话（含定时任务会话）照旧以 owner 身份发合同、撤回与改派，不记 `escalation`。进行中 WI 上，未持有的会话不能发合同，唯一例外是本 Agent 为 owner、且由本 Agent 某个会话持有时，定时任务会话发一份 `kind: request`、`main_only: true` 的合同，接收方恰为本 Agent（只写 `{"actor"}`），`target_work_item_id` 写本 WI，`resources` 不超出本 WI。合同记 `escalation: true`，只由当前持有本 WI 的会话答复（接受、拒绝、退回、完成都一样；rollover 后由接任会话答复），本 Agent 的其它会话答复返回 `authority_denied`，`list` 的 `awaiting_response` 与 `inspect` 的 `next_action` 也只对持有会话列出；Agent 级收件箱（`collaboration-inbox`）仍列出它，按目标 WI 投给持有会话。持有会话不再算请求方，答复后以持有者身份结清：选项不含 `resend`（不能发回给自己），退回为 `reassign`（改派别的 Agent）、`withdraw`、`adopt_partial`，拒绝为 `reassign`、`withdraw`，完成为 `adopt`；发起的分身与其它定时任务会话都不能答复或撤回。其余情形（发给别的 Agent、`main_only: false`、`delegate`、多个接收方、精确会话接收方、别的目标 WI、非 owner 的定时任务、非定时任务的未持有会话）照旧返回 `authority_denied`，原因 `Current responsible owner/holder is required`；owner 的定时任务会话被拒时原因另写这条用法；范围超出返回 `Contract exceeds current resource scope`。
 
 只写会话或节点之一返回 `invalid_input`。`request` 与 `delegate` 的接收方可在任何节点，也可以是发起会话自己的 Agent，例如 ChatGPT 上的 hestia 会话请 ownermac 上的 hestia 会话调查；此时写完整三元组必须不同于发起会话，否则返回 `invalid_input`。`responsibility` 改变执行持有者，与 `rollover` 相同只接受本节点的一个确切会话：只写 Agent 返回 `invalid_input`，其它节点返回 `domain_conflict`（需迁移）；接收方属发起方自己的 Agent 时返回 `invalid_input`，同一 Agent 内移交执行权用 `rollover` 或 `/wi continue`。
 

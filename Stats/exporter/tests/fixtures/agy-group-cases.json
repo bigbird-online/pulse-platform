@@ -1,0 +1,346 @@
+{
+ "_comment": "Publisher -> snapshot -> App: test_agy_quota.py renders each document and expects `published`; PanelViewModelTests reads `published` and expects `menu` (the Gemini group's weekly window) and `summaries`.",
+ "now": "2026-11-26T10:33:00Z",
+ "observed": "2026-11-26T10:23:00+00:00",
+ "cases": [
+  {
+   "name": "Argon weekly window reset while the others are spent",
+   "groups": [
+    {
+     "name": "Gemini Models",
+     "buckets": [
+      {
+       "window": "weekly",
+       "remaining_fraction": 0.0,
+       "resets_at": 1796187495
+      },
+      {
+       "window": "5h",
+       "disabled": true
+      }
+     ]
+    },
+    {
+     "name": "Claude and GPT models",
+     "buckets": [
+      {
+       "window": "weekly",
+       "remaining_fraction": 0.0,
+       "resets_at": 1796187495
+      },
+      {
+       "window": "5h",
+       "disabled": true
+      }
+     ]
+    },
+    {
+     "name": "Gemini 4 Argon",
+     "buckets": [
+      {
+       "window": "weekly",
+       "remaining_fraction": 0.4,
+       "resets_at": 1795689120
+      }
+     ]
+    }
+   ],
+   "menu": "100%",
+   "summaries": {
+    "Gemini": "周 / 5 小时配额：100% / —",
+    "Claude/GPT": "周 / 5 小时配额：100% / —",
+    "Argon": "周 / 5 小时配额：未知 / —"
+   },
+   "published": [
+    {
+     "group": "Gemini Models",
+     "window": "weekly",
+     "remaining_fraction": 0.0,
+     "resets_at": 1796187495
+    },
+    {
+     "group": "Gemini Models",
+     "window": "5h",
+     "disabled": true
+    },
+    {
+     "group": "Claude and GPT models",
+     "window": "weekly",
+     "remaining_fraction": 0.0,
+     "resets_at": 1796187495
+    },
+    {
+     "group": "Claude and GPT models",
+     "window": "5h",
+     "disabled": true
+    },
+    {
+     "group": "Gemini 4 Argon",
+     "window": "weekly",
+     "withheld": "quota_window_elapsed"
+    }
+   ]
+  },
+  {
+   "name": "Gemini weekly window reset with its 5-hour bucket disabled",
+   "groups": [
+    {
+     "name": "Gemini Models",
+     "buckets": [
+      {
+       "window": "weekly",
+       "remaining_fraction": 0.0,
+       "resets_at": 1795689120
+      },
+      {
+       "window": "5h",
+       "disabled": true
+      }
+     ]
+    },
+    {
+     "name": "Claude and GPT models",
+     "buckets": [
+      {
+       "window": "weekly",
+       "remaining_fraction": 0.0,
+       "resets_at": 1796187495
+      },
+      {
+       "window": "5h",
+       "disabled": true
+      }
+     ]
+    }
+   ],
+   "menu": "—",
+   "summaries": {
+    "Claude/GPT": "周 / 5 小时配额：100% / —",
+    "Gemini": "周 / 5 小时配额：未知 / 未知"
+   },
+   "published": [
+    {
+     "group": "Claude and GPT models",
+     "window": "weekly",
+     "remaining_fraction": 0.0,
+     "resets_at": 1796187495
+    },
+    {
+     "group": "Claude and GPT models",
+     "window": "5h",
+     "disabled": true
+    },
+    {
+     "group": "Gemini Models",
+     "window": "weekly",
+     "withheld": "quota_window_elapsed"
+    }
+   ]
+  },
+  {
+   "name": "every group spent",
+   "groups": [
+    {
+     "name": "Gemini Models",
+     "buckets": [
+      {
+       "window": "weekly",
+       "remaining_fraction": 0.0,
+       "resets_at": 1796187495
+      },
+      {
+       "window": "5h",
+       "disabled": true
+      }
+     ]
+    },
+    {
+     "name": "Claude and GPT models",
+     "buckets": [
+      {
+       "window": "weekly",
+       "remaining_fraction": 0.0,
+       "resets_at": 1796187495
+      },
+      {
+       "window": "5h",
+       "disabled": true
+      }
+     ]
+    },
+    {
+     "name": "Gemini 4 Argon",
+     "buckets": [
+      {
+       "window": "weekly",
+       "remaining_fraction": 0.0,
+       "resets_at": 1796187495
+      }
+     ]
+    }
+   ],
+   "menu": "100%",
+   "summaries": {
+    "Gemini": "周 / 5 小时配额：100% / —",
+    "Claude/GPT": "周 / 5 小时配额：100% / —",
+    "Argon": "周 / 5 小时配额：100% / —"
+   },
+   "published": [
+    {
+     "group": "Gemini Models",
+     "window": "weekly",
+     "remaining_fraction": 0.0,
+     "resets_at": 1796187495
+    },
+    {
+     "group": "Gemini Models",
+     "window": "5h",
+     "disabled": true
+    },
+    {
+     "group": "Claude and GPT models",
+     "window": "weekly",
+     "remaining_fraction": 0.0,
+     "resets_at": 1796187495
+    },
+    {
+     "group": "Claude and GPT models",
+     "window": "5h",
+     "disabled": true
+    },
+    {
+     "group": "Gemini 4 Argon",
+     "window": "weekly",
+     "remaining_fraction": 0.0,
+     "resets_at": 1796187495
+    }
+   ]
+  },
+  {
+   "name": "a tiny positive remainder is not spent",
+   "groups": [
+    {
+     "name": "Gemini Models",
+     "buckets": [
+      {
+       "window": "weekly",
+       "remaining_fraction": 1e-19,
+       "resets_at": 1796187495
+      },
+      {
+       "window": "5h",
+       "remaining_fraction": 1e-19,
+       "resets_at": 1795697895
+      }
+     ]
+    },
+    {
+     "name": "Claude and GPT models",
+     "buckets": [
+      {
+       "window": "weekly",
+       "remaining_fraction": 0.0,
+       "resets_at": 1796187495
+      },
+      {
+       "window": "5h",
+       "disabled": true
+      }
+     ]
+    }
+   ],
+   "menu": "99%",
+   "summaries": {
+    "Gemini": "周 / 5 小时配额：99% / 99%",
+    "Claude/GPT": "周 / 5 小时配额：100% / —"
+   },
+   "published": [
+    {
+     "group": "Gemini Models",
+     "window": "weekly",
+     "remaining_fraction": 1e-19,
+     "resets_at": 1796187495
+    },
+    {
+     "group": "Gemini Models",
+     "window": "5h",
+     "remaining_fraction": 1e-19,
+     "resets_at": 1795697895
+    },
+    {
+     "group": "Claude and GPT models",
+     "window": "weekly",
+     "remaining_fraction": 0.0,
+     "resets_at": 1796187495
+    },
+    {
+     "group": "Claude and GPT models",
+     "window": "5h",
+     "disabled": true
+    }
+   ]
+  },
+  {
+   "name": "unused Claude/GPT buckets are full with no reset time",
+   "groups": [
+    {
+     "name": "Gemini Models",
+     "buckets": [
+      {
+       "window": "weekly",
+       "remaining_fraction": 0.8312,
+       "resets_at": 1796187495
+      },
+      {
+       "window": "5h",
+       "remaining_fraction": 0.9024,
+       "resets_at": 1795697895
+      }
+     ]
+    },
+    {
+     "name": "Claude and GPT models",
+     "buckets": [
+      {
+       "window": "weekly",
+       "remaining_fraction": 1.0
+      },
+      {
+       "window": "5h",
+       "remaining_fraction": 1.0
+      }
+     ]
+    }
+   ],
+   "menu": "16%",
+   "summaries": {
+    "Gemini": "周 / 5 小时配额：16% / 9%",
+    "Claude/GPT": "周 / 5 小时配额：0% / 0%"
+   },
+   "published": [
+    {
+     "group": "Gemini Models",
+     "window": "weekly",
+     "remaining_fraction": 0.8312,
+     "resets_at": 1796187495
+    },
+    {
+     "group": "Gemini Models",
+     "window": "5h",
+     "remaining_fraction": 0.9024,
+     "resets_at": 1795697895
+    },
+    {
+     "group": "Claude and GPT models",
+     "window": "weekly",
+     "remaining_fraction": 1.0
+    },
+    {
+     "group": "Claude and GPT models",
+     "window": "5h",
+     "remaining_fraction": 1.0
+    }
+   ]
+  }
+ ]
+}

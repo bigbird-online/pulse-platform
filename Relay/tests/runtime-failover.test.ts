@@ -17,12 +17,12 @@ function result(runtime: RuntimeId, overrides: Partial<BatchRunResult> = {}): Ba
 
 describe('scheduled job runtime failover', () => {
   it('appends every other runtime after a declared preference unless strict', () => {
-    expect(failoverRuntimes(['codex'], false)).toEqual(['codex', 'cc']);
-    expect(failoverRuntimes(['cc'], false)).toEqual(['cc', 'codex']);
-    expect(failoverRuntimes(['codex', 'cc'], false)).toEqual(['codex', 'cc']);
+    expect(failoverRuntimes(['codex'], false)).toEqual(['codex', 'cc', 'agy']);
+    expect(failoverRuntimes(['cc'], false)).toEqual(['cc', 'codex', 'agy']);
+    expect(failoverRuntimes(['codex', 'cc'], false)).toEqual(['codex', 'cc', 'agy']);
     expect(failoverRuntimes(['cc'], true)).toEqual(['cc']);
-    expect(failoverRuntimes(undefined, false)).toEqual(['codex', 'cc']);
-    expect(failoverRuntimes([], false)).toEqual(['codex', 'cc']);
+    expect(failoverRuntimes(undefined, false)).toEqual(['codex', 'cc', 'agy']);
+    expect(failoverRuntimes([], false)).toEqual(['codex', 'cc', 'agy']);
     expect(failoverRuntimes(undefined, true)).toBeUndefined();
   });
 

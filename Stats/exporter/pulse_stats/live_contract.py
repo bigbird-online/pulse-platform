@@ -466,6 +466,9 @@ DECISION_REQUEST_SHARD_MONTHS = 13
 MAX_ALERT_GROUPS = 200
 # Longest slice of the source message carried into the alert reason.
 ALERT_MESSAGE_CHARS = 220
+# Upper bound for the multi-line original carried as ``detail`` on owner-action
+# (act) escalation alerts; the one-line ``reason`` excerpt above is unchanged.
+ALERT_DETAIL_CHARS = 1200
 
 # Everything is stored and compared in UTC; this is the clock the owner reads.
 # It is a fixed offset on purpose rather than the machine's local zone: the

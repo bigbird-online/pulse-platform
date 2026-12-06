@@ -9,7 +9,7 @@ import unittest
 
 ROOT=Path(__file__).resolve().parents[3]
 sys.path[:0]=[str(ROOT/'Stats/exporter'),str(ROOT/'ComputeCost')]
-from pulse_stats.codex_quota import account_ref, projection, validate, QuotaError, read_account_quota, read_account_identity
+from pulse_stats.codex_quota import account_ref, five_hour, projection, validate, QuotaError, read_account_quota, read_account_identity
 from pulse_stats.cost_dashboard import attach_cost_dashboard
 from pulse_compute_cost.stats_dashboard import build_dashboard, publish_dashboard
 from pulse_compute_cost.ledger import UsageLedger
@@ -53,6 +53,14 @@ class AccountQuotaTests(unittest.TestCase):
         with self.assertRaisesRegex(QuotaError,'quota_outside_current_window'):validate(earlier,NOW)
         native=self.limits();native['rateLimitsByLimitId']['codex']['secondary']['resetsAt']=int(NOW.timestamp())
         with self.assertRaisesRegex(QuotaError,'invalid_quota_window'):projection(native,'a'*64,NOW)
+    def test_five_hour_window_is_reported_only_inside_its_window(self):
+        value=projection(self.limits(),'a'*64,NOW)
+        self.assertEqual(five_hour(value,NOW),(20,None))
+        self.assertEqual(five_hour(value,NOW+timedelta(hours=1)),(None,'quota_window_elapsed'))
+        earlier=dict(value,observed_at=(NOW-timedelta(hours=5)).isoformat())
+        self.assertEqual(five_hour(earlier,NOW),(None,'quota_outside_current_window'))
+        native=self.limits();del native['rateLimitsByLimitId']['codex']['primary']
+        self.assertEqual(five_hour(projection(native,'a'*64,NOW),NOW),(None,'five_hour_window_unavailable'))
     def test_missing_week_or_bad_quantities_stay_unknown(self):
         for key,value in [('usedPercent',True),('usedPercent',float('nan')),('resetsAt',None),('windowDurationMins',0)]:
             native=self.limits();native['rateLimitsByLimitId']['codex']['secondary'][key]=value

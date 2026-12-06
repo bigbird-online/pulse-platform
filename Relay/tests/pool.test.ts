@@ -12,6 +12,7 @@ import type { PersistedSession } from '../src/types.js';
 import { resolveToolFileOutboxPath } from '../src/tool-file-outbox.js';
 import type { SpawnConfig, StreamJsonMessage } from '../src/types.js';
 import { INTERNAL_TURN_REFUSED, fencedInternalTurn, watchInternalTurn } from '../src/internal-turn-fence.js';
+import { TurnCustodyTransferred } from '../src/turn-custody.js';
 
 // --- Mock child_process ---
 
@@ -281,8 +282,12 @@ describe('pool.spawn', () => {
     const allowedTools = args[args.indexOf('--allowed-tools') + 1];
     expect(allowedTools).toContain('Agent');
     expect(allowedTools).toContain('Task');
-    // AskUserQuestion is no longer globally disallowed — intercepted by Feishu channel.
-    expect(args).not.toContain('--disallowed-tools');
+    // AskUserQuestion stays (the Feishu channel intercepts it); the tools a Relay Agent cannot use go.
+    const disallowed = args.slice(args.indexOf('--disallowed-tools') + 1, args.indexOf('--disallowed-tools') + 13);
+    expect(disallowed).toEqual(['Workflow', 'ScheduleWakeup', 'CronCreate', 'CronDelete', 'CronList', 'RemoteTrigger',
+      'DesignSync', 'NotebookEdit', 'Agent(statusline-setup)', 'EnterWorktree', 'ExitWorktree', 'PushNotification']);
+    expect(args[args.indexOf('--disallowed-tools') + 13]?.startsWith('--')).toBe(true);
+    expect(args).not.toContain('AskUserQuestion');
     expect(opts.cwd).toBe('/opt/PULSE/Tenants/member-000/');
   });
 
@@ -634,8 +639,12 @@ describe('pool.spawn', () => {
     const allowedTools = args[args.indexOf('--allowed-tools') + 1];
     expect(allowedTools).toContain('Agent');
     expect(allowedTools).toContain('Task');
-    // AskUserQuestion is no longer globally disallowed — intercepted by Feishu channel.
-    expect(args).not.toContain('--disallowed-tools');
+    // AskUserQuestion stays (the Feishu channel intercepts it); the tools a Relay Agent cannot use go.
+    const disallowed = args.slice(args.indexOf('--disallowed-tools') + 1, args.indexOf('--disallowed-tools') + 13);
+    expect(disallowed).toEqual(['Workflow', 'ScheduleWakeup', 'CronCreate', 'CronDelete', 'CronList', 'RemoteTrigger',
+      'DesignSync', 'NotebookEdit', 'Agent(statusline-setup)', 'EnterWorktree', 'ExitWorktree', 'PushNotification']);
+    expect(args[args.indexOf('--disallowed-tools') + 13]?.startsWith('--')).toBe(true);
+    expect(args).not.toContain('AskUserQuestion');
     expect(opts.cwd).toBe('/opt/PULSE/Tenants/member-000/');
     interactivePool.dispose();
   });
@@ -1178,6 +1187,62 @@ describe('pool.send', () => {
     interactivePool.dispose();
     rmSync(workspace, { recursive: true, force: true });
     rmSync(dirname(sessionFile), { recursive: true, force: true });
+  });
+
+  it('writes a multi-line interactive /compact to the PTY as one line, submitted once', async () => {
+    const proc = createMockProcess();
+    const writeSpy = vi.spyOn(proc.stdin, 'write');
+    mockSpawn.mockReturnValue(proc);
+    const workspace = mkdtempSync(join(tmpdir(), 'relay-pool-interactive-compact-lines-'));
+    const interactivePool = createPool({
+      cleanupIntervalMs: 999999,
+      ccMode: 'interactive',
+      interactiveWarmupMs: 0,
+      interactiveSubmitDelayMs: 0,
+      interactiveAcceptTimeoutMs: 1000,
+      interactiveSlashCommandSettleMs: 10,
+      killTimeoutMs: 1,
+    });
+    try {
+      await interactivePool.spawn({ ...baseConfig, workspace });
+      writeSpy.mockClear();
+      await interactivePool.send('member-000', { type: 'human', content: '/compact 只留结论\n- PR 列表 \r\n\n- 下一步' });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      const writes = writeSpy.mock.calls.map((call) => call[0]?.toString() ?? '');
+      // A bare LF or CR in the PTY is Enter: the command goes as one line, then one CR submits it.
+      expect(writes).toContain('/compact 只留结论 - PR 列表 - 下一步');
+      expect(writes.filter((write) => write === '\r')).toHaveLength(1);
+      expect(writes.join('').replace(/\r$/, '')).not.toMatch(/[\r\n]/);
+    } finally {
+      interactivePool.dispose();
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
+  it('writes an interactive /compact that arrives with an image as its words only, no image note', async () => {
+    const proc = createMockProcess();
+    const writeSpy = vi.spyOn(proc.stdin, 'write');
+    mockSpawn.mockReturnValue(proc);
+    const workspace = mkdtempSync(join(tmpdir(), 'relay-pool-interactive-compact-image-'));
+    const interactivePool = createPool({
+      cleanupIntervalMs: 999999, ccMode: 'interactive', interactiveWarmupMs: 0, interactiveSubmitDelayMs: 0,
+      interactiveAcceptTimeoutMs: 1000, interactiveSlashCommandSettleMs: 10, killTimeoutMs: 1,
+    });
+    try {
+      await interactivePool.spawn({ ...baseConfig, workspace });
+      writeSpy.mockClear();
+      await interactivePool.send('member-000', { type: 'human', content: [
+        { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'abc' }, filePath: '/tmp/relay-images/a.png' } as never,
+        { type: 'text', text: '/compact 只留结论' },
+      ] });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      const writes = writeSpy.mock.calls.map((call) => call[0]?.toString() ?? '');
+      expect(writes).toContain('/compact 只留结论');
+      expect(writes.join('')).not.toContain('图片');
+    } finally {
+      interactivePool.dispose();
+      rmSync(workspace, { recursive: true, force: true });
+    }
   });
 
   it('accepts interactive /wrap without jsonl echo and waits for assistant completion', async () => {
@@ -2656,6 +2721,61 @@ describe('pool session-end events', () => {
     expect(sessionEvents[0].type).toBe('relay-shutdown');
   });
 
+  it('with a shutdown recorder, a SIGTERM that interrupts busy CC records the queued turn instead of rejecting it', async () => {
+    const proc = createMockProcess();
+    mockSpawn.mockReturnValue(proc);
+    const recorded: unknown[] = [];
+    const recording = createPool({ cleanupIntervalMs: 999999,
+      onShutdownQueued: (_t, turns) => recorded.push(...turns.map(t => t.message.content)) });
+    await recording.spawn(baseConfig);
+    recording.send('member-000', { type: 'human', content: 'first' }).catch(() => {});
+    await new Promise(r => setTimeout(r, 10));
+    const pendingSend = recording.send('member-000', { type: 'human', content: 'queued' });
+    proc.emit('exit', 143, null);
+    await expect(pendingSend).resolves.toBeUndefined();
+    expect(recorded).toEqual(['queued']);
+    recording.dispose();
+  });
+
+  for (const stop of ['a SIGTERM', 'the shutdown notice'] as const)
+    it(`when ${stop} cannot record the queued turn, it stays queued and the shutdown custody records it on the retry`, async () => {
+      const proc = createMockProcess();
+      mockSpawn.mockReturnValue(proc);
+      const recorded: unknown[] = [];
+      let writes = 0;
+      const recording = createPool({ cleanupIntervalMs: 999999, onShutdownQueued: (_t, turns) => {
+        if (++writes === 1) throw new Error('ENOSPC: no space left on device');
+        recorded.push(...turns.map(t => t.message.content));
+      } });
+      await recording.spawn(baseConfig);
+      recording.send('member-000', { type: 'human', content: 'first' }).catch(() => {});
+      await new Promise(r => setTimeout(r, 10));
+      let settled = false;
+      const pendingSend = recording.send('member-000', { type: 'human', content: 'queued' });
+      pendingSend.then(() => { settled = true; }, () => { settled = true; });
+      const warn = vi.spyOn(console, 'warn');
+      if (stop === 'a SIGTERM') {
+        expect(() => proc.emit('exit', 143, null)).not.toThrow();
+        expect(warn).toHaveBeenCalledWith(expect.objectContaining({ tenant: 'member-000',
+          msg: 'Waiting turns not recorded at SIGTERM; kept for the shutdown custody' }));
+      } else {
+        expect(() => recording.emitShutdown()).toThrow('ENOSPC');
+      }
+      warn.mockRestore();
+      await new Promise(r => setTimeout(r, 10));
+      // Nothing recorded, nothing settled: the turn still waits in the pool.
+      expect(recorded).toEqual([]);
+      expect(settled).toBe(false);
+      const batch = recording.prepareCustody!('member-000', 'resume')[0]!;
+      expect(batch.turns.map(t => t.message.content)).toEqual(['queued']);
+      batch.confirm();
+      batch.commit('durable-pending');
+      await expect(pendingSend).rejects.toBeInstanceOf(TurnCustodyTransferred);
+      expect(recorded).toEqual(['queued']);
+      expect(writes).toBe(2);
+      recording.dispose();
+    });
+
   it('does NOT emit relay-shutdown session-end when idle CC exits with SIGTERM (wasState=idle)', async () => {
     const proc = createMockProcess();
     mockSpawn.mockReturnValue(proc);
@@ -3102,4 +3222,106 @@ describe('turns recorded at shutdown across the barrier and the CC pool', () => 
     expect(parts.written.join('')).toContain('"A"');
     expect(parts.written.join('')).not.toMatch(/"(B|C)"/);
   });
+});
+
+
+describe('CC internal continuation queue ownership',()=>{
+  it('keeps the accepted tail in memory through token fallback and replays the head before it',async()=>{
+    const workspace=mkdtempSync(join(tmpdir(),'cc-token-queue-')),key='fixture:token',first=createMockProcess(2961),next=createMockProcess(2962),retained=vi.fn();
+    const oldInput=captureStdin(first),newInput=captureStdin(next);
+    mockSpawn=vi.fn().mockReturnValueOnce(first).mockReturnValueOnce(next);
+    const pool=createPool({ccMode:'print',cleanupIntervalMs:999999,primaryToken:'fixture-primary',fallbackToken:'fixture-fallback',onShutdownQueued:retained});
+    try{
+      await pool.spawn({tenantId:key,workspace,sessionId:'same',ccModel:'opus'});
+      await pool.send(key,{type:'human',content:'original head'});
+      const tail=pool.send(key,{type:'human',content:'queued tail'});void tail.catch(()=>{});
+      first.stderr.write('401 authentication failed');
+      await vi.waitFor(()=>expect(newInput.text()).toContain('original head'));
+      expect(mockSpawn).toHaveBeenCalledTimes(2);expect(oldInput.text()).toContain('original head');
+      expect(newInput.text()).not.toContain('queued tail');expect(retained).not.toHaveBeenCalled();
+      next.stdout.write(JSON.stringify({type:'result',subtype:'success',result:'head done'})+'\n');
+      await tail;expect(newInput.text().split('queued tail')).toHaveLength(2);expect(retained).not.toHaveBeenCalled();
+      next.stdout.write(JSON.stringify({type:'result',subtype:'success',result:'tail done'})+'\n');
+    }finally{pool.dispose();rmSync(workspace,{recursive:true,force:true});}
+  });
+});
+
+
+it('transfers the actual CC fault queue to manager fallback without a pending-state duplicate',async()=>{
+  const dir=mkdtempSync(join(tmpdir(),'cc-manager-fallback-')),key='fixture:cc',child=createMockProcess(2971),saved:unknown[]=[],events=new EventEmitter(),sent:string[]=[];let replacement:any;
+  mockSpawn=vi.fn().mockReturnValue(child);const pool=createPool({ccMode:'print',cleanupIntervalMs:999999,onShutdownQueued:(_key,turns)=>{saved.push(...turns);}}),manager=createConversationRuntimeManager();manager.on('error',()=>{});manager.register(createPoolConversationAdapter(pool));
+  manager.register({id:'codex',spawn:async(config:any)=>(replacement={tenantId:key,runtime:'codex',sessionId:config.sessionId,state:'ready'}),get:()=>replacement,getAll:()=>replacement?[replacement]:[],getStatus:()=>[],send:async(_key:string,message:any)=>{sent.push(message.content);},kill:async()=>{replacement=undefined;},killAll:async()=>{},on:events.on.bind(events),dispose:()=>{},emitShutdown:()=>new Set()} as never);
+  try{
+    await manager.spawn({tenantId:key,runtime:'cc',conversationRuntimePreference:['cc','codex'],workspace:dir,sessionId:'original'});await manager.send(key,{type:'human',content:'head'});
+    let accepted=false;const tail=manager.send(key,{type:'human',content:'tail'},{onAccepted:()=>{accepted=true;}});void tail.catch(()=>{});await vi.waitFor(()=>expect(accepted).toBe(true));
+    child.emit('error',new Error('CC transport failed'));await vi.waitFor(()=>expect(sent).toEqual(['head','tail']));await tail;expect(saved).toEqual([]);
+  }finally{manager.dispose();rmSync(dir,{recursive:true,force:true});}
+});
+
+it('settles intake as durably retained after explicit kill without a false failure or a second admission receipt',async()=>{
+  const {createStateManager}=await import('../src/state.js');
+  const {createChannelIntakeJournal,intakeAwareRuntime,runJournaled}=await import('../src/channels/intake-journal.js');
+  const dir=mkdtempSync(join(tmpdir(),'cc-retained-intake-')),key='fixture:retained',child=createMockProcess(2981),state=createStateManager(join(dir,'state.json'));
+  state.updateSession(key,{poolKey:key,agentId:'retained',runtime:'cc',sessionId:'original',status:'active',lastActivity:1,turnCount:0,maxTurns:100});
+  mockSpawn=vi.fn().mockReturnValue(child);const pool=createPool({ccMode:'print',cleanupIntervalMs:999999,onShutdownQueued:(tenant,turns)=>{persistQueuedTurns(state,turns.map(turn=>({...turn,tenantId:tenant,runtime:'cc'})),Date.now());state.flushStrict();}}),manager=createConversationRuntimeManager();manager.on('error',()=>{});manager.register(createPoolConversationAdapter(pool));
+  const journal=createChannelIntakeJournal(state,'telegram:retained'),failures:unknown[]=[];let receipts=0;
+  try{
+    await manager.spawn({tenantId:key,runtime:'cc',workspace:dir,sessionId:'original'});await manager.send(key,{type:'human',content:'head'});
+    const record=journal.accept('chat','1',{});
+    const handled=runJournaled(journal,record,async()=>{try{await intakeAwareRuntime(manager).send(key,{type:'human',content:'retained tail'},{seq:850,onAccepted:()=>{receipts++;}});}catch(error){failures.push(error);}});
+    await vi.waitFor(()=>expect(receipts).toBe(1));expect(journal.has('1')).toBe(false);
+    await manager.kill(key);await handled;
+    expect(failures).toEqual([]);expect(receipts).toBe(1);
+    expect(state.getSession(key)?.pendingMaintenanceTurns?.map(turn=>[turn.seq,turn.message.content])).toEqual([[850,'retained tail']]);
+  }finally{journal.close();manager.dispose();state.dispose();rmSync(dir,{recursive:true,force:true});}
+});
+
+for(const fault of ['429','500'] as const)it(`keeps accepted queue ownership and head order across the actual ${fault} provider restart`,async()=>{
+  const dir=mkdtempSync(join(tmpdir(),'cc-provider-queue-')),key=`fixture:provider-${fault}`,old=createMockProcess(2991),next=createMockProcess(2992),retained=vi.fn(),newInput=captureStdin(next);
+  vi.stubEnv('QUEUE_TEST_ONE_KEY','fixture-one');vi.stubEnv('QUEUE_TEST_TWO_KEY','fixture-two');vi.stubEnv('QUEUE_TEST_ONE_URL','https://one.fixture.test');vi.stubEnv('QUEUE_TEST_TWO_URL','https://two.fixture.test');
+  const providers={one:{protocol:'anthropic',base_url_env:'QUEUE_TEST_ONE_URL',api_key_pool:['QUEUE_TEST_ONE_KEY']},two:{protocol:'anthropic',base_url_env:'QUEUE_TEST_TWO_URL',api_key_pool:['QUEUE_TEST_TWO_KEY']}},models=[{id:'model-one',provider:'one'},{id:'model-two',provider:'two'}];
+  const catalog={providers,entries:models,findById:(id:string)=>models.find(m=>m.id===id),findProvider:(name:keyof typeof providers)=>providers[name],getProviderForModel:(id:string)=>providers[id==='model-one'?'one':'two'],isProviderAvailable:()=>true,findNextAvailableModel:()=>({providerName:'two',model:models[1]})} as never;
+  mockSpawn=vi.fn().mockReturnValueOnce(old).mockReturnValueOnce(next);
+  const pool=createPool({ccMode:'print',cleanupIntervalMs:999999,primaryToken:'',fallbackToken:'',modelCatalog:catalog,onShutdownQueued:retained,rateLimitAbortTimeoutMs:1});
+  try{
+    await pool.spawn({tenantId:key,workspace:dir,sessionId:'original',ccModel:'model-one'});await pool.send(key,{type:'human',content:'original head'});
+    const tail=pool.send(key,{type:'human',content:'queued tail'});void tail.catch(()=>{});
+    if(fault==='429')old.stdout.write(JSON.stringify({type:'rate_limit_event',rate_limit_info:{status:'rejected'}})+'\n');
+    else {old.stderr.write('APIError: 500 internal server error');old.emit('exit',1,null);}
+    await vi.waitFor(()=>expect(newInput.text()).toContain('original head'));
+    expect(mockSpawn).toHaveBeenCalledTimes(2);expect(mockSpawn.mock.calls[1]![1]).toContain('model-two');expect(newInput.text()).not.toContain('queued tail');expect(retained).not.toHaveBeenCalled();
+    next.stdout.write(JSON.stringify({type:'result',subtype:'success',result:'head done'})+'\n');await tail;
+    expect(newInput.text().split('queued tail')).toHaveLength(2);expect(retained).not.toHaveBeenCalled();
+    next.stdout.write(JSON.stringify({type:'result',subtype:'success',result:'tail done'})+'\n');
+  }finally{pool.dispose();vi.unstubAllEnvs();rmSync(dir,{recursive:true,force:true});}
+});
+
+
+it('keeps the original head before its accepted tail through same-session lock retry',async()=>{
+  const dir=mkdtempSync(join(tmpdir(),'cc-session-lock-queue-')),key='fixture:lock',old=createMockProcess(2995),next=createMockProcess(2996),retained=vi.fn(),input=captureStdin(next);
+  mockSpawn=vi.fn().mockReturnValueOnce(old).mockReturnValueOnce(next);const pool=createPool({ccMode:'print',cleanupIntervalMs:999999,onShutdownQueued:retained});
+  try{
+    await pool.spawn({tenantId:key,workspace:dir,sessionId:'original',resume:true});await pool.send(key,{type:'human',content:'original head'});const tail=pool.send(key,{type:'human',content:'queued tail'});void tail.catch(()=>{});
+    old.stderr.write('session already in use');old.emit('exit',1,null);
+    await vi.waitFor(()=>expect(input.text()).toContain('original head'),{timeout:2500});expect(input.text()).not.toContain('queued tail');expect(retained).not.toHaveBeenCalled();
+    next.stdout.write(JSON.stringify({type:'result',subtype:'success',result:'head done'})+'\n');await tail;expect(input.text().split('queued tail')).toHaveLength(2);
+    next.stdout.write(JSON.stringify({type:'result',subtype:'success',result:'tail done'})+'\n');
+  }finally{pool.dispose();rmSync(dir,{recursive:true,force:true});}
+});
+
+it('does not let an old internal retry block, delete or send into the session reset created',async()=>{
+  const {createStateManager}=await import('../src/state.js'),{handleReset}=await import('../src/commands.js');
+  const dir=mkdtempSync(join(tmpdir(),'cc-retry-reset-')),key='fixture:reset',old=createMockProcess(3001),fresh=createMockProcess(3002),state=createStateManager(join(dir,'state.json')),input=captureStdin(fresh);
+  state.updateSession(key,{poolKey:key,agentId:'reset',runtime:'cc',sessionId:'original',status:'active',lastActivity:1,turnCount:0,maxTurns:100});mockSpawn=vi.fn().mockReturnValueOnce(old).mockReturnValueOnce(fresh);
+  const pool=createPool({ccMode:'print',cleanupIntervalMs:999999,onShutdownQueued:(tenant,turns)=>{persistQueuedTurns(state,turns.map(turn=>({...turn,tenantId:tenant,runtime:'cc'})),Date.now());state.flushStrict();}}),manager=createConversationRuntimeManager();manager.on('error',()=>{});manager.register(createPoolConversationAdapter(pool));
+  const agent={id:'reset',name:'Reset',emoji:'R',workspace:dir,sessionId:'original'},router={getAgents:()=>[agent],getActiveAgent:()=>agent,poolKey:()=>key,resetSession:()=>{agent.sessionId='new-session';return agent.sessionId;}};
+  try{
+    await manager.spawn({tenantId:key,runtime:'cc',workspace:dir,sessionId:'original',resume:true});await manager.send(key,{type:'human',content:'old head'});const tail=manager.send(key,{type:'human',content:'old tail'},{seq:850,onAccepted:()=>{}});void tail.catch(()=>{});await Promise.resolve();
+    old.stderr.write('session already in use');old.emit('exit',1,null);
+    const result=await handleReset('fixture','reset',{router:router as never,runtime:manager,stateManager:state});expect(result.text).toContain('已强制重置');await tail;
+    await manager.spawn({tenantId:key,runtime:'cc',workspace:dir,sessionId:'new-session'});await manager.send(key,{type:'human',content:'new N'});
+    expect(input.text()).toContain('new N');await new Promise(resolve=>setTimeout(resolve,2500));
+    expect(manager.get(key)?.sessionId).toBe('new-session');expect(fresh.kill).not.toHaveBeenCalled();expect(input.text().split('new N')).toHaveLength(2);expect(input.text()).not.toContain('old head');
+    expect(state.getSession(key)?.forcedSessionResets?.at(-1)?.pendingTurns?.map(turn=>turn.message.content)).toEqual(['old tail']);
+  }finally{manager.dispose();state.dispose();rmSync(dir,{recursive:true,force:true});}
 });

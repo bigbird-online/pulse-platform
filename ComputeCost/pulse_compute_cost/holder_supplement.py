@@ -64,7 +64,11 @@ def read_session_writes(path: Path) -> tuple[str, dict[str, list[tuple[datetime,
         if not isinstance(item.get("id"), str) or not _WI.fullmatch(item["id"]):
             continue  # Only a canonical WI can be an attribution.
         for write in item.get("session_writes", []):
-            if (not isinstance(write, Mapping) or set(write) != {"session", "actor", "at"}
+            # request_id and submitted_via (newer exports) are optional and not used here.
+            if (not isinstance(write, Mapping) or not {"session", "actor", "at"} <= set(write)
+                    or not set(write) <= {"session", "actor", "at", "request_id", "submitted_via"}
+                    or not all(write.get(k) is None or isinstance(write[k], str)
+                               for k in ("request_id", "submitted_via"))
                     or not isinstance(write["session"], str) or not _KEY.fullmatch(write["session"])
                     or not isinstance(write["actor"], str) or not _ACTOR.fullmatch(write["actor"])):
                 raise ReceiptError("invalid core session write")

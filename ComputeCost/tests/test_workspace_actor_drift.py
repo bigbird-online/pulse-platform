@@ -24,7 +24,9 @@ class WorkspaceActorDriftTests(unittest.TestCase):
 
     def declare(self, workspace):
         self.team.write_text(json.dumps({'repo_root': str(self.repo), 'agents': {
-            'vigil': {'workspace': str(workspace.relative_to(self.repo))}}}, ensure_ascii=False))
+            'vigil': {'workspace': str(workspace.relative_to(self.repo)), 'channels': [{'host': SITE}]},
+            'amanda': {'workspace': 'Doc/amanda-space', 'channels': [{'host': 'ownermac'}]},
+        }}, ensure_ascii=False))
         self.team.chmod(0o644)
 
     def adopt(self, registry):
@@ -33,10 +35,31 @@ class WorkspaceActorDriftTests(unittest.TestCase):
     def agent(self, cwd):
         return registered_workspace_actor(self.registry['sources'][0], str(cwd), 'pi')['executor']
 
-    def test_adopted_registry_has_no_drift(self):
+    def test_adopted_registry_ignores_a_missing_remote_workspace(self):
         self.assertEqual(self.registry['workspace_registry_sha256'], sha256(self.team.read_bytes()).hexdigest())
         self.assertEqual(workspace_actor_drift(self.registry), [])
         self.assertEqual(self.agent(self.old), 'vigil')
+
+    def test_current_relay_agents_count_on_their_registered_node(self):
+        self.registry['sources'].append({'id': 'oracle.host', 'kind': 'relay_host', 'node': SITE,
+                                         'relay_agents': ['amanda']})
+        self.assertEqual(workspace_actor_drift(self.registry), [
+            {'reason': 'workspace_root_missing', 'agent': 'amanda',
+             'workspace_root': str(self.repo / 'Doc/amanda-space')}])
+
+    def test_legacy_sources_find_missing_local_workspace_under_registered_host_alias(self):
+        self.old.rmdir()
+        for host in ('tcloud-node2', 'tcloud'):
+            with self.subTest(host=host):
+                team = json.loads(self.team.read_text())
+                team['agents']['vigil']['channels'] = [{'host': host}]
+                self.team.write_text(json.dumps(team))
+                base = {**self.registry, 'sources': [
+                    {'id': 'tcloud.pi', 'kind': 'pi', 'path': str(self.repo / 'sessions')}]}
+                candidate = actor_candidate_registry(base, {'agent_id': 'pulse', 'surfaces': []}, site='tcloud')
+                candidate['sources'].append({'id': 'tcloud.host', 'kind': 'relay_host', 'node': 'tcloud'})
+                self.assertEqual(workspace_actor_drift(candidate), [
+                    {'reason': 'workspace_root_missing', 'agent': 'vigil', 'workspace_root': str(self.old)}])
 
     def test_renamed_workspace_is_drift_until_adopted_again(self):
         self.old.rename(self.new)

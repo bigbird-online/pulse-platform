@@ -102,6 +102,17 @@ def test_original_channel_command_commits_without_model_dispatch(
     )
     if command == "cancel":
         assert response["result"]["current_observation"]["terminal"]["termination"] == "cancelled"
+    # The kernel records which path submitted each write from the authenticated Host,
+    # never from the request text: the channel command is Relay's, the session's own
+    # earlier tool calls are not (stats.session_writes exports it).
+    from types import SimpleNamespace
+    from harness_rewrite import stats
+
+    [item] = [r for r in stats.facts(SimpleNamespace(connection=kernel._connection),
+                                     original.policy["namespace"], "t")["items"] if r["id"] == wi]
+    via = {w["request_id"]: w["submitted_via"] for w in item["session_writes"]}
+    assert via.pop("channel." + ref) == "relay_host"
+    assert via and set(via.values()) == {None}
     process(proc, 56, 101, [proc.parent / "node"])
     with pytest.raises(Rejected):
         command_host(entry, request, proc=proc, caller=56)
@@ -290,6 +301,76 @@ def test_switch_leave_records_the_held_work_and_enter_moves_authority(rig, monke
     assert cli.main(["channel", "--human-input-ref", ref], _host=host) == 0
     entered = json.loads(capsys.readouterr().out)
     assert entered["work_item"]["id"] == wi and entered["status"] == "read_only"
+    # The start card: this session's own local_work, the title and the latest checkpoint, bounded.
+    assert entered["start_card"]["local_work"] == "current_grant"
+    assert "切换到 " + target in entered["start_card"]["latest_checkpoint"]
+    assert entered["start_card"]["title"]
+    assert "result" not in entered and "capabilities" not in entered
+
+
+def test_switch_enter_reports_the_entering_sessions_own_grant(rig, monkeypatch, capsys):
+    _, _, kernel, original, wi, proc = rig
+    entry = proc.parent / "harness.pyz"
+    policy_path = entry.parent / "host-policy.json"
+    policy = json.loads(policy_path.read_bytes())
+    (proc.parent / "delivery").mkdir(mode=0o700, exist_ok=True)
+    policy["delivery_root"] = str(proc.parent / "delivery")
+    policy_path.write_text(json.dumps(policy))
+    monkeypatch.setattr(cli.sys, "argv", [str(entry)])
+    for intent, expected in (("create_lightweight", "current_grant"), ("create_draft", None)):
+        payload = {"summary": "Fixture work for tests.", "why": "fixture", "what": "switch " + intent,
+                   "acceptance": ["started"], "owner": "producer", "resources": ["repo"]}
+        original.prepare(intent, payload, None, 0, (), None)
+        target = kernel.execute(Command("draft-" + intent, intent, payload), original.handle)["work_item"]["id"]
+        _, ref, request = switch_request(rig, "/wi switch " + target, "enter-" + intent, phase="enter")
+        host = command_host(entry, request, proc=proc, caller=55)
+        assert cli.main(["channel", "--human-input-ref", ref], _host=host) == 0
+        entered = json.loads(capsys.readouterr().out)
+        if expected:
+            # start_work moved the grant here; the card reads it after the execute, not from it.
+            assert entered["status"] == "local_committed", entered
+            assert entered["start_card"]["local_work"] == expected
+        else:
+            # A standard draft without an adopted plan stays read-only: nothing moved.
+            assert entered["status"] == "read_only", entered
+            assert entered["work_item"]["business_progress"] == "draft"
+            assert entered["start_card"]["local_work"] != "current_grant"
+
+
+def test_read_only_switch_enter_prints_a_redacted_start_card(rig, monkeypatch, capsys):
+    _, _, kernel, original, wi, proc = rig
+    entry = proc.parent / "harness.pyz"
+    policy_path = entry.parent / "host-policy.json"
+    policy = json.loads(policy_path.read_bytes())
+    (proc.parent / "delivery").mkdir(mode=0o700, exist_ok=True)
+    policy["delivery_root"] = str(proc.parent / "delivery")
+    policy_path.write_text(json.dumps(policy))
+    monkeypatch.setattr(cli.sys, "argv", [str(entry)])
+    payload = {"summary": "Fixture work for tests.", "why": "fixture", "what": "switch read only",
+               "acceptance": ["started"], "owner": "producer", "resources": ["repo"]}
+    original.prepare("create_draft", payload, None, 0, (), None)
+    target = kernel.execute(Command("draft-ro", "create_draft", payload), original.handle)["work_item"]["id"]
+    real = cli.Kernel.inspect
+
+    def leaky(self, query, handle):
+        response = real(self, query, handle)
+        current = (response.get("result") or {}).get("current_observation")
+        if isinstance(current, dict):
+            current["title"] = "推 https://deploy:s3cretpassw0rd@github.com/o/r.git ghp_ABCDEFGHIJ"
+            current["records"] = list(current.get("records") or []) + [{
+                "kind": "CheckpointRecorded",
+                "record": {"summary": "x" * 230 + " https://deploy:s3cretpassw0rd@github.com/o/r.git"}}]
+        return response
+
+    monkeypatch.setattr(cli.Kernel, "inspect", leaky)
+    _, ref, request = switch_request(rig, "/wi switch " + target, "enter-ro", phase="enter")
+    host = command_host(entry, request, proc=proc, caller=55)
+    assert cli.main(["channel", "--human-input-ref", ref], _host=host) == 0
+    out = capsys.readouterr().out
+    entered = json.loads(out)
+    assert entered["status"] == "read_only", entered
+    assert "s3cr" not in out and "ghp_" not in out
+    assert entered["start_card"]["title"].startswith("推 https://github.com/o/r.git")
 
 
 def test_switch_leave_ignores_a_draft_the_session_created(rig, monkeypatch, capsys):

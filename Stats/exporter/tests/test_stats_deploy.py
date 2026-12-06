@@ -1,6 +1,7 @@
 import subprocess
 import sys
 """Pure deployment contracts; no installed App, scheduler or remote writes."""
+from contextlib import ExitStack
 import importlib.util
 import io
 import json
@@ -415,6 +416,666 @@ class DeploymentTests(unittest.TestCase):
         self.assertFalse(publication_committed(document,{**receipt,'destination':'failed'}))
 
 
+class InstalledPublisherReadbackTests(unittest.TestCase):
+    """The readback judges the publication the actual publisher made (11-18 switch to Oracle)."""
+    ORACLE_ENTRY='/home/pulse/.local/share/pulse/stats/releases/'+B+'/Scripts/pulse-stats-cost-refresh.py'
+    GENERATED='2026-11-24T03:38:51+00:00'
+
+    def setUp(self):
+        import Stats.exporter.tests.verify_installed_dashboard as reader
+        self.reader=reader
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        self.home=Path(self.tmp.name);self.state=self.home/'.local/state/pulse/stats';self.state.mkdir(parents=True)
+
+    def config(self,publisher,**extra):
+        config={'source_revision':A,'peers':[{'id':'tcloud','script':self.ORACLE_ENTRY.replace(B,'c'*40)},
+                                             {'id':'oracle-node-1','script':self.ORACLE_ENTRY}],**extra}
+        if publisher:config['publisher']='oracle-node-1'
+        (self.state/'refresh.json').write_text(json.dumps(config))
+
+    def deployed(self,**fields):
+        """deployment.json of the completed deployment of this reader revision, a minute ago."""
+        completed=(self.reader.datetime.now(self.reader.timezone.utc)-self.reader.timedelta(minutes=1)).isoformat()
+        record={'revision':A,'status':'activated_pending_business_readback','completed_at':completed,**fields}
+        (self.state/'deployment.json').write_text(json.dumps({k:v for k,v in record.items() if v is not None}))
+
+    def status(self,**receipt):
+        """The pulled status of the publisher's latest round, carrying the receipt of its last publication."""
+        receipt={'schema':'pulse_stats_publication_receipt/v1','engine':'pulse_meter','source_revision':B,
+                 'generated_at':self.GENERATED,'sha256':'5'*64,'views':[],
+                 'round_started_at':'2026-11-24T03:38:50+00:00','completed_at':'2026-11-24T03:39:17+00:00',**receipt}
+        return {'schema':'pulse_stats_cost_refresh_status/v1','state':'completed','publication':receipt,
+                'started_at':receipt['round_started_at'],'finished_at':receipt['completed_at']}
+
+    def readback(self,stamped,generated=None,**kwargs):
+        """The first thing the readback does with one installed publication."""
+        document={'source_revision':stamped,'generated_at':generated or self.GENERATED,'sha256':'5'*64,
+                  'views':[{'period':p,'dimension':'activity'} for p in ('today','week','month')]}
+        class Waited(Exception):pass
+        def sleep(_):raise Waited
+        with patch.object(Path,'home',return_value=self.home), \
+             patch.object(self.reader,'load_cost_dashboard',return_value=document), \
+             patch.object(self.reader,'load_quota',return_value=({'weekly':{}},None)), \
+             patch.object(self.reader.time,'sleep',sleep), \
+             patch.object(self.reader.subprocess,'run') as self.started, \
+             patch('builtins.print') as printed:
+            try:self.reader.verify(A,**kwargs)
+            except Waited:
+                self.waited=json.loads(printed.call_args.args[0]);return self.waited['awaiting']
+            # Past the acknowledgement the next step reads the App cache, absent here.
+            except FileNotFoundError as missing:
+                self.assertIn('snapshot-v2.json',str(missing));return 'committed'
+
+    def test_publisher_revision_is_the_remote_peer_release(self):
+        self.config(publisher=True)
+        self.assertEqual(d.publisher_revision(json.loads((self.state/'refresh.json').read_text())),B)
+        self.config(publisher=False)
+        self.assertEqual(d.publisher_revision(json.loads((self.state/'refresh.json').read_text())),A)
+        with self.assertRaises(ValueError):
+            d.publisher_revision({'publisher':'oracle-node-1','peers':[{'id':'oracle-node-1','script':'/tmp/x.py'}]})
+        with self.assertRaises(ValueError):
+            d.publisher_revision({'publisher':'oracle-node-1','peers':[]})
+
+    def test_oracle_publication_passes_on_the_receipt_of_that_dashboard(self):
+        self.config(publisher=True)
+        # The local publisher stopped writing its receipt at the switch.
+        (self.state/'last-refresh.json').write_text(json.dumps(
+            {'source_revision':'d'*40,'destination':'not_configured','generated_at':'2026-11-18T02:16:24+00:00'}))
+        status=self.status()
+        (self.state/'cost-refresh-status-v1.json').write_text(json.dumps(status))
+        self.assertEqual(self.readback(B),'committed')
+        # Later rounds that published nothing, are running or failed rewrite the status around the same receipt.
+        for later in ({'started_at':'2026-11-24T03:41:21+00:00','finished_at':'2026-11-24T03:41:57+00:00'},
+                      {'state':'running','started_at':'2026-11-24T03:41:21+00:00','finished_at':None},
+                      {'state':'failed','started_at':'2026-11-24T03:41:21+00:00'}):
+            (self.state/'cost-refresh-status-v1.json').write_text(json.dumps({**status,**later}))
+            self.assertEqual(self.readback(B),'committed')
+        # A receipt of another dashboard, or a completed round without one, acknowledges nothing.
+        for other in (self.status(sha256='6'*64),self.status(generated_at='2026-11-24T03:36:01+00:00'),
+                      self.status(source_revision=A),self.status(completed_at='2026-11-24T03:38:00+00:00'),
+                      {k:v for k,v in status.items() if k!='publication'}):
+            (self.state/'cost-refresh-status-v1.json').write_text(json.dumps(other))
+            self.assertEqual(self.readback(B),'publication_acknowledgement')
+
+    def test_remote_publisher_is_awaited_not_started_from_this_node(self):
+        self.config(publisher=True);self.deployed()
+        now=self.reader.datetime.now(self.reader.timezone.utc)
+        def moment(minutes):return (now+self.reader.timedelta(minutes=minutes)).isoformat()
+        def publication(round_started):
+            (self.state/'cost-refresh-status-v1.json').write_text(json.dumps(self.status(
+                generated_at=moment(30),round_started_at=moment(round_started),completed_at=moment(31))))
+            return self.readback(B,generated=moment(30),trigger=True)
+        # A round already running when the readback began is a cycle of its own, not this deployment's.
+        self.assertEqual(publication(-1),'publisher_round_after_readback_began')
+        self.started.assert_not_called()
+        # The wait is the remote publisher's cadence, not this node's ledger cycle.
+        self.assertEqual(self.waited['limit_seconds'],self.reader.AWAITED_READBACK_TIMEOUT)
+        self.assertEqual(publication(29),'committed')
+        self.started.assert_not_called()
+
+    def test_self_publishing_node_starts_its_own_publisher(self):
+        self.config(publisher=False);self.deployed()
+        (self.state/'last-refresh.json').write_text(json.dumps(
+            {'source_revision':A,'destination':'not_configured','generated_at':self.GENERATED}))
+        self.assertEqual(self.readback(A,trigger=True),'publication_after_deployment')
+        self.started.assert_called_once()
+        self.assertIn('kickstart',self.started.call_args.args[0])
+        self.assertEqual(self.waited['limit_seconds'],self.reader.TRIGGERED_READBACK_TIMEOUT)
+
+    def test_deployment_readback_belongs_to_the_completed_deployment_of_its_revision(self):
+        self.config(publisher=False)
+        (self.state/'last-refresh.json').write_text(json.dumps(
+            {'source_revision':A,'destination':'not_configured','generated_at':self.GENERATED}))
+        later=(self.reader.datetime.now(self.reader.timezone.utc)+self.reader.timedelta(minutes=5)).isoformat()
+        # No deployment record, another revision's, an unfinished or failed one, or one completed after now.
+        for fields,reason in ((None,'records no completed deployment'),({'revision':B},'records no completed deployment'),
+                              ({'status':'deployment_failed'},'records no completed deployment'),
+                              ({'completed_at':None},'records no completed deployment'),
+                              ({'completed_at':'yesterday'},'records no completed deployment'),
+                              ({'completed_at':'2026-11-24T02:56:49'},'records no completed deployment'),
+                              ({'completed_at':later},'completion later than this readback')):
+            (self.state/'deployment.json').unlink(missing_ok=True)
+            if fields is not None:self.deployed(**fields)
+            with self.assertRaisesRegex(AssertionError,reason):
+                self.readback(A,trigger=True)
+            # It fails before starting the publisher. A readback that is not the deployment's needs no deployment.
+            self.started.assert_not_called()
+            self.assertEqual(self.readback(A),'committed')
+
+    def test_other_publisher_revision_still_waits(self):
+        self.config(publisher=True)
+        (self.state/'cost-refresh-status-v1.json').write_text(json.dumps(self.status(source_revision=A)))
+        # This node's own release is not the Oracle publisher's.
+        self.assertEqual(self.readback(A),'fresh_installed_revision_and_account_quota')
+
+    def test_self_publishing_node_keeps_its_receipt_judgement(self):
+        self.config(publisher=False)
+        receipt={'source_revision':A,'destination':'not_configured','generated_at':'2026-11-24T03:39:00+00:00'}
+        (self.state/'last-refresh.json').write_text(json.dumps(receipt))
+        self.assertEqual(self.readback(A),'committed')
+        self.assertEqual(self.readback(B),'fresh_installed_revision_and_account_quota')
+        (self.state/'last-refresh.json').write_text(json.dumps({**receipt,'generated_at':'2026-11-24T03:30:00+00:00'}))
+        self.assertEqual(self.readback(A),'publication_acknowledgement')
+        # An explicit publisher revision still overrides refresh.json.
+        (self.state/'last-refresh.json').write_text(json.dumps({**receipt,'source_revision':B}))
+        self.assertEqual(self.readback(B,publisher_revision=B),'committed')
+        # A publisher of this release issues the receipt in its own file; the cycle status is not its carrier here.
+        (self.state/'last-refresh.json').unlink()
+        (self.state/'cost-refresh-status-v1.json').write_text(json.dumps(self.status(source_revision=A)))
+        self.assertEqual(self.readback(A),'publication_acknowledgement')
+        (self.state/'publication-receipt-v1.json').write_text(json.dumps(self.status(source_revision=A)['publication']))
+        self.assertEqual(self.readback(A),'committed')
+
+
+def _loaded(name,path,cache={}):
+    """One module per file, loaded by path (the publisher script is no importable name)."""
+    if name not in cache:
+        module_spec=importlib.util.spec_from_file_location(name,path)
+        cache[name]=importlib.util.module_from_spec(module_spec);sys.modules[name]=cache[name]
+        module_spec.loader.exec_module(cache[name])
+    return cache[name]
+
+
+class InstalledMeterPublicationTests(unittest.TestCase):
+    """Real pulse_meter publisher rounds on one node, pulled by a reader node and read back there."""
+    QUOTA={'weekly':{'used_percent':1,'resets_at':'2026-11-30T00:00:00+00:00'},'observed_at':'2026-11-24T03:00:00+00:00'}
+
+    def setUp(self):
+        import sqlite3
+        from datetime import datetime,timezone
+        import Stats.exporter.tests.verify_installed_dashboard as reader
+        from pulse_meter import schema_sql,store
+        root=Path(__file__).resolve().parents[3]
+        self.reader=reader
+        self.refresh=_loaded('stats_cost_refresh_readback',root/'Scripts/pulse-stats-cost-refresh.py')
+        fixture=_loaded('meter_views_readback',root/'ComputeCost/tests/test_meter_views.py')
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        base=Path(self.tmp.name).resolve()
+        # The publisher (Oracle): its central database, node database, registry and Stats state.
+        self.publisher=base/'publisher';self.publisher.mkdir(mode=0o700)
+        self.central=fixture.Fixture(base)
+        self.now_text=datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.000Z')
+        self.central.claim('t','wi_20261121_001')
+        self.central.usage('e1',at=self.now_text)
+        node=base/'node.sqlite';db=sqlite3.connect(node);db.executescript(schema_sql())
+        db.executemany('INSERT INTO meta VALUES(?, ?)',[('schema_version','1'),('db_epoch','n'),('next_seq','1'),('node','oracle-node-1')])
+        db.commit();db.close()
+        registry=base/'sources.json';registry.write_text(json.dumps({'schema':'computecost_source_registry/v1','sources':[]}))
+        self.publisher_config=self.publisher/'refresh.json'
+        self.publisher_config.write_text(json.dumps({'source_revision':B,'peers':[],'meter_mode':'pulse_meter'}))
+        self.on_publisher=[patch.object(self.refresh,'REGISTRY',registry),
+                           patch.object(store,'node_db_path',lambda:node),
+                           patch.object(store,'central_db_path',lambda:self.central.path),
+                           patch.object(self.refresh,'release_config',lambda path:json.loads(path.read_text())),
+                           patch.object(self.refresh,'cost_row_contexts_ready',lambda *a,**k:False)]
+        # The reader (ownermac): refresh.json names the publisher. It has no central
+        # database; its own ledger registry is still there and is not the publisher's source.
+        self.home=base/'reader';self.state=self.home/'.local/state/pulse/stats';self.state.mkdir(parents=True,mode=0o700)
+        (self.home/'.local/state/pulse/compute-cost').mkdir()
+        (self.home/'.local/state/pulse/compute-cost/sources.json').write_text(registry.read_text())
+        self.reader_config={'source_revision':A,'publisher':'oracle-node-1','meter_mode':'pulse_meter','peers':[
+            {'id':'oracle-node-1','host':'pulse@oracle-node-1','python':'python',
+             'script':'/home/pulse/.local/share/pulse/stats/releases/'+B+'/Scripts/pulse-stats-cost-refresh.py'}]}
+        (self.state/'refresh.json').write_text(json.dumps(self.reader_config))
+        cache=self.home/'Library/Application Support/PulseStats';cache.mkdir(parents=True)
+        (cache/'snapshot-v2.json').write_text(json.dumps({'overall':{'open_incident_count':0}}))
+        self.while_waiting=[]
+
+    def publisher_round(self,*,pulled_before_it_ends=False,**options):
+        """One real round of the publisher's timer, then the reader's real pull of its bundle.
+
+        ``pulled_before_it_ends``: the pull lands after the round wrote its dashboard and
+        before it issued the receipt, so it brings the new dashboard beside the previous status.
+        """
+        with ExitStack() as stack:
+            for target in self.on_publisher:stack.enter_context(target)
+            with patch.object(self.refresh,'STATE',self.publisher):
+                before=(self.publisher/'cost-refresh-status-v1.json')
+                before=json.loads(before.read_text()) if before.exists() else None
+                record=self.refresh.meter_publisher_round(self.publisher_config,**options)
+                bundle=json.loads(self.refresh.publication_bundle())
+            if pulled_before_it_ends:bundle['refresh_status']=before
+            with patch.object(self.refresh,'STATE',self.state), \
+                 patch.object(self.refresh,'ssh',return_value=json.dumps(bundle).encode()), \
+                 patch.object(self.refresh,'require_publisher_entry'):
+                self.pulled=self.refresh.pull_publication(self.reader_config)
+        return record
+
+    def on_the_publisher(self):
+        """The publisher's databases, registry and Stats state, for calls made there."""
+        stack=ExitStack()
+        for target in (*self.on_publisher,patch.object(self.refresh,'STATE',self.publisher)):stack.enter_context(target)
+        return stack
+
+    def deployed(self,minutes_ago,revision=A,status='activated_pending_business_readback'):
+        """deployment.json as the installer leaves it: a deployment of ``revision`` that reached ``status``."""
+        from datetime import datetime,timedelta,timezone
+        (self.state/'deployment.json').write_text(json.dumps({'revision':revision,'status':status,
+            'completed_at':(datetime.now(timezone.utc)-timedelta(minutes=minutes_ago)).isoformat()}))
+        return json.loads((self.state/'deployment.json').read_text())
+
+    def next_round(self,event):
+        """While the readback waits: new usage reaches the publisher, which publishes its next round."""
+        def publish():
+            self.central.usage(event,request_id=event,at=self.now_text)
+            self.publisher_round()
+        return publish
+
+    def pull(self):
+        """The reader's next pull, with no publisher round in between."""
+        with patch.object(self.refresh,'STATE',self.publisher):bundle=self.refresh.publication_bundle()
+        with patch.object(self.refresh,'STATE',self.state),patch.object(self.refresh,'ssh',return_value=bundle), \
+             patch.object(self.refresh,'require_publisher_entry'):
+            self.pulled=self.refresh.pull_publication(self.reader_config)
+
+    def readback(self,**options):
+        """The readback's lines on the reader, ending with its verdict, with what it
+        still awaits, or with ``ledger_queried`` when it turned to the ledger engine."""
+        lines=[]
+        class Waited(Exception):pass
+        class LedgerQueried(Exception):pass
+        def sleep(_):
+            if not self.while_waiting:raise Waited
+            self.while_waiting.pop(0)()
+        ledger=LedgerQueried()
+        with patch.object(Path,'home',return_value=self.home), \
+             patch.object(self.reader,'load_quota',return_value=(self.QUOTA,None)), \
+             patch.object(self.reader,'load_cc_quota',return_value=(None,None)), \
+             patch.object(self.reader,'restart_installed'), \
+             patch.object(self.reader,'first_publication_requires_refresh',return_value=False), \
+             patch.object(self.reader,'app_cache_difference',return_value=None), \
+             patch.object(self.reader,'publisher_ledger',side_effect=ledger), \
+             patch.object(self.reader,'CollaborationQuerySession',side_effect=ledger), \
+             patch.object(self.reader.subprocess,'run') as self.started, \
+             patch.object(self.reader.time,'sleep',sleep), \
+             patch('builtins.print',side_effect=lambda line,**_:lines.append(json.loads(line))):
+            try:self.reader.verify(A,observations=1,**options)
+            except Waited:pass
+            except LedgerQueried:lines.append({'ledger_queried':True})
+            except self.reader.Pending as pending:lines.append({'pending':str(pending)})
+        return lines
+
+    def acknowledged(self):
+        """Whether the readback takes the installed dashboard for a completed publication."""
+        lines=self.readback()
+        return not any(line.get('awaiting')=='publication_acknowledgement' for line in lines)
+
+    def test_a_round_that_publishes_nothing_keeps_the_shown_dashboard_confirmed(self):
+        first=self.publisher_round()
+        self.assertEqual(first['published'],'available')
+        shown=(self.state/'cost-dashboard-v1.json').read_bytes()
+        status=json.loads((self.state/'cost-refresh-status-v1.json').read_text())
+        self.assertTrue(self.acknowledged())
+        # The next tick: watermark unmoved, dashboard still fresh. It publishes nothing and overwrites the status.
+        second=self.publisher_round()
+        self.assertNotIn('published',second)
+        self.assertEqual(self.pulled['dashboard'],'unchanged')
+        self.assertEqual((self.state/'cost-dashboard-v1.json').read_bytes(),shown)
+        later=json.loads((self.state/'cost-refresh-status-v1.json').read_text())
+        self.assertGreater(later['started_at'],status['started_at'])
+        self.assertTrue(self.acknowledged())
+        self.assertEqual(later['publication'],status['publication'])
+        self.assertTrue(self.readback()[-1]['installed_consumer_verified'])
+        # The duties cycle's running status and a failed round leave the receipt as it is.
+        with patch.object(self.refresh,'STATE',self.publisher):
+            self.refresh.write_refresh_status('running',later['started_at'],peers=[])
+            self.refresh.write_refresh_status('failed',later['started_at'],reason='production_ledger_unavailable')
+        self.pull()
+        failed=json.loads((self.state/'cost-refresh-status-v1.json').read_text())
+        self.assertEqual((failed['state'],failed['publication']),('failed',status['publication']))
+        self.assertTrue(self.acknowledged())
+        # The next publication replaces the receipt together with the dashboard.
+        self.central.usage('e2',request_id='r2',at=self.now_text)
+        self.assertEqual(self.publisher_round()['published'],'available')
+        replaced=json.loads((self.state/'cost-refresh-status-v1.json').read_text())['publication']
+        self.assertNotEqual(replaced['sha256'],status['publication']['sha256'])
+        self.assertTrue(self.readback()[-1]['installed_consumer_verified'])
+
+    def test_a_status_written_from_an_older_reading_cannot_replace_a_new_receipt(self):
+        self.publisher_round()
+        before=json.loads((self.state/'cost-refresh-status-v1.json').read_text())['publication']
+        # The duties cycle reads the status; a meter round then completes a new
+        # publication; the duties cycle writes its status from what it read.
+        read=self.refresh.read_refresh_status
+        def read_then_a_round_publishes():
+            previous=read()
+            self.central.usage('e2',request_id='r2',at=self.now_text)
+            with patch.object(self.refresh,'read_refresh_status',read):
+                self.assertEqual(self.refresh.meter_publisher_round(self.publisher_config)['published'],'available')
+            return previous
+        with self.on_the_publisher(),patch.object(self.refresh,'read_refresh_status',read_then_a_round_publishes):
+            self.refresh.write_refresh_status('completed',before['round_started_at'],peers=[],duration_seconds=1.0)
+        self.pull()
+        self.assertEqual(self.pulled['dashboard'],'installed')
+        pulled=json.loads((self.state/'cost-refresh-status-v1.json').read_text())
+        self.assertEqual(pulled['started_at'],before['round_started_at'])
+        self.assertNotEqual(pulled['publication']['sha256'],before['sha256'])
+        self.assertTrue(self.acknowledged())
+        # Later rounds that publish nothing keep the new receipt.
+        self.assertNotIn('published',self.publisher_round())
+        self.assertTrue(self.readback()[-1]['installed_consumer_verified'])
+        # On the publisher the receipt is a file of its own; no cycle status holds one.
+        self.assertNotIn('publication',json.loads((self.publisher/'cost-refresh-status-v1.json').read_text()))
+        self.assertEqual(json.loads((self.publisher/'publication-receipt-v1.json').read_text()),pulled['publication'])
+
+    def test_meter_publication_is_checked_for_receipt_consistency_and_not_recomputed(self):
+        self.publisher_round()
+        lines=self.readback()
+        self.assertNotIn({'ledger_queried':True},lines)
+        self.assertEqual(lines[-1],{'installed_consumer_verified':True,'mode':'scheduled','publications':1,
+                                    'app_restart_verified':False,'whole_platform_coverage_not_inferred':True})
+        report=lines[-2]
+        receipt=json.loads((self.state/'cost-refresh-status-v1.json').read_text())['publication']
+        self.assertEqual((report['publisher_engine'],report['publisher_revision']),('pulse_meter',B))
+        # The report says what was checked: consistency with the receipt, no recomputation, no ledger query.
+        self.assertEqual((report['publication_evidence'],report['calculation_recomputed'],report['query_publication_cache_parity']),
+                         ('publisher_receipt_consistency',False,False))
+        self.assertEqual(report['publisher_round'],{k:receipt[k] for k in ('round_started_at','completed_at')})
+        self.assertEqual((receipt['engine'],receipt['source_revision'],report['watermark']),
+                         ('pulse_meter',B,receipt['views'][0]['watermark']))
+        from pulse_compute_cost.receipts import digest
+        from pulse_meter.publish import report_digest
+        from pulse_stats.cost_dashboard import load_cost_dashboard
+        document=load_cost_dashboard(self.state/'cost-dashboard-v1.json')
+        def resealed(changed):
+            """The same tampering made consistent wherever a digest names the whole document."""
+            changed['sha256']=digest({k:v for k,v in changed.items() if k!='sha256'})
+            return changed,{**receipt,'sha256':changed['sha256']}
+        # A changed figure no longer matches the digest the engine computed over that view.
+        changed=json.loads(json.dumps(document));changed['views'][0]['summary']['usage']['event_count']+=1
+        self.reader.verify_receipt_binding(*resealed(changed))
+        with self.assertRaisesRegex(AssertionError,'differs from its report digest'):
+            self.reader.verify_meter_views(changed)
+        # Recomputing the view's digest does not help: the receipt recorded each view when the round completed.
+        changed['views'][0]['report_sha256']=report_digest(changed['views'][0])
+        self.reader.verify_meter_views(changed)
+        with self.assertRaisesRegex(AssertionError,'differ from the publisher receipt'):
+            self.reader.verify_receipt_binding(*resealed(changed))
+        with self.assertRaisesRegex(AssertionError,'document digest'):
+            self.reader.verify_receipt_binding({**document,'reason':'edited'},receipt)
+        # The ledger-only checks, and an engine this verifier does not know, fail instead of being skipped.
+        (self.state/'actor-activation.json').write_text(json.dumps(
+            {'revision':A,'status':'active_pending_consumer_readback','observed_at':'2026-11-24T03:00:00+00:00'}))
+        for options in ({'required_wi':'wi_20261121_001'},{'require_actors':True}):
+            with self.assertRaisesRegex(AssertionError,'pulse_meter publication cannot answer'):
+                self.readback(**options)
+        status=json.loads((self.state/'cost-refresh-status-v1.json').read_text())
+        status['publication']['engine']='another'
+        (self.state/'cost-refresh-status-v1.json').write_text(json.dumps(status))
+        with self.assertRaisesRegex(AssertionError,'engine this verifier cannot check'):
+            self.readback()
+
+    def test_the_remote_publishers_next_round_is_awaited_not_triggered(self):
+        self.deployed(minutes_ago=1)
+        self.publisher_round()
+        def running_round():
+            # A publication whose round was already running when the readback began.
+            self.central.usage('e2',request_id='r2',at=self.now_text)
+            self.publisher_round()
+            status=json.loads((self.state/'cost-refresh-status-v1.json').read_text())
+            status['started_at']=self.began.isoformat()
+            status.setdefault('publication',{})['round_started_at']=status['started_at']
+            (self.state/'cost-refresh-status-v1.json').write_text(json.dumps(status))
+        def next_round():
+            self.central.usage('e3',request_id='r3',at=self.now_text)
+            self.publisher_round()
+        self.while_waiting=[running_round,next_round]
+        self.began=self.reader.datetime.now(self.reader.timezone.utc)-self.reader.timedelta(seconds=1)
+        lines=self.readback(trigger=True)
+        self.started.assert_not_called()
+        self.assertEqual([line['awaiting'] for line in lines if 'awaiting' in line],
+                         ['publication_after_deployment','publisher_round_after_readback_began'])
+        self.assertEqual({line['limit_seconds'] for line in lines if 'awaiting' in line},
+                         {self.reader.AWAITED_READBACK_TIMEOUT})
+        self.assertEqual((lines[-1]['installed_consumer_verified'],lines[-1]['mode']),(True,'awaited'))
+        receipt=json.loads((self.state/'cost-refresh-status-v1.json').read_text())['publication']
+        self.assertEqual((lines[-2]['generated_at'],lines[-2]['events']),(receipt['generated_at'],3))
+        self.assertGreater(lines[-2]['publisher_round']['round_started_at'],self.began.isoformat())
+
+    def test_natural_acceptance_needs_a_publication_after_the_one_the_readback_accepted(self):
+        # Installed 22 minutes ago; the deployment readback accepts the publisher's next round only now.
+        self.deployed(minutes_ago=22)
+        self.publisher_round()
+        def next_round():
+            self.central.usage('e2',request_id='r2',at=self.now_text)
+            self.publisher_round()
+        self.while_waiting=[next_round]
+        readback=self.readback(trigger=True)
+        self.assertEqual((readback[-1]['installed_consumer_verified'],readback[-1]['mode']),(True,'awaited'))
+        # The same publication cannot also be the natural one, however long ago the installation was.
+        self.assertEqual(self.readback(natural=True),[{'pending':'publication_after_deployment_readback'}])
+        accepted=json.loads((self.state/'deployment-readback-v1.json').read_text())
+        receipt=json.loads((self.state/'cost-refresh-status-v1.json').read_text())['publication']
+        self.assertEqual(accepted['publication'],{'generated_at':receipt['generated_at'],'sha256':receipt['sha256'],
+            'publisher_revision':B,'engine':'pulse_meter','round_started_at':receipt['round_started_at'],
+            'completed_at':receipt['completed_at']})
+        deployment=json.loads((self.state/'deployment.json').read_text())
+        self.assertEqual((accepted['deployment'],accepted['reader_revision'],accepted['mode']),
+                         ({'revision':A,'completed_at':deployment['completed_at']},A,'awaited'))
+        # Nor can a later round that published nothing.
+        self.assertNotIn('published',self.publisher_round())
+        self.assertEqual(self.readback(natural=True),[{'pending':'publication_after_deployment_readback'}])
+        # A publication of a later round is.
+        self.central.usage('e3',request_id='r3',at=self.now_text)
+        self.publisher_round()
+        natural=self.readback(natural=True)
+        self.assertEqual((natural[-1]['installed_consumer_verified'],natural[-1]['mode']),(True,'natural'))
+        self.assertGreater(natural[-2]['generated_at'],readback[-2]['generated_at'])
+        self.assertGreaterEqual(natural[-2]['publisher_round']['round_started_at'],accepted['publication']['completed_at'])
+        # Natural acceptance does not replace the record it judged against.
+        self.assertEqual(json.loads((self.state/'deployment-readback-v1.json').read_text()),accepted)
+        # Past the deadline with no later publication it fails instead of staying pending.
+        with patch.object(self.reader,'later_publication',return_value=False),patch.object(self.reader,'NATURAL_DEADLINE',0), \
+             self.assertRaisesRegex(AssertionError,'no accepted publication after the one the deployment readback accepted'):
+            self.readback(natural=True)
+        # A deployment whose own readback accepted nothing has no natural acceptance.
+        self.deployed(minutes_ago=1)
+        with self.assertRaisesRegex(AssertionError,'accepted no publication'):
+            self.readback(natural=True)
+
+    def test_natural_acceptance_waits_only_for_the_receipt_of_a_round_still_ending(self):
+        self.deployed(minutes_ago=30)
+        self.publisher_round()
+        self.while_waiting=[self.next_round('e2')]
+        self.assertTrue(self.readback(trigger=True)[-1]['installed_consumer_verified'])
+        self.central.usage('e3',request_id='r3',at=self.now_text)
+        self.publisher_round(pulled_before_it_ends=True)
+        self.assertEqual(self.pulled['dashboard'],'installed')
+        # The receipt beside the new dashboard is still the previous publication's: not acknowledged.
+        with patch.object(self.reader,'NATURAL_RECEIPT_WAIT',0):
+            self.assertEqual(self.readback(natural=True),[{'pending':'publication_acknowledgement'}])
+        # Within its short wait the next pull brings the receipt, and that publication is judged.
+        self.while_waiting=[self.pull]
+        lines=self.readback(natural=True)
+        self.assertEqual((lines[-1]['installed_consumer_verified'],lines[-1]['mode']),(True,'natural'))
+        self.assertEqual((lines[-2]['events'],lines[-2]['publication_evidence']),(3,'publisher_receipt_consistency'))
+
+    def test_only_the_deployment_readback_records_the_publication_it_accepted(self):
+        record=self.state/'deployment-readback-v1.json'
+        # Published first, the installation receipt written after it, then an ordinary scheduled readback.
+        self.publisher_round()
+        self.deployed(minutes_ago=0)
+        ordinary=self.readback()
+        self.assertEqual((ordinary[-1]['installed_consumer_verified'],ordinary[-1]['mode']),(True,'scheduled'))
+        self.assertFalse(record.exists())
+        # So a publication older than the deployment is no baseline for natural acceptance.
+        with self.assertRaisesRegex(AssertionError,'accepted no publication'):
+            self.readback(natural=True)
+        # The deployment readback writes the record; later ordinary readbacks and natural acceptance leave it.
+        self.while_waiting=[self.next_round('e2')]
+        self.assertEqual(self.readback(trigger=True)[-1]['mode'],'awaited')
+        accepted=record.read_bytes()
+        self.assertEqual(json.loads(accepted)['mode'],'awaited')
+        self.next_round('e3')()
+        self.assertTrue(self.readback()[-1]['installed_consumer_verified'])
+        self.assertTrue(self.readback(natural=True)[-1]['installed_consumer_verified'])
+        self.assertEqual(record.read_bytes(),accepted)
+        # A record that no deployment readback wrote, or for other readers, is not one.
+        for other in ({'mode':'scheduled'},{'reader_revision':B}):
+            record.write_text(json.dumps({**json.loads(accepted),**other}))
+            with self.assertRaisesRegex(AssertionError,'accepted no publication'):
+                self.readback(natural=True)
+
+    def test_a_deployment_that_changes_during_its_readback_gets_no_record(self):
+        record=self.state/'deployment-readback-v1.json'
+        # While the readback waits for the publisher's next round: the same revision is deployed again,
+        # another revision is, or the deployment is recorded as failed.
+        for number,change in enumerate(({'minutes_ago':0},{'minutes_ago':0,'revision':B},
+                                        {'minutes_ago':5,'status':'deployment_failed'})):
+            self.deployed(minutes_ago=5)
+            self.publisher_round()
+            def changed_then_published(change=change,number=number):
+                self.deployed(**change)
+                self.next_round('changed%d'%number)()
+            self.while_waiting=[changed_then_published]
+            with self.assertRaisesRegex(AssertionError,'deployment changed during its readback|records no completed deployment'):
+                self.readback(trigger=True)
+            self.assertEqual(self.while_waiting,[])
+            self.assertFalse(record.exists())
+        # It begins only for the completed deployment of the readers it reads back.
+        for deployment in ({'minutes_ago':5,'revision':B},{'minutes_ago':5,'status':'deployment_failed'}):
+            self.deployed(**deployment)
+            self.while_waiting=[self.fail]
+            with self.assertRaisesRegex(AssertionError,'records no completed deployment'):
+                self.readback(trigger=True)
+            self.assertFalse(record.exists())
+
+class InstalledRemoteLedgerPublicationTests(unittest.TestCase):
+    """A publisher on the ledger chain, the one pulse_meter falls back to: a real cycle, its bundle, the readback."""
+
+    def setUp(self):
+        import Stats.exporter.tests.verify_installed_dashboard as reader
+        root=Path(__file__).resolve().parents[3]
+        self.reader=reader
+        self.refresh=_loaded('stats_cost_refresh_readback',root/'Scripts/pulse-stats-cost-refresh.py')
+        self.catalog=_loaded('collaboration_receipts_readback',root/'ComputeCost/tests/test_collaboration_receipts.py').CATALOG
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        self.base=Path(self.tmp.name).resolve();self.base.chmod(0o700)
+        # The publisher: a registered observation core, the release it runs, a pushing peer.
+        self.publisher=self.base/'publisher';self.publisher.mkdir(mode=0o700)
+        core=self.base/'core';core.mkdir();(core/'harness.pyz').write_bytes(b'sealed')
+        (core/'host-policy.json').write_text(json.dumps({'namespace':'production',
+            'production_ledger':{'identity':'github.com/example/repo','ref':'refs/heads/main','remote':'origin'}}))
+        self.registry=self.base/'sources.json'
+        self.refresh.private_write(self.registry,json.dumps({'schema':'computecost_source_registry/v1',
+            'ledger_root':str(self.base/'ledger'),'sources':[],'observation_core_entrypoint':str(core/'harness.pyz')}).encode())
+        (self.base/'.stats-source-revision').write_text(B)
+        self.publisher_config=self.publisher/'refresh.json'
+        self.refresh.private_write(self.publisher_config,json.dumps(
+            {'source_revision':B,'peers':[{'id':'ownermac','transport':'shared_ledger_push'}]}).encode())
+        # The reader: refresh.json names the publisher and no meter.
+        self.home=self.base/'reader';self.state=self.home/'.local/state/pulse/stats';self.state.mkdir(parents=True,mode=0o700)
+        self.reader_config={'source_revision':A,'publisher':'oracle-node-1','peers':[
+            {'id':'oracle-node-1','host':'pulse@oracle-node-1','python':'python',
+             'script':'/home/pulse/.local/share/pulse/stats/releases/'+B+'/Scripts/pulse-stats-cost-refresh.py'}]}
+        (self.state/'refresh.json').write_text(json.dumps(self.reader_config))
+        (self.home/'.local/state/pulse/compute-cost').mkdir()
+        (self.home/'.local/state/pulse/compute-cost/sources.json').write_text('{}')
+        cache=self.home/'Library/Application Support/PulseStats';cache.mkdir(parents=True)
+        (cache/'snapshot-v2.json').write_text(json.dumps({'overall':{'open_incident_count':0}}))
+
+    def ledger_cycle(self):
+        """One real ledger cycle on the publisher; the dashboard CLI is stood in for by the document it leaves."""
+        from datetime import datetime,timezone
+        def publish(args,*,row_contexts_ready):
+            self.document={'schema_version':'pulse_stats_cost_dashboard/v1','status':'available','source_revision':B,
+                           'generated_at':datetime.now(timezone.utc).isoformat(),'sha256':'5'*64,
+                           'views':[{'period':p,'dimension':'activity','watermark':7,'report_sha256':'6'*64}
+                                    for p in ('today','week','month')]}
+            Path(args[args.index('--output')+1]).write_text(json.dumps(self.document))
+            return 0
+        with patch.multiple(self.refresh,STATE=self.publisher,REGISTRY=self.registry,ROOT=self.base,
+                            refresh_pr_audit=lambda:'not_read_in_tests',refresh_pr_bodies=lambda:'not_read_in_tests',
+                            fetch_openrouter_models=lambda **_:self.catalog,publish=publish), \
+             patch.object(self.refresh,'ssh',side_effect=AssertionError('no SSH to a pushing peer')), \
+             patch('builtins.print'):
+            self.refresh.refresh(self.publisher_config)
+            return json.loads(self.refresh.publication_bundle())
+
+    def pulled_status(self,bundle):
+        """The reader's real pull of the cycle status the bundle carries (the stand-in dashboard is not a publication)."""
+        bundle={**bundle,'dashboard':None,'last_week':None}
+        with patch.object(self.refresh,'STATE',self.state),patch.object(self.refresh,'require_publisher_entry'), \
+             patch.object(self.refresh,'ssh',return_value=json.dumps(bundle).encode()):
+            self.assertEqual(self.refresh.pull_publication(self.reader_config)['refresh_status'],'installed')
+
+    def readback(self,revision=A,**options):
+        """What the readback does with the installed publication: what it awaits, or that it turns to the ledger engine."""
+        class Waited(Exception):pass
+        class LedgerQueried(Exception):pass
+        def sleep(_):raise Waited
+        quota={'weekly':{'used_percent':1,'resets_at':'2026-11-30T00:00:00+00:00'},'observed_at':'2026-11-24T03:00:00+00:00'}
+        with patch.object(Path,'home',return_value=self.home), \
+             patch.object(self.reader,'load_cost_dashboard',return_value=self.document), \
+             patch.object(self.reader,'load_quota',return_value=(quota,None)), \
+             patch.object(self.reader,'load_cc_quota',return_value=(None,None)), \
+             patch.object(self.reader,'first_publication_requires_refresh',return_value=False), \
+             patch.object(self.reader,'app_cache_difference',return_value=None), \
+             patch.object(self.reader,'verify_receipt_binding') as self.bound, \
+             patch.object(self.reader,'publisher_ledger',side_effect=LedgerQueried), \
+             patch.object(self.reader.subprocess,'run'), \
+             patch.object(self.reader.time,'sleep',sleep),patch('builtins.print') as printed:
+            try:self.reader.verify(revision,observations=1,**options)
+            except Waited:return json.loads(printed.call_args.args[0])['awaiting']
+            except LedgerQueried:return 'ledger_engine'
+
+    def test_a_remote_ledger_publication_fails_deployment_acceptance_at_once(self):
+        from datetime import datetime,timedelta,timezone
+        bundle=self.ledger_cycle()
+        receipt=json.loads((self.publisher/'publication-receipt-v1.json').read_text())
+        self.assertEqual({k:receipt[k] for k in ('engine','source_revision','generated_at','sha256')},
+                         {'engine':'collaboration_query','source_revision':B,'generated_at':self.document['generated_at'],'sha256':'5'*64})
+        self.assertEqual(receipt['views'],[{'period':p,'dimension':'activity','watermark':7,'report_sha256':'6'*64}
+                                           for p in ('today','week','month')])
+        self.assertLessEqual(receipt['round_started_at'],receipt['generated_at'])
+        self.assertLessEqual(receipt['generated_at'],receipt['completed_at'])
+        self.assertEqual(bundle['refresh_status']['publication'],receipt)
+        self.assertEqual(bundle['refresh_status']['state'],'completed')
+        self.pulled_status(bundle)
+        # The fallback still publishes and is pulled; deployment acceptance does not pass it. An ordinary
+        # readback, the deployment readback and natural acceptance each fail on seeing the receipt: no
+        # wait for another round, no recomputation with this node's prices, no record.
+        now=datetime.now(timezone.utc)
+        deployment={'revision':A,'completed_at':(now-timedelta(minutes=90)).isoformat()}
+        (self.state/'deployment.json').write_text(json.dumps({**deployment,'status':'activated_pending_business_readback'}))
+        accepted={'schema':'pulse_stats_deployment_readback/v1','deployment':deployment,'reader_revision':A,'mode':'awaited',
+                  'accepted_at':(now-timedelta(minutes=80)).isoformat(),
+                  'publication':{'generated_at':(now-timedelta(minutes=81)).isoformat(),'sha256':'4'*64,'publisher_revision':B,
+                                 'engine':'pulse_meter','round_started_at':None,'completed_at':None}}
+        (self.state/'deployment-readback-v1.json').write_text(json.dumps(accepted))
+        refused='remote ledger publication is not verifiable by deployment acceptance; switch the publisher to pulse_meter or verify on the publisher'
+        for options in ({},{'trigger':True},{'natural':True}):
+            with self.assertRaises(AssertionError) as failure:
+                self.readback(**options)
+            self.assertEqual(str(failure.exception),refused)
+            self.bound.assert_not_called()
+        self.assertEqual(json.loads((self.state/'deployment-readback-v1.json').read_text()),accepted)
+        # A completed status alone, as a publisher of an earlier release leaves it, names no dashboard.
+        self.pulled_status({**bundle,'refresh_status':{k:v for k,v in bundle['refresh_status'].items() if k!='publication'}})
+        self.assertEqual(self.readback(),'publication_acknowledgement')
+
+    def test_a_ledger_publication_this_node_made_itself_is_still_recomputed(self):
+        self.ledger_cycle()
+        receipt=json.loads((self.publisher/'publication-receipt-v1.json').read_text())
+        # The same cycle on a node that publishes for itself: its receipt file, its own ledger and prices.
+        (self.state/'refresh.json').write_text(json.dumps({'source_revision':B,'peers':[]}))
+        (self.state/'publication-receipt-v1.json').write_text(json.dumps(receipt))
+        self.assertEqual(self.readback(B),'ledger_engine')
+        self.bound.assert_called_once_with(self.document,receipt)
+
+    def test_a_cycle_that_generated_no_dashboard_of_its_own_issues_nothing(self):
+        from datetime import datetime,timedelta,timezone
+        self.ledger_cycle()
+        issued=(self.publisher/'publication-receipt-v1.json').read_bytes()
+        later=(datetime.now(timezone.utc)+timedelta(minutes=1)).isoformat()
+        with patch.object(self.refresh,'STATE',self.publisher):
+            for document,destination in ((self.document,'not_configured'),({**self.document,'generated_at':later,'status':'unavailable'},'not_configured'),
+                                         ({**self.document,'generated_at':later},'failed')):
+                self.assertFalse(self.refresh.issue_publication_receipt(
+                    document,engine='collaboration_query',round_started_at=later if document is self.document else self.document['generated_at'],
+                    destination=destination))
+        self.assertEqual((self.publisher/'publication-receipt-v1.json').read_bytes(),issued)
+
 class IdlePublisherTests(unittest.TestCase):
     RUNNING = b'gui/501/com.pulse.stats-cost-refresh = {\n\tstate = running\n\tpid = 50384\n}\n'
     IDLE = b'gui/501/com.pulse.stats-cost-refresh = {\n\tstate = not running\n}\n'
@@ -819,6 +1480,7 @@ class SourcePlanRetryTests(unittest.TestCase):
                               source['human_input_directory']), (d.ORACLE_SITE, True, True, str(inputs)))
         self.assertEqual(pi['scl_surface_id'], 'surface_v1_cloud_linux_c')
         self.assertEqual({r['alias'] for r in host['principal_alias_history']}, {'pulse', 'aki', 'asobi'})
+        self.assertEqual(host['relay_agents'], ['aki', 'asobi', 'pulse'])
         self.assertIn((str(repo/'PARA/aki-space'), 'aki', d.ORACLE_SITE, 'pi'),
                       {(r['workspace_root'], r['agent'], r['node'], r['runtime']) for r in pi['workspace_actors']})
         # Selection adopts the same plan; the adopted registry reads its checkout.

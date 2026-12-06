@@ -4,7 +4,9 @@ Stats counts and ages WorkItems from these journal facts instead of scanning
 legacy ledger files, and shows collaboration contracts from the same read
 (`collaboration_inbox.board`). ComputeCost reads each item's `completions` as
 accepted WI Outcomes and its `merged_pull_requests` as the WI's output: pull
-requests the core merged itself and read back. `parent` names a child's parent
+requests the core merged itself and read back. Stats' pipeline card reads
+`pull_request_pipeline`: each registered PR not yet merged (anywhere) or withdrawn, at its
+current round only, with that round's journal timeline. `parent` names a child's parent
 WorkItem (null otherwise); `rollovers` lists the WI's completed session
 rollovers. A completion's `verification` is `independent`,
 `human`, or `agent_review` (a child accepted by its parent holder's review). The export carries no Host
@@ -19,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from . import children, collaboration_inbox, pull_requests
+from .delivery import retry_policy
 from .domain import advance, public_state
 from .kernel import Kernel
 from .model import Json, Rejected, digest
@@ -79,7 +82,8 @@ def completions(history: list[Json]) -> list[Json]:
             if event["kind"] != "WorkCompleted" or state is None:
                 continue
             data = event["payload"]
-            if data.get("profile") == "lightweight":
+            # Exploratory work completes on the same human-accepted records.
+            if data.get("profile") in {"lightweight", "exploratory"}:
                 records = {r.get("record_id"): r for r in state["records"] if r["kind"] == "WorkRecorded"}
                 ids = sorted(data["record_ids"])
                 artifacts = [a for i in ids for a in records[i]["record"]["artifacts"]]
@@ -149,6 +153,133 @@ def merged_pull_requests(state: Json, history: list[Json]) -> list[Json]:
     return sorted(rows, key=lambda r: (r["repository"], r["number"]))
 
 
+PIPELINE_TIMELINE_LIMIT = 40
+PIPELINE_NAMES_LIMIT = 5
+# Journal events of a current round, by the effect role they act on.
+EFFECT_STEPS = {"EffectRequested": "requested", "EffectAttemptStarted": "started",
+                "EffectObserved": "observed", "EffectRetryRequested": "retry_requested",
+                "EffectCancelled": "cancelled"}
+PR_STEPS = {"PullRequestSubmitted": "registered", "PullRequestReviewReceived": "review_received",
+            "PullRequestReviewed": "reviewed", "PullRequestMergeConfirmed": "confirmed"}
+
+
+def _checks(value: Any) -> Json | None:
+    if not isinstance(value, dict):
+        return None
+    names = {k: [n for n in value.get(k) or [] if isinstance(n, str)] for k in ("passed", "failed", "pending")}
+    # The core keeps a bounded sample of names per group and counts the rest in `omitted`.
+    raw_omitted = value.get("omitted")
+    omitted = raw_omitted if isinstance(raw_omitted, dict) else {}
+    extra = {k: n if isinstance(n, int) and not isinstance(n, bool) and n > 0 else 0
+             for k, n in omitted.items()}
+    return {
+        "state": value.get("state"),
+        "total": value.get("total"),
+        **{k: len(v) + extra.get(k, 0) for k, v in names.items()},
+        "failed_names": names["failed"][:PIPELINE_NAMES_LIMIT],
+        "pending_names": names["pending"][:PIPELINE_NAMES_LIMIT],
+        "overridden": value.get("overridden") is True,
+    }
+
+
+def pull_request_pipeline(state: Json, history: list[Json]) -> list[Json]:
+    """Each registered pull request not yet merged (anywhere) or withdrawn, at its current round.
+
+    One row per repository and number (the core keys them so); earlier rounds and
+    their effects stay out. ``timeline`` lists the current round's own journal
+    events with the commit time of each, so a reader can tell when the round
+    entered its present phase; nothing is inferred here beyond each retry
+    request's ``budget_exhausted``: whether the kernel's retry budget was spent
+    (the merge stood blocked) when it was requested. A registration the core
+    refused never reached the journal and so never appears.
+    """
+    landed = {"merged", "merged_outside_kernel", "withdrawn"}
+    open_prs = {name: pr for name, pr in pull_requests.records(state).items()
+                if pull_requests.status(state, pr) not in landed}
+    if not open_prs:
+        return []
+    rounds = {pr["rounds"][-1]["candidate_id"]: name for name, pr in open_prs.items()}
+    roles: dict[Any, tuple[str, str]] = {}
+    for name, pr in open_prs.items():
+        item = pr["rounds"][-1]
+        if item.get("review_dispatch"):
+            roles[item["review_dispatch"]] = (name, "dispatch")
+        if item["merge_effect"]:
+            roles[item["merge_effect"]] = (name, "merge")
+    timelines: dict[str, list[Json]] = {name: [] for name in open_prs}
+    # Each effect's attempts and retry offset as of the event being read, to tell
+    # whether a retry lifted a spent budget or came while attempts remained.
+    budgets: dict[Any, Json] = {effect_id: {"attempts": []} for effect_id in roles}
+    for entry in history:
+        for event in entry["events"]:
+            data = event.get("payload") or {}
+            kind = event["kind"]
+            if kind in PR_STEPS and data.get("candidate_id") in rounds:
+                step: Json = {"at": entry["at"], "step": PR_STEPS[kind]}
+                if kind == "PullRequestReviewed":
+                    review = data.get("review") or {}
+                    step.update(passed=review.get("passed"), score=review.get("score"))
+                timelines[rounds[data["candidate_id"]]].append(step)
+            elif kind in EFFECT_STEPS and data.get("effect_id") in roles:
+                name, role = roles[data["effect_id"]]
+                step = {"at": entry["at"], "step": role + "_" + EFFECT_STEPS[kind]}
+                budget = budgets[data["effect_id"]]
+                if kind == "EffectAttemptStarted":
+                    budget["attempts"].append({})
+                elif kind == "EffectRetryRequested":
+                    step["budget_exhausted"] = retry_policy(budget)["attempts_remaining"] == 0
+                    budget["retry_request"] = {"attempt_offset": data.get("attempt_offset", 0)}
+                if kind == "EffectObserved":
+                    observation = data.get("observation") or {}
+                    details = observation.get("details")
+                    step.update(outcome=observation.get("outcome"),
+                                reason=details.get("reason") if isinstance(details, dict) else None)
+                timelines[name].append(step)
+    rows: list[Json] = []
+    for name, pr in sorted(open_prs.items()):
+        item = pr["rounds"][-1]
+        review = item["review"]
+        dispatch = state["effects"].get(item.get("review_dispatch") or "")
+        merge = state["effects"].get(item["merge_effect"]) if item["merge_effect"] else None
+        observed = pull_requests.last_observation(state, item) or {}
+        blocked = pull_requests.merge_block(state, item)
+        received = {r["attempt_id"] for r in item.get("receipts", [])}
+        confirmation = item["confirmation"]
+        timeline = timelines[name]
+        omitted = max(0, len(timeline) - PIPELINE_TIMELINE_LIMIT)
+        if omitted:
+            # The registration stays: it is the round's own start.
+            timeline = timeline[:1] + timeline[-(PIPELINE_TIMELINE_LIMIT - 1):]
+        rows.append({
+            "repository": pr["repository"],
+            "number": pr["number"],
+            "status": pull_requests.status(state, pr),
+            "round": len(pr["rounds"]),
+            "reviewed_rounds": pull_requests.reviewed_rounds(pr),
+            "head_sha": item["head_sha"],
+            "author": item["author"]["actor"],
+            "review_block": item.get("review_block"),
+            "review_requested": item["review_request"] is not None,
+            "review": None if review is None else {
+                "score": review.get("score"), "passed": review.get("passed"), "round": review.get("round"),
+                "at": review.get("at"), "reused": bool(review.get("reused_from"))},
+            "dispatch": None if dispatch is None else {
+                "status": dispatch["status"], "attempts": len(dispatch["attempts"]),
+                "received": bool(dispatch["attempts"]) and dispatch["attempts"][-1]["id"] in received,
+                "blocked": bool((pull_requests.dispatch_view(state, item) or {}).get("blocked"))},
+            "confirmation": None if confirmation is None else {
+                "at": confirmation.get("at"), "override_checks": confirmation.get("override_checks") is True,
+                "standing_authority": confirmation.get("merge_authority") is not None},
+            "merge": None if merge is None else {
+                "status": merge["status"], "reason": observed.get("reason"),
+                "attempts": len(merge["attempts"]), "blocked": (blocked or {}).get("reason")},
+            "checks": _checks(observed.get("checks")) if merge is not None else None,
+            "timeline": timeline,
+            "timeline_omitted": omitted,
+        })
+    return rows
+
+
 def rollovers(history: list[Json]) -> list[Json]:
     """Each completed session rollover: a successor accepted the reserved transfer.
 
@@ -180,6 +311,13 @@ def session_writes(history: list[Json]) -> list[Json]:
     digest. A reader holding the native session ID can recompute it to learn
     which WorkItems that session wrote and when; the export itself carries no
     native ID, surface, path, prose or the core's own principal reference.
+    ``request_id`` is the commit's command request_id as the caller sent it:
+    ComputeCost joins it to the hook record of the call that made the write,
+    which tells a CC sub-agent's write from the main thread's.
+    ``submitted_via`` is ``relay_host`` when the installed Relay itself
+    submitted the command (recorded by the kernel from the authenticated Host
+    path, never from the request text), else null. Readers must also accept
+    writes without these two fields (exports before them).
     Delivery-service and other non-session commits are not session writes.
     """
     result: list[Json] = []
@@ -192,6 +330,8 @@ def session_writes(history: list[Json]) -> list[Json]:
             "session": digest(["stats_session_write", session]),
             "actor": principal.get("actor"),
             "at": entry["at"],
+            "request_id": entry.get("request_id"),
+            "submitted_via": (entry.get("semantics") or {}).get("submitted_via"),
         })
     return result
 
@@ -227,6 +367,7 @@ def row(
         "local_revision": revision,
         "completions": completions(history),
         "merged_pull_requests": merged_pull_requests(state, history),
+        "pull_request_pipeline": pull_request_pipeline(state, history),
         "session_writes": session_writes(history),
         # Completed session rollovers, oldest first; Stats reads their count per WI.
         "rollovers": rollovers(history),

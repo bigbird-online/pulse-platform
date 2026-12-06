@@ -153,14 +153,31 @@ class StatsDashboardTests(unittest.TestCase):
         self.assertEqual(result['month_utc'], '2026-09')
         self.assertNotIn('by_model', result)
 
-    def test_empty_and_stale_openrouter_are_not_zero(self):
+    def test_a_read_month_without_rows_is_zero_but_stale_or_failed_is_not(self):
+        """回归（wi_20261127_089 审计 A11）：读成功、本月没有返回行即本月至今没有用量，记可用、$0；
+        过期、未来时刻的快照仍不当零。"""
         payload = {'generated_at': NOW.isoformat(), 'activity': {'source':'openrouter.activity',
-          'coverage':'last_30_completed_utc_days','by_day':[]}}
-        self.assertIsNone(project_openrouter(payload, now=NOW)['usage_usd'])
+          'coverage':'last_30_completed_utc_days','by_day':[{'date':'2026-08-31','usage_usd':'100','requests':1}]}}
+        empty = project_openrouter(payload, now=NOW)
+        self.assertEqual((empty['status'], empty['usage_usd'], empty['requests'], empty['first_returned_day']),
+                         ('available', '0', 0, None))
+        self.assertIsNone(project_openrouter(None, now=NOW)['usage_usd'])
         payload['generated_at'] = (NOW-timedelta(days=2)).isoformat()
         self.assertEqual(project_openrouter(payload, now=NOW)['status'], 'stale')
         payload['generated_at'] = (NOW+timedelta(seconds=1)).isoformat()
         self.assertEqual(project_openrouter(payload, now=NOW)['status'], 'unavailable')
+
+    def test_empty_openrouter_snapshot_must_cover_the_newly_completed_utc_day(self):
+        now = datetime(2026, 12, 2, 0, 5, tzinfo=timezone.utc)
+        payload = {'generated_at': '2026-12-01T23:55:00Z', 'activity': {
+            'source': 'openrouter.activity', 'coverage': 'last_30_completed_utc_days', 'by_day': []}}
+        before = project_openrouter(payload, now=now)
+        self.assertEqual((before['status'], before['usage_usd'], before['requests']),
+                         ('unavailable', None, None))
+        self.assertEqual(before['reason'], 'provider_month_coverage_incomplete')
+        payload['generated_at'] = '2026-12-02T00:01:00Z'
+        after = project_openrouter(payload, now=now)
+        self.assertEqual((after['status'], after['usage_usd'], after['requests']), ('available', '0', 0))
 
     def test_atomic_private_publication_rejects_rollback(self):
         result = self.build()

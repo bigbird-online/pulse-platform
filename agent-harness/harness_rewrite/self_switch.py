@@ -67,7 +67,8 @@ def refusal(found: Json | None, target: str, context: HostContext) -> Rejected |
     if holder is None:
         return Rejected(
             "domain_conflict",
-            f"No session holds {target}; the human moves it with /wi continue {target}",
+            f"No session holds {target}; the human takes it over with /wi reinit {target} REASON "
+            "(assume_control) in the session that continues it",
         )
     if holder["actor"] != context.actor:
         return Rejected("authority_denied", f"Another Agent holds {target}")

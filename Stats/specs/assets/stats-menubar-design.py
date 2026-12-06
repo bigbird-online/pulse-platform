@@ -131,7 +131,7 @@ ty += 4
 txt(d, (36, ty), "宽度约 210pt（原来两项合计 280pt 预算）", f(8.5), DIM2)
 
 import os
-out = "/Users/owner/Coevolution/Bigbird/PULSE/vultr-pulse-space/.relay/outbox"
+out = "/Users/owner/Coevolution/Bigbird/PULSE/local-pulse-space/.relay/outbox"
 os.makedirs(out, exist_ok=True)
 p = f"{out}/stats-1-menubar.png"
 im.save(p)

@@ -27,6 +27,8 @@ from . import production_history
 from . import production_segments as segments
 from .production_evidence import Evidence
 from .git_environment import repository_environment
+from .git_objects import ObjectStream
+from .repository_maintenance import hold_read_ref
 
 PREFIX = ".harness/core"
 FORMAT = PREFIX + "/format.json"
@@ -113,6 +115,7 @@ class ProductionLedger:
         if actual != config["identity"]:
             raise ValueError("Registered production authority differs from this remote")
         common = Path(self.git("rev-parse", "--path-format=absolute", "--git-common-dir").decode().strip())
+        self.common = common
         self.evidence = Evidence(common / ("private-evidence-" + digest(namespace)[:16]))
         self.dependencies: set[str] = set()
         self.prefixes: set[str] = set()
@@ -124,6 +127,9 @@ class ProductionLedger:
         self.decisions: dict[str, tuple[str, Decisions]] = {}
         self.snapshot_open = False
         self.snapshot: str | None = None
+        # Inside a read transaction every blob read shares one Git object stream.
+        self.streaming = False
+        self.stream: ObjectStream | None = None
 
     @overload
     def git(
@@ -132,6 +138,7 @@ class ProductionLedger:
         data: bytes | None = None,
         env: dict[str, str] | None = None,
         check: Literal[True] = True,
+        timeout: float = 60,
     ) -> bytes: ...
 
     @overload
@@ -141,6 +148,7 @@ class ProductionLedger:
         data: bytes | None = None,
         env: dict[str, str] | None = None,
         check: Literal[False],
+        timeout: float = 60,
     ) -> subprocess.CompletedProcess[bytes]: ...
 
     def git(
@@ -149,13 +157,14 @@ class ProductionLedger:
         data: bytes | None = None,
         env: dict[str, str] | None = None,
         check: bool = True,
+        timeout: float = 60,
     ) -> bytes | subprocess.CompletedProcess[bytes]:
         try:
             result = subprocess.run(
                 ["git", "-C", str(self.repository), *args],
                 input=data,
                 capture_output=True,
-                timeout=60,
+                timeout=timeout,
                 env=repository_environment(env),
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
@@ -196,7 +205,18 @@ class ProductionLedger:
         return revision
 
     def refresh_ref(self, branch: str) -> str:
-        ref = "refs/harness-core/read/" + uuid.uuid4().hex
+        # The advertised head is the observation. When it is already a local
+        # commit (unchanged, or this checkout's own push) nothing is fetched.
+        advertised = self.advertised(branch)
+        if advertised is not None and self.present(advertised):
+            return advertised
+        # The reader's lock is held from before its private ref exists until
+        # after it is deleted, so maintenance never deletes a ref in use.
+        try:
+            ref, release = hold_read_ref(
+                self.common, datetime.now(timezone.utc).timestamp(), uuid.uuid4().hex)
+        except OSError as exc:
+            raise Rejected("ledger_unavailable", "Production read lock unavailable") from exc
         try:
             fetched = self.git(
                 "fetch",
@@ -217,18 +237,43 @@ class ProductionLedger:
                 raise Rejected("ledger_unavailable", "Production ref could not be observed")
             return observed.stdout.decode().strip()
         finally:
-            self.git("update-ref", "-d", ref, check=False)
+            # Delete, confirm gone, then drop the lock file; a ref still present
+            # (a Git lock held elsewhere) keeps its lock file for a sweep.
+            gone = False
+            try:
+                self.git("update-ref", "-d", ref, check=False)
+                left = self.git("for-each-ref", "--format=%(refname)", ref, check=False)
+                gone = left.returncode == 0 and not left.stdout.strip()
+            finally:
+                release(gone)
 
-    def remote_head(self) -> str:
-        """The production ref's commit as advertised now: one ref, no objects transferred."""
-        rows = self.git(
-            "ls-remote", "--refs", "--", self.config["remote"], self.config["ref"]
-        ).decode().splitlines()
-        exact = [row.split()[0] for row in rows
-                 if len(row.split()) == 2 and row.split()[1] == self.config["ref"]]
+    def advertised(self, branch: str, *, timeout: float = 60) -> str | None:
+        """The branch's commit as advertised now: one ref, no objects transferred."""
+        listed = self.git("ls-remote", "--refs", "--", self.config["remote"], branch, check=False, timeout=timeout)
+        if listed.returncode:
+            return None
+        exact = [row.split()[0] for row in listed.stdout.decode().splitlines()
+                 if len(row.split()) == 2 and row.split()[1] == branch]
         if len(exact) != 1 or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", exact[0]):
-            raise Rejected("ledger_unavailable", "Production head could not be observed")
+            return None
         return exact[0]
+
+    def present(self, commit: str) -> bool:
+        """Whether a commit is local, asked without a lazy fetch of its history."""
+        found = self.git("rev-list", "-n1", "--no-walk", "--missing=print", commit,
+                         env={"GIT_NO_LAZY_FETCH": "1"}, check=False)
+        return found.returncode == 0 and found.stdout.decode().strip() == commit
+
+    def remote_head(self, *, timeout: float = 60) -> str:
+        head = self.advertised(self.config["ref"], timeout=timeout)
+        if head is None:
+            raise Rejected("ledger_unavailable", "Production head could not be observed")
+        return head
+
+    def schedule_maintenance(self, root: Path, launch: Callable[[], None]) -> Json:
+        """The tick's cheap maintenance decision; the roll-up runs detached."""
+        from .repository_maintenance import schedule
+        return schedule(self.repository, root, launch)
 
     def tree(self, revision: str) -> dict[str, str]:
         # A commit's tree never changes; repeated transactions share one listing.
@@ -252,8 +297,18 @@ class ProductionLedger:
     def blobs(self, mapping: dict[str, str]) -> dict[str, bytes]:
         if not mapping:
             return {}
-        with self.object_reader(mapping, ordered=True) as read:
-            return {path: read(path) for path in mapping}
+        if not self.streaming:
+            with self.object_reader(mapping, ordered=True) as read:
+                return {path: read(path) for path in mapping}
+        self.dependencies.update(mapping)
+        stream = self.stream = self.stream or ObjectStream(self.repository)
+        try:
+            return stream.blobs(mapping)
+        except BaseException:
+            # A failed read leaves the framing unknown; the next read starts a new stream.
+            self.stream = None
+            stream.kill()
+            raise
 
     @contextmanager
     def object_reader(
@@ -267,6 +322,25 @@ class ProductionLedger:
     @contextmanager
     def connection(self, *, write: bool, work_item_id: str | None = None,
                    reformat: bool = False, collection: str | None = None) -> Iterator[sqlite3.Connection]:
+        """One transaction. A read loads every journal through one `git cat-file`
+        process, started at its first read, instead of one per read; a write
+        keeps one per read."""
+        outer = self.streaming, self.stream
+        self.streaming, self.stream = not write, None
+        try:
+            with self.transaction(write=write, work_item_id=work_item_id, reformat=reformat,
+                                  collection=collection) as conn:
+                yield conn
+                if self.stream is not None:
+                    self.stream.close()
+        finally:
+            if self.stream is not None:
+                self.stream.kill()
+            self.streaming, self.stream = outer
+
+    @contextmanager
+    def transaction(self, *, write: bool, work_item_id: str | None,
+                    reformat: bool, collection: str | None) -> Iterator[sqlite3.Connection]:
         from .kernel import DDL
 
         revision = self.observe(write=write)
@@ -335,12 +409,15 @@ class ProductionLedger:
             conn.execute("CREATE TABLE production_context (content TEXT NOT NULL)")
             conn.execute("CREATE TABLE production_objects (path TEXT PRIMARY KEY, sha TEXT NOT NULL)")
             conn.executemany("INSERT INTO production_objects VALUES (?,?)", tree.items())
+            # Whether the file exists is kept apart from its content, which may be null.
+            present = ".harness/platform-epoch.yaml" in blobs
             policy = (
                 production_history.decode(blobs[".harness/platform-epoch.yaml"])
-                if ".harness/platform-epoch.yaml" in blobs
+                if present
                 else None
             )
-            conn.execute("INSERT INTO production_context VALUES (?)", (json.dumps(policy),))
+            conn.execute("INSERT INTO production_context VALUES (?)",
+                         (json.dumps({"present": present, "policy": policy}),))
             # Journals loaded later in the transaction (a parent's children) join it.
             baseline: dict[str, int] = {}
             self.baseline = baseline
@@ -594,6 +671,12 @@ class ProductionLedger:
             if event["kind"] == "MergeAuthorityGranted":
                 prefix = segments.merge_authority_prefix(event["payload"]["source"])
                 updates[prefix + digest(locator) + ".json"] = encoded(locator)
+            if event["kind"] == "ProjectLaunched":
+                prefix = segments.launch_prefix(event["payload"]["work_item_id"])
+                updates[prefix + digest(locator) + ".json"] = encoded(locator)
+            if event["kind"] == "ExploratoryAreaBound":
+                prefix = segments.exploratory_prefix(event["payload"]["operating_area"])
+                updates[prefix + digest(locator) + ".json"] = encoded(locator)
 
     def resolve_claim(self, conn: sqlite3.Connection, path: str) -> Json:
         try:
@@ -649,7 +732,8 @@ class ProductionLedger:
                        if event["kind"] == "MeasurementRecorded"]
             reject_duplicate_usage({"measurements": records}, context, data)
 
-    def check_pull_request(self, conn: sqlite3.Connection, wi: str, name: str) -> None:
+    def check_pull_request(self, conn: sqlite3.Connection, wi: str, name: str) -> list[str]:
+        """Reject a PR another WI still holds; return every other WI that ever registered it."""
         prefix = segments.pull_request_prefix(name)
         self.prefixes.add(prefix)  # A concurrent claim changes the ledger head.
         latest: dict[str, tuple[int, str]] = {}
@@ -669,6 +753,7 @@ class ProductionLedger:
                     "domain_conflict",
                     f"This pull request belongs to {other}; withdraw it there first",
                 )
+        return sorted(other for other in latest if other != wi)
 
     def check_merge_authority_source(self, conn: sqlite3.Connection, source: str) -> None:
         """One human approval registers one merge authority, revoked or not."""
@@ -700,6 +785,43 @@ class ProductionLedger:
                 for e in entry["events"]
             ):
                 raise Rejected("ledger_invalid", "Child claim differs from its original decision")
+            self.load_journal(conn, entry["wi"])
+            found.append(str(entry["wi"]))
+        return found
+
+    def launched(self, conn: sqlite3.Connection, origin: str) -> list[str]:
+        """The projects launched from exploratory `origin`, their journals loaded into `conn`."""
+        prefix = segments.launch_prefix(origin)
+        self.prefixes.add(prefix)  # A concurrent launch changes the decision.
+        found = []
+        for row in conn.execute(
+            "SELECT path FROM production_objects WHERE path GLOB ?", (prefix + "*.json",)
+        ).fetchall():
+            entry = self.resolve_claim(conn, row[0])
+            if not any(
+                e["kind"] == "ProjectLaunched" and e["payload"]["work_item_id"] == origin
+                for e in entry["events"]
+            ):
+                raise Rejected("ledger_invalid", "Launch claim differs from its original decision")
+            self.load_journal(conn, entry["wi"])
+            found.append(str(entry["wi"]))
+        return found
+
+    def exploratory(self, conn: sqlite3.Connection, operating_area: str) -> list[str]:
+        """The exploratory WorkItems created on `operating_area`, their journals loaded."""
+        prefix = segments.exploratory_prefix(operating_area)
+        self.prefixes.add(prefix)  # A concurrent creation on this OA changes the decision.
+        found = []
+        for row in conn.execute(
+            "SELECT path FROM production_objects WHERE path GLOB ?", (prefix + "*.json",)
+        ).fetchall():
+            entry = self.resolve_claim(conn, row[0])
+            if not any(
+                e["kind"] == "ExploratoryAreaBound"
+                and e["payload"]["operating_area"] == operating_area
+                for e in entry["events"]
+            ):
+                raise Rejected("ledger_invalid", "Exploratory claim differs from its original decision")
             self.load_journal(conn, entry["wi"])
             found.append(str(entry["wi"]))
         return found
@@ -815,12 +937,13 @@ class ProductionLedger:
     def context(self, conn: sqlite3.Connection, wi: str, context: HostContext) -> HostContext:
         from dataclasses import replace
 
-        policy = json.loads(conn.execute("SELECT content FROM production_context").fetchone()[0])
-        if policy is None:
+        loaded = json.loads(conn.execute("SELECT content FROM production_context").fetchone()[0])
+        if not loaded["present"]:
             raise Rejected(
                 "policy_unavailable", "Production admission policy must be explicitly present"
             )
-        return replace(context, admission_policy=policy, observed_work_item=wi)
+        return replace(context, admission_policy=loaded["policy"], admission_policy_present=True,
+                       observed_work_item=wi)
 
     def assign_identity(self, conn: sqlite3.Connection, request: str, at: str) -> str:
         prior = self.find_request(conn, request)

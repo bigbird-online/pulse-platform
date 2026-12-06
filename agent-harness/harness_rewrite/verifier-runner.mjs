@@ -2,13 +2,43 @@
 import { readFile, open, realpath } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 
 const root = process.cwd();
 const attempt = process.env.HARNESS_REWRITE_ATTEMPT;
 if (attempt && !/^[0-9]{6}$/.test(attempt)) throw new Error("Invalid continuation attempt");
 const target = attempt ? join(root, "attempts", attempt) : root;
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");
+// The wrapper verified these files against the journal manifest and hands over
+// their digests: read each once, use only bytes of that digest.
+async function verified(path, variable) {
+  const digest = process.env[variable];
+  if (!/^[0-9a-f]{64}$/.test(digest ?? "")) throw new Error();
+  const bytes = await readFile(path);
+  if (hash(bytes) !== digest) throw new Error();
+  return bytes;
+}
+// The inputs the verifier reads (candidate.json, artifact-N, instructions.txt)
+// as the wrapper verified them; the directory is writable by the same user, so
+// they are checked again before the prompt and after the run.
+function inputDigests() {
+  const value = JSON.parse(process.env.HARNESS_REWRITE_VERIFIED_INPUTS ?? "null");
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error();
+  for (const [name, digest] of Object.entries(value)) {
+    if (!/^[^/\\]+$/.test(name) || name === "." || name === ".." ||
+        !/^[0-9a-f]{64}$/.test(digest)) throw new Error();
+  }
+  return value;
+}
+async function intact(digests) {
+  try {
+    for (const [name, digest] of Object.entries(digests)) {
+      const path = join(root, name);
+      if (await realpath(path) !== path || hash(await readFile(path)) !== digest) return false;
+    }
+    return true;
+  } catch { return false; }
+}
 async function fixed(name, value) {
   const handle = await open(join(target, name), "wx", 0o600);
   try { await handle.writeFile(JSON.stringify(value)); await handle.sync(); }
@@ -17,12 +47,25 @@ async function fixed(name, value) {
 let session;
 let invoked = false;
 let reason = "sdk_configuration_unavailable";
+let inputs = null;
+let changed = false;
 try {
-  const configBytes = await readFile(join(target, "launch-config.json"));
+  const configBytes = await verified(join(target, "launch-config.json"), "HARNESS_REWRITE_CONFIG_SHA256");
+  const originalBytes = attempt
+    ? await verified(join(root, "launch-config.json"), "HARNESS_REWRITE_MANIFEST") : configBytes;
+  // A probe hands no instructions digest: it stops before any prompt.
+  const instructions = process.env.HARNESS_REWRITE_INSTRUCTIONS_SHA256 === undefined ? null
+    : await verified(join(root, "instructions.txt"), "HARNESS_REWRITE_INSTRUCTIONS_SHA256");
+  if (instructions !== null) {
+    inputs = inputDigests();
+    reason = "verifier_inputs_differ";
+    if (!await intact(inputs)) throw new Error();
+    reason = "sdk_configuration_unavailable";
+  }
   const config = JSON.parse(configBytes);
-  const self = fileURLToPath(import.meta.url);
-  if (await realpath(root) !== root || await realpath(target) !== target || self !== join(target, "verifier-runner.mjs") ||
-      hash(await readFile(self)) !== config.runner_sha256 ||
+  // The wrapper executes this runner from the admitted bytes, never a path in
+  // the writable directory, so it does not inspect its own file.
+  if (await realpath(root) !== root || await realpath(target) !== target ||
       config.effect_id !== process.env.HARNESS_REWRITE_DISPATCH ||
       config.runner !== "pi-sdk/v1") throw new Error();
   const selected = config.selection;
@@ -111,7 +154,6 @@ try {
   if (!resuming) {
     // Session identity is bound to the unchanged original assignment. A first
     // launch recovered before spawn also records its actual adapter separately.
-    const originalBytes = attempt ? await readFile(join(root, "launch-config.json")) : configBytes;
     const original = JSON.parse(originalBytes);
     sessionManager.appendCustomEntry("harness.verification-compute/v1", {
       selection: original.selection, runner_sha256: original.runner_sha256,
@@ -129,18 +171,24 @@ try {
         ["error", "aborted"].includes(message.stopReason)) modelFailure = true;
     process.stdout.write(JSON.stringify(event) + "\n");
   });
+  if (instructions === null) throw new Error();
+  reason = "verifier_inputs_differ";
+  // Same-user changes during the run are detected below, not prevented.
+  if (!await intact(inputs)) throw new Error();
   const prompt = (attempt ? "Resume this SAME fixed assignment and Session after interruption. Inspect the original candidate and saved results first. Preserve the ACK and completed checks; submit only the outstanding verdict. This continuation is not human acceptance.\n" : "") +
-    await readFile(join(root, "instructions.txt"), "utf8");
+    instructions.toString("utf8");
   reason = "native_model_interrupted";
   invoked = true;
   await session.prompt(prompt);
+  if (!await intact(inputs)) { changed = true; throw new Error(); }
   if (modelFailure) { reason = "native_model_error"; throw new Error(); }
   await fixed("runner-result.json", { phase: "prompt_completed", model_invoked: true });
 } catch {
+  if (invoked && !changed && !await intact(inputs)) changed = true;
   // Fixed classifications cannot accidentally publish SDK credential errors.
-  await fixed("runner-result.json", {
-    phase: invoked ? "model_interrupted" : "pre_model_failure",
-    reason, model_invoked: invoked
-  });
+  // Inputs that changed during the run void its verdict: never a clean result.
+  await fixed("runner-result.json", changed
+    ? { phase: "inputs_changed", reason: "verifier_inputs_changed_during_run", model_invoked: true }
+    : { phase: invoked ? "model_interrupted" : "pre_model_failure", reason, model_invoked: invoked });
   process.exitCode = 2;
 } finally { session?.dispose(); }

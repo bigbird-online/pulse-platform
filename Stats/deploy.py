@@ -1718,6 +1718,35 @@ def oracle_entry(revision):
     return '/home/pulse/.local/share/pulse/stats/releases/'+revision+'/Scripts/pulse-stats-cost-refresh.py'
 
 
+PEER_ENTRY = re.compile(
+    r'/home/pulse/\.local/share/pulse/stats/releases/([0-9a-f]{40})/Scripts/pulse-stats-cost-refresh\.py')
+
+
+def peer_entry_revision(peer):
+    """The Stats release a registered peer's cost-refresh entry runs."""
+    script = peer.get('script')
+    match = PEER_ENTRY.fullmatch(script) if isinstance(script, str) else None
+    if match is None:
+        raise ValueError('unexpected peer execution path')
+    return match.group(1)
+
+
+def publisher_revision(config):
+    """The release that publishes what this node shows, read from refresh.json.
+
+    A node naming a remote ``publisher`` shows that peer's publication, stamped
+    with the release its entry runs; otherwise it publishes for itself, at its
+    own ``source_revision``.
+    """
+    publisher = config.get('publisher')
+    if publisher is None:
+        return config.get('source_revision')
+    peers = [p for p in config.get('peers', []) if p.get('id') == publisher]
+    if len(peers) != 1:
+        raise ValueError('the publisher must be one registered peer')
+    return peer_entry_revision(peers[0])
+
+
 def oracle_peer_entry(config, revision):
     """``config`` with its Oracle peer running ``revision``, the reader Oracle selected.
 
@@ -1728,10 +1757,7 @@ def oracle_peer_entry(config, revision):
     oracle = [p for p in result['peers'] if p.get('id') == ORACLE_SITE]
     if len(oracle) != 1:
         raise ValueError('Oracle must be a registered peer')
-    if not isinstance(oracle[0].get('script'), str) or not re.fullmatch(
-            r'/home/pulse/\.local/share/pulse/stats/releases/[0-9a-f]{40}/Scripts/pulse-stats-cost-refresh\.py',
-            oracle[0]['script']):
-        raise ValueError('unexpected peer execution path')
+    peer_entry_revision(oracle[0])
     oracle[0]['script'] = oracle_entry(revision)
     return result
 

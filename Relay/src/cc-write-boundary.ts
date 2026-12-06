@@ -66,6 +66,17 @@ export function ccWriteRoots(input: {
     ...(input.allocatedWorkspaces ?? []).flatMap((row) => row.write)].map(realRoot))];
 }
 
+/**
+ * The Git data an allocated workspace opens in the common directory, as the
+ * roots name it: every `write` entry after the worktree (`write[0]`, see
+ * allocatedWorkspaces), i.e. the administrative directory, `objects/` and the
+ * branch's ref, ref lock and reflog. No process runs from them, and the ref
+ * files hold no entries, so ccPolicyPaths names nothing inside them.
+ */
+export function ccWriteGitData(allocatedWorkspaces: AllocatedWrite[] | undefined): string[] {
+  return [...new Set((allocatedWorkspaces ?? []).flatMap((row) => row.write.slice(1)).map(realRoot))];
+}
+
 /** Paths the kernel keeps closed inside allocated workspaces' roots, as named and as real paths. */
 export function ccWriteDenials(allocatedWorkspaces: AllocatedWrite[] | undefined): string[] {
   return [...new Set((allocatedWorkspaces ?? []).flatMap((row) => row.deny).flatMap((path) => [path, realRoot(path)]))];
@@ -79,11 +90,17 @@ export const RELAY_INSTALLATION = dirname(dirname(BOUNDARY_SCRIPT));
  * hook denies them to the file tools: CC configuration (settings, hooks,
  * skills, agents), MCP declarations, Git hooks and config, and the Relay
  * installation.
+ *
+ * Roots in `gitData` (ccWriteGitData) get no entries: CC's Seatbelt profile
+ * also refuses to create or remove every ancestor of a denied path, so an
+ * entry under the ref lock (`<ref>.lock/.claude`) would keep Git from
+ * creating the lock, and a commit in the allocated workspace would fail.
  */
-export function ccPolicyPaths(roots: string[], denials: string[] = []): string[] {
+export function ccPolicyPaths(roots: string[], denials: string[] = [], gitData: string[] = []): string[] {
+  const skip = new Set(gitData.flatMap((path) => [path, realRoot(path)]));
   // An entry point that is a link (`.claude -> config`) is denied together with its real target.
-  const entries = roots.flatMap((root) => ['.claude', '.mcp.json', join('.git', 'hooks'), join('.git', 'config')]
-    .map((name) => join(root, name)));
+  const entries = roots.filter((root) => !skip.has(root) && !skip.has(realRoot(root)))
+    .flatMap((root) => ['.claude', '.mcp.json', join('.git', 'hooks'), join('.git', 'config')].map((name) => join(root, name)));
   return [...new Set([...entries.flatMap((entry) => [entry, realRoot(entry)]), realRoot(RELAY_INSTALLATION), ...denials])];
 }
 
@@ -634,7 +651,7 @@ export function ccSandboxEnv(platform: NodeJS.Platform = process.platform): Reco
  */
 export function ccWriteBoundarySettings(
   roots: string[], node: string = process.execPath, denials: string[] = [], bash?: CcBashAccess,
-  platform: NodeJS.Platform = process.platform,
+  platform: NodeJS.Platform = process.platform, gitData: string[] = [],
 ): Record<string, unknown> {
   return {
     env: { ...ccSandboxEnv(platform), ...bash?.env },
@@ -653,7 +670,7 @@ export function ccWriteBoundarySettings(
       autoAllowBashIfSandboxed: true,
       filesystem: {
         allowWrite: [...new Set([...roots, ...(bash?.write ?? [])])],
-        denyWrite: [...new Set([...ccPolicyPaths(roots, denials), ...(bash?.deny ?? [])])],
+        denyWrite: [...new Set([...ccPolicyPaths(roots, denials, gitData), ...(bash?.deny ?? [])])],
       },
       ...(bash?.allowedDomains.length ? { network: { allowedDomains: bash.allowedDomains } } : {}),
     },
@@ -680,7 +697,7 @@ export function ccWriteBoundarySettings(
 export function addCcWriteBoundarySettings(
   args: string[], roots: string[],
   context: {
-    home?: string; workspace: string; denials?: string[]; repoAccess?: CcRepoAccess; piStateRoot?: string;
+    home?: string; workspace: string; denials?: string[]; gitData?: string[]; repoAccess?: CcRepoAccess; piStateRoot?: string;
     piUser?: string; piSystem?: PiAgentDirSystem; piLookupUser?: (name: string) => PiAgentDirUser;
   },
   node: string = process.execPath,
@@ -708,7 +725,8 @@ export function addCcWriteBoundarySettings(
   }
   const lease = result && 'lease' in result ? result.lease : undefined;
   try {
-    mergeCcSettingsArg(args, ccWriteBoundarySettings(roots, node, context.denials, ccBashAccess(context.repoAccess, lease?.state)));
+    mergeCcSettingsArg(args, ccWriteBoundarySettings(roots, node, context.denials, ccBashAccess(context.repoAccess, lease?.state),
+      process.platform, context.gitData));
   } catch (error) {
     lease?.release();
     throw error;

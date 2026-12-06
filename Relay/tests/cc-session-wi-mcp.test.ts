@@ -5,11 +5,12 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSyn
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import {
-  CC_SESSION_WI_SERVER, CC_SESSION_WI_TOOL, resolveCcSessionWiMcp, type CcSessionWiMcp,
+  CC_COMPACT_TOOL, CC_SESSION_WI_SERVER, CC_SESSION_WI_TOOL, resolveCcSessionWiMcp, type CcSessionWiMcp,
 } from '../src/cc-session-wi-mcp.js';
 import { createPool } from '../src/pool.js';
 import { CC_BASE_PROMPT, CC_GIT_RULES, type CcPromptOptions } from '../src/cc-session-settings.js';
 import { canonicalPython } from './helpers/canonical-python.js';
+import { EVIDENCE_MATCHER } from '../src/session-wi-guard.js';
 
 const { spawnMock } = vi.hoisted(() => ({ spawnMock: vi.fn() }));
 vi.mock('node:child_process', async (original) => ({
@@ -24,6 +25,35 @@ describe('session WI MCP resolution', () => {
     const resolved = resolveCcSessionWiMcp({ python: PYTHON, pythonPath: resolve('../ComputeCost') });
     expect(resolved?.server).toEqual({ type: 'stdio', command: PYTHON,
       args: [resolve('../ComputeCost/runtime/codex-mcp-request-purpose.py'), '--host', 'cc'] });
+  });
+
+  it('probes the compact switch of the actual CC-mode server as a second server', () => {
+    const resolved = resolveCcSessionWiMcp({ python: PYTHON, pythonPath: resolve('../ComputeCost') });
+    expect(resolved?.compactServer).toEqual({ type: 'stdio', command: PYTHON,
+      args: [resolve('../ComputeCost/runtime/codex-mcp-request-purpose.py'), '--host', 'cc', '--request-compact'] });
+    expect(CC_COMPACT_TOOL).toBe('mcp__pulse-request-purpose__request_compact');
+  });
+
+  it('resolves the WI evidence hook of the same release, with or without the compact entry', () => {
+    const hook = `'${PYTHON}' '${resolve('../ComputeCost/runtime/cc-wi-evidence-hook.py')}'`;
+    expect(resolveCcSessionWiMcp({ python: PYTHON, pythonPath: resolve('../ComputeCost') })?.evidenceHook).toBe(hook);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const declarationOnly = () => ({ status: 0,
+      stdout: '{"id":1,"result":{"instructions":"x"}}\n{"id":2,"result":{"tools":[{"name":"declare_session_wi"}]}}\n' });
+    expect(resolveCcSessionWiMcp({ python: PYTHON, pythonPath: resolve('../ComputeCost') }, declarationOnly)?.evidenceHook).toBe(hook);
+    warn.mockRestore();
+  });
+
+  it('keeps the declaration server without the compact entry when only the compact probe fails', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    // The switched listing lacks request_compact: the compact probe fails, the declaration probe passes.
+    const declarationOnly = () => ({ status: 0,
+      stdout: '{"id":1,"result":{"instructions":"x"}}\n{"id":2,"result":{"tools":[{"name":"declare_session_wi"}]}}\n' });
+    const resolved = resolveCcSessionWiMcp({ python: PYTHON, pythonPath: resolve('../ComputeCost') }, declarationOnly);
+    expect(resolved?.server.args).not.toContain('--request-compact');
+    expect(resolved?.compactServer).toBeUndefined();
+    expect(warn).toHaveBeenCalledTimes(1);
+    warn.mockRestore();
   });
 
   it('skips with a warning when host resources are absent or the contract differs', () => {
@@ -89,6 +119,18 @@ describe('CC spawn registers the session WI MCP', () => {
     expect(args[args.indexOf('--append-system-prompt') + 1]).not.toContain('declare_session_wi');
   });
 
+  it.each(['print', 'interactive'] as const)('registers the WI evidence hook for %s CC without sessionWiGuard', async (mode) => {
+    const evidenceHook = "'/reviewed/python' '/release/ComputeCost/runtime/cc-wi-evidence-hook.py'";
+    const args = await spawnArgs(mode, { ...sessionWiMcp, evidenceHook });
+    const hooks = JSON.parse(args[args.lastIndexOf('--settings') + 1]).hooks;
+    const group = [{ matcher: EVIDENCE_MATCHER, hooks: [{ type: 'command', command: evidenceHook, timeout: 10 }] }];
+    expect(hooks.PostToolUse).toEqual(group);
+    expect(hooks.PostToolUseFailure).toEqual(group);
+    expect(hooks.PreToolUse.map((group: { matcher: string }) => group.matcher)).toEqual(['Agent']);
+    const plain = await spawnArgs(mode, sessionWiMcp);
+    expect(JSON.parse(plain[plain.lastIndexOf('--settings') + 1]).hooks.PostToolUse).toBeUndefined();
+  });
+
   it.each(['print', 'interactive'] as const)('trims CC sections a Relay conversation cannot use for %s CC', async (mode) => {
     const args = await spawnArgs(mode, sessionWiMcp);
     expect(args).toContain('--exclude-dynamic-system-prompt-sections');
@@ -96,8 +138,34 @@ describe('CC spawn registers the session WI MCP', () => {
     for (const name of ['dataviz', 'claude-api', 'keybindings-help', 'loop', 'update-config']) {
       expect(settings.skillOverrides[name]).toBe('off');
     }
+    for (const name of ['schedule', 'security-review', 'run']) expect(settings.skillOverrides[name]).toBe('off');
     expect(settings.skillOverrides['code-review']).toBeUndefined();
     expect(settings.enabledPlugins).toEqual({ 'telegram@claude-plugins-official': false });
+    expect(settings.hooks.PreToolUse.map((group: { matcher: string }) => group.matcher)).toContain('Agent');
+  });
+
+  it.each(['print', 'interactive'] as const)('turns CC auto memory off for %s CC, whatever Relay\'s environment says', async (mode) => {
+    vi.stubEnv('CLAUDE_CODE_DISABLE_AUTO_MEMORY', '0');
+    await spawnArgs(mode, sessionWiMcp);
+    expect(spawnMock.mock.calls.at(-1)![2].env.CLAUDE_CODE_DISABLE_AUTO_MEMORY).toBe('1');
+  });
+
+  it('caps the auto-compact window at 400k for every model name in print and interactive CC', async () => {
+    vi.stubEnv('CLAUDE_CODE_AUTO_COMPACT_WINDOW', '1000000');
+    // Canonical, dated, short alias, a 1M model and a 200k one: the cap names no model.
+    const models = ['claude-opus-5-5', 'claude-opus-5-5-20261101', 'opus', 'claude-sonnet-5', 'claude-haiku-4-5'];
+    for (const [mode, ccModel] of (['print', 'interactive'] as const).flatMap(mode => models.map(model => [mode, model] as const))) {
+      await pool?.killAll();
+      pool?.dispose();
+      pool = createPool({ cleanupIntervalMs: 999999, ccMode: mode });
+      const pending = pool.spawn({ tenantId: 'fixture', sessionId: 'cc-session', workspace: home, ccMode: mode, ccModel });
+      spawnMock.mock.results.at(-1)!.value.stdout.write('{"type":"system","subtype":"init","content":"ready"}\n');
+      await pending;
+      const [, args, options] = spawnMock.mock.calls.at(-1)! as [string, string[], { env: NodeJS.ProcessEnv }];
+      expect(args[args.indexOf('--model') + 1]).toBe(ccModel);
+      expect(options.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe('400000');
+      expect(JSON.parse(args[args.lastIndexOf('--settings') + 1]).env).toMatchObject({ CLAUDE_CODE_AUTO_COMPACT_WINDOW: '400000' });
+    }
   });
 
   it.each(['print', 'interactive'] as const)('keeps CC\'s default prompt and git instructions unless the Agent opts out, %s CC', async (mode) => {
@@ -115,8 +183,16 @@ describe('CC spawn registers the session WI MCP', () => {
     expect(args).not.toContain('--exclude-dynamic-system-prompt-sections');
     const prompt = args[args.indexOf('--system-prompt') + 1];
     expect(prompt.startsWith(CC_BASE_PROMPT)).toBe(true);
+    // Compaction here means only: work on after it. When and how to hand over live once, in pulse_work_item.
+    expect(CC_BASE_PROMPT).toContain('压缩后接着做，不因上下文变长提前收尾。');
+    expect(CC_BASE_PROMPT).not.toContain('换会话');
+    expect(CC_BASE_PROMPT).not.toContain('request_rollover');
+    expect(CC_BASE_PROMPT).not.toContain('满 3 次'); // the threshold is configurable (context-rollover-hint.ts)
+    expect(CC_BASE_PROMPT).not.toContain('中途交接');
+    expect(CC_BASE_PROMPT).not.toContain('并行'); // parallel tool calls come with every request that carries tools
     expect(prompt).toContain('## File Delivery');
-    expect(prompt).toContain('user\'s auto-memory');
+    // Auto memory is off for every Agent, so the base prompt does not teach how to write it.
+    expect(prompt).not.toContain('auto-memory');
     expect(JSON.parse(args[args.lastIndexOf('--settings') + 1]).skillOverrides.dataviz).toBe('off');
   });
 
@@ -235,6 +311,23 @@ describe('CC spawn registers the session WI MCP', () => {
     expect(args).toContain('--resume');
     expect(promptMode(args)).toEqual(DEFAULT);
     expect(ccPromptWarnings(warn)).toEqual([]);
+  });
+
+  const compactMcp: CcSessionWiMcp = { ...sessionWiMcp, compactServer: { ...sessionWiMcp.server,
+    args: [...sessionWiMcp.server.args, '--request-compact'] } };
+
+  it('a print CC conversation offers request_compact through the switched server', async () => {
+    const args = await spawnArgs('print', compactMcp);
+    const config = JSON.parse(args[args.indexOf('--mcp-config') + 1]);
+    expect(config.mcpServers[CC_SESSION_WI_SERVER]).toEqual(compactMcp.compactServer);
+    expect(args[args.indexOf('--allowed-tools') + 1].split(',')).toEqual(expect.arrayContaining([CC_SESSION_WI_TOOL, CC_COMPACT_TOOL]));
+  });
+
+  it('an interactive CC conversation gets neither request_compact nor the switch', async () => {
+    const args = await spawnArgs('interactive', compactMcp);
+    const config = JSON.parse(args[args.indexOf('--mcp-config') + 1]);
+    expect(config.mcpServers[CC_SESSION_WI_SERVER]).toEqual(sessionWiMcp.server);
+    expect(args[args.indexOf('--allowed-tools') + 1].split(',')).not.toContain(CC_COMPACT_TOOL);
   });
 
   it('leaves spawn unchanged when the MCP is unavailable', async () => {

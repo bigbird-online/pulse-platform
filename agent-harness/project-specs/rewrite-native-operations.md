@@ -35,6 +35,39 @@ materializing views or constructing effect adapters. Each advancement obeys the
 installed batch budget. An observed native verifier session proves dispatch,
 never ACK, verdict or human approval.
 
+`resume --wi WI --request-id RID` is a narrower Host transport repair for an
+exact committed `request_rollover` whose process stopped after the core commit
+but before its private Relay notice was written. It does not drain effects,
+change the frontier, repeat the business decision, or allocate a successor.
+Only the same attested live Relay producer/source and tenant may restore that
+original WI/request notice; another caller receives `original_source_required`,
+not a claim that the original request is retired. Relay still rechecks the
+original request and readiness before handing over. Exact request `inspect`
+stays read-only and points its original source to this repair. A confirmed
+durable notice permits the CC/Pi bridge to resolve the unique original request
+custody identity in that same source; failed, absent, rejected or ambiguous
+readbacks leave custody unresolved. There is no startup ledger scan or second
+business ledger. A successful post or idempotent confirmation exposes the
+original rollover's instruction to end this turn, record nothing more, and
+wait for the Host. `posted` confirms only notice persistence, not an accepted
+handover or resumed business authority. After the original source loses its
+current grant, a missing notice is refused; an already matching notice may
+still be confirmed idempotently without changing the WI.
+
+A notice failure preserves the original committed result and reports the Host
+post as `unknown`. Only identified transient I/O errors are retryable and point
+to exact `resume` with the same WI/request. Missing source context, conflicting
+or unsafe notice evidence, malformed data, permissions and unclassified errors
+are non-retryable: the next action asks for Host repair while preserving the
+original WI/request, without repeating execute or suggesting a resume loop.
+An execute may omit its WI when the core resolves one current binding. The
+bridge accepts a posted notice for custody resolution only when its WI agrees
+with that authoritative response's resolved WI and every known explicit or
+original-request binding, and its request ID agrees with the original request.
+The notice alone cannot supply a missing WI. Missing or conflicting bindings
+retain custody; exact resume still requires its original explicit WI/request
+and can resolve only the unique custody identity of the same source.
+
 After each committed revision, once the journal transaction and ledger connection
 have closed, the kernel renders the WI project page `<views_root>/<wi>.html` with
 its sidecar `<wi>.state.json` (production: `~/.local/share/pulse/tools/scl-core/views`).
@@ -93,6 +126,15 @@ reads no policy, ledger or WI. The top-level field sets in
 every example envelope. An `invalid_input` or `source_invalid` refusal of an
 execute carries `error.input_guide` (`intent`, the one-line input shape and where
 to read the full guide); the tool brief keeps only one line pointing at it.
+The `create_draft` guide covers both draft profiles: without `profile` a
+standard draft; with `profile: "exploratory"` plus `operating_area` and
+`work_class` an exploratory draft whose acceptance may be empty, with its own
+`exploratory_example` envelope. The `start_work` guide states that an
+exploratory draft starts only with the human approval every human-confirmed
+decision takes: top-level `human_input_ref` is the human's latest message in
+this conversation, bound to `start_work`, the WI and the input; an external
+entry passes its platform confirmation of that command
+(`agent-harness/project-specs/harness-exploratory-wi-design.md`).
 
 Native CC, Codex and Pi readers tolerate complete lines containing only JSON
 whitespace (space, tab, CR or LF). Such separators carry no input or authority.
@@ -154,7 +196,8 @@ the first failing condition: the WI is not active, the parent of a child is not
 active, a frozen candidate blocks work, the resources lie outside the WI's
 resources, a workspace on them is unsettled, a grant delegated them, another
 session of the same Agent holds the WI (the human sends `/wi continue WI` in this
-session), or another Agent holds it. `retry_effect` on an effect that is not
+session, or the Agent executes `continue_here {reason}` with the human's message from
+this conversation as `human_input_ref`), or another Agent holds it. `retry_effect` on an effect that is not
 `observed_absence` says what to do for its status: an unknown or started effect is
 read back by resume; a failed verifier dispatch continues through the holder's
 resume; a failed merge needs a new round.
@@ -173,6 +216,24 @@ closed. The affiliation observation reports the work class in force (the
 recorded one, else the source field's). A revision writes no event only when
 the admitted type, ref and work class all stay the same; `revised_from` keeps
 the replaced work class, including one derived from source. Readers older than this event return journal_reader_upgrade_required.
+
+A record_affiliation or revise_affiliation whose type, ref and work_class are not
+registered together is refused with `invalid_input`; the reason repeats the
+submitted combination and lists every choice the current platform policy
+registers: the current_result refs (no work_class), the operating_area refs with
+their work classes, and the default portfolio when one is configured; the list
+follows the published policy. When the policy has the wrong shape (a root that
+is not a mapping, field `policy`, a file holding only an explicit null included; a list field that is not a list of strings; or
+a `default_portfolio_ref` present but not a string, an explicit null included;
+omitting it is allowed), both intents are refused with `policy_invalid`, reason
+`The platform policy field <field> is malformed: …`, before any choice is read.
+Reading the WI's affiliation applies the same check: it reports `unavailable`
+with detail code `policy_invalid`, so the read added to the refusal never fails.
+The production ledger keeps whether the policy file exists apart from its
+content: only a missing file is `policy_unavailable`.
+Tests: `agent-harness/tests_rewrite/test_affiliation_revision.py`
+(`test_an_unregistered_choice_is_refused_with_every_registered_choice`,
+`test_a_malformed_choice_list_is_refused_naming_the_field`).
 
 An original draft with no resource scope can supply resources with its first
 adopt_plan; that scope and the plan share the same real confirmation. Then
@@ -248,9 +309,10 @@ provenance. Claim is required before work, and successful process exit alone
 does not finish the task. Last required task freezes the candidate and records
 an independent verifier assignment and dispatch intention in the same commit.
 
-The installed adapter captures exact candidate inputs and launches the existing
-Pi/OpenAI gpt-6.1-sol with a separate native session. It consumes existing auth
-in place. Inspect/resume later to observe its ACK and actual four-way verdict.
+The installed adapter captures exact candidate inputs and launches Pi with the
+model selected by the installed verification_compute (absent default: see
+"Independent verifier computation") in a separate native session. It consumes
+existing auth in place. Inspect/resume later to observe its ACK and actual four-way verdict.
 Do not launch another verifier manually or claim accepted from dispatch success.
 
 Human `record_review` input is `candidate_id`, `decision` (`approve` or
@@ -383,8 +445,11 @@ Host 策略的可选段 `pull_request_gate` 启用该关卡，例如：
   结果为 `Command exited with code 0.`，该步不是 ERROR、不带 `error`，且输出第一行就是 git 自己的摘要
   `[<分支> <sha>] <标题>`（或 `[<分支> (root-commit) <sha>] <标题>`，记为 `agy_commit`）。HEAD 日志核对再要求该工作区在窗口内
   恰有一条提交类移动，移到头提交，且由该 sha 指名；窗口内有第二条提交（同工作区的其他调用或会话），作者不明。两个会话
-  的窗口都含同一移动时，全 PR 作者搜索报告两者，内核判为作者不明（`ambiguous_commit_authors`）。其他形状一律不认领。
-  调用只属于自己的模型步，不延续到下一步。一步有多个命令、结果缺 `Completed At`、被截断或认不出是命令结果、失败、非零
+  的窗口都含同一移动时，全 PR 作者搜索报告两者，内核判为作者不明（`ambiguous_commit_authors`）。输出超过约 10 KB（如不带
+  `-q` 的 `git commit` 列出大量文件）时，agy 把结果截成自己的提示（`The tool's output was truncated due to being too
+  long. ... Here is a preview with the middle of the output truncated:`）加预览；预览重复同一 `Completed At` 并保留结果开头，
+  去掉提示后按上述规则读，只丢尾部不影响认领，HEAD 日志核对照旧。其他形状一律不认领。
+  调用只属于自己的模型步，不延续到下一步。一步有多个命令、结果缺 `Completed At`、截断后没有 agy 自己的预览或预览时间对不上、认不出是命令结果、失败、非零
   退出、没有结果，或首行不是指名该提交的摘要行，都不认领；记录里步序号重复或倒退时，整份记录不认领任何提交：作者不明，
   转人类。agy 会话的提交要自动派审，须按上述形状单独一步执行；否则走人工确认。
   agy 记录没有工作目录，也没有 `declare_session_wi`：工作区只认上述 `cd <字面绝对路径>`，声明为空。
@@ -498,7 +563,11 @@ Host 策略的可选段 `pull_request_gate` 启用该关卡，例如：
 - 审核资格证据、档位解析与 GitHub 读数只写入首次提交的事件，不进入请求语义：同一请求重试返回
   原结果，即使原生记录此后增长。
 - 一个 PR 最多三轮审核（通过但合并失败的轮次也计数）。之后登记的新头不再派审，状态为
-  human_confirmation_required；第三轮未通过同样如此。此时只能由持有者 Agent 带本会话人类输入执行
+  human_confirmation_required；第三轮未通过同样如此（第二轮起评分低于 60 的，该 PR 即关闭：状态为
+  changes_requested，`next_action` 给 `withdraw_pull_request`，关闭 PR 并撤回登记；此后按仓库与 PR
+  编号，撤回后、换任何 WI 都拒绝新头登记，该 PR 的审核接收、评分、合并确认与合并、派审效果的新尝试均以
+  `domain_conflict` 拒绝；旧内核在其后已登记的头同样走关闭，已开始的外部效果照常读回）。此时由持有者 Agent 带本会话人类输入执行（三轮后修好的头
+  可凭长期合并授权确认，见下条）
   `confirm_pull_request_merge {candidate_id, reason, override_checks?}`（`human_input_ref`），绑定最新
   一轮的头提交。最新一轮的检查阻塞合并时（`checks_failed`，或因检查缺失而重试预算耗尽）也可如此
   确认，未开始的旧合并请求随之取消。`override_checks` 默认 false：不带它的确认仍要求检查全绿；
@@ -598,12 +667,16 @@ Host 策略的可选段 `pull_request_gate` 启用该关卡，例如：
   `<publication_root 或 delivery_root>/pull-request-merges/` 持久写入该尝试的发送标记。已合并的 PR 只有
   在被读回的那次尝试有发送标记、头等于被审提交且合并提交在 main 上（compare 为 identical 或
   ahead）时才算内核合并成功；否则（登记后被人工合并、尝试在发送前崩溃）为终态失败
-  `merged_outside_kernel`。失败的合并效果不再进入读回或重发。头已变化、PR 已关闭或基线
+  `merged_outside_kernel`。失败的合并效果不再进入读回或重发。该失败的观察同时记证据：`base`（PR 的基线）、`target_base`（该轮目标基线）、
+  `merge_commit`，以及与成功路径同法的 compare 结果 `merge_commit_on_base`（true、false）。compare 响应缺 status 或 status 不在 identical、ahead、behind、diverged 内，同样记 null。读回头不等于被审头或 `base` 不等于 `target_base` 时，不论 compare 能否读到，直接记失败；仅当头与目标基线均匹配、merge_commit 为字符串而 compare 读不到（或证据为 null）时，读回为 unknown（reason 为 `merged_outside_kernel_evidence_unavailable`，只读回、不重发合并请求，PR 状态为 merge_pending，不带下一步），恢复后再记最终结果；merge_commit 不是字符串时证据为 null 的失败照常记录。
+  只有读回头等于被审头、`base` 与 `target_base` 均为 main、`merge_commit` 为字符串且 `merge_commit_on_base` 为 true 时，
+  PR 状态才为终态 `merged_outside_kernel`（内容已进 main，内核未执行合并）：不产生 next_action，不算待办，不在 Stats 在途管线，
+  作者的收件箱只告知该结果，不带下一步；改投他支、合并提交不在 main、证据缺失（旧观察或 merge_commit 非字符串）、读回头不同或其他失败原因仍为 merge_failed 并要求改后重登。头已变化、PR 已关闭或基线
   不是 main 为失败，作者须登记新一轮；GitHub 拒绝合并为 absence，可按原效果预算重试；读不到
   GitHub 为 unknown，只读回不重发。读回的头、合并提交、合并时间、合并者与发送前读到的检查写入 WI。
 - 只有策略含 `pull_request_gate` 时，生产者工作进程与账户效果服务才持有该效果类型。
 - 观察视图 `pull_requests` 列出每个 PR 的状态（awaiting_review、changes_requested、
-  human_confirmation_required、merge_pending、checks_failed、merged、merge_failed、cancelled）、已审
+  human_confirmation_required、merge_pending、checks_failed、merged、merged_outside_kernel、merge_failed、cancelled）、已审
   轮数、各轮作者模型、评分与理由、审核者 Agent 和观测到的模型与强度、最近一次合并尝试读到的检查
   （`rounds[].checks`：state 与通过、跳过、等待、失败的检查名，每组最多 50 个，超出的个数记在
   `omitted`；无需检查时 state 为 `not_required` 并带 `basis`）；会话标识不公开。`merge_blocked`
@@ -624,6 +697,30 @@ Host 策略的可选段 `pull_request_gate` 启用该关卡，例如：
   本安装上只有一个 gate 运行（文件锁，忙则跳过）。每次运行最多启动一个审核，一个审核会话只审一个
   WI。开始尝试使用本次运行独有的请求标识（租约）：并发或重放的运行拿不到同一次尝试。批次
   （JSON `pulse.pr_review_dispatch/v1`，退出 0）含 `attempt_id` 与 `commands`：`declare`（声明参数）、`receive` 与 `review`（可直接执行的 `harness-native execute --input - <<'JSON'` 命令，信封内含 work_item_id；execute 不收内联 JSON，也不收 `--wi`）；Relay 以批次加任务提示启动审核会话。
+  批次还带审核轮次与打分标准，使分数与 85 分合并线一致：`review_round`（本轮是第几轮审核，沿用到同一头
+  的重登审核不算一轮）；`review_rubric`（优先于任务提示里「按正确性与风险打分」）定义 P1 为正确性错误、
+  数据丢失或损坏、安全问题、与仓库规则或规范冲突，P2 为不影响正确性的次要问题（列为后续待办），P3 为风格
+  与建议；分数只由条数决定：没有 P1 时从 100 起每条 P2 扣 3 分、合计最多扣 15 分，P3 不扣分，所以只有 P2
+  仍 ≥85；有 P1 时一条记 75 分、每多一条再减 10 分，所以有 P1 一定 <85；未验证的测试写进 reason、不扣分。
+  `review_scope` 在第 1 轮为审 PR 相对 main 的全部改动；第 2、3 轮批次另带 `previous_reviews`（此前每轮的
+  轮次、头、分数、是否通过与意见原文）、`previous_head_sha`（上一次审核的头）与 `changed_since_previous`
+  （PR 自身在上轮之后的改动，不含作者变基或合入带进来的 main 提交：以 `$M` 为 main 当前提交，`replay` 把上轮
+  相对其分叉点的改动重放到本轮分叉点（`git merge-tree --write-tree --merge-base`）并保留退出码，0 无冲突、
+  1 有冲突并列出冲突路径；`diff` 以重放结果与本轮头比较；有冲突时 `conflicts` 给出每条冲突路径从本轮分叉点
+  到本轮头的完整变更（含合并提交里解决冲突写入的内容；路径取自 `merge-tree -z` 的原始字节、以 NUL 分隔，作字面路径交给 `git diff`，非 ASCII 与含空格的路径不被转义漏掉；重放或读路径失败时先输出提示再给本轮全部改动），审核者审这些路径在本轮头的当前内容；`range_diff`
+  逐个提交比较两轮改动、跳过合并提交，只作参考；`files` 列本轮 PR 改动的文件；两轮头的直接差异不用；重放
+  失败或上轮头取不到时审本轮全部改动并在意见里写明），`review_scope`
+  只审上轮提出的 P1、P2 是否修好（没修好的照原级别计分）与 PR 自身的新改动，这些命令只在审核副本 `$D/r`
+  里运行；上轮之后没改过的代码里新查出的问题列为后续待办、不扣分，只有其中的数据丢失或安全问题仍按
+  P1 计分；只来自 main 的改动不审。85 分及以上为审核通过，合并仍等头提交上的全部检查通过。沙箱跑测试的做法不变。
+  两种轮次的 `review_scope` 都说明：审核作业带 `GIT_NO_LAZY_FETCH=1`，共享检出里只读本地已有对象，缺对象直接报错，
+  到 `$D/r` 里 fetch 后再读。
+  `@anchor test test_the_first_round_carries_the_rubric_and_reviews_the_whole_change`
+  `@anchor test test_later_rounds_carry_earlier_reviews_and_the_range_since_the_last_head`
+  `@anchor test test_an_unreviewed_superseded_head_is_not_a_round`
+  `@anchor test test_a_head_rebased_onto_a_newer_main_shows_only_the_pr_change`
+  `@anchor test test_a_conflict_resolved_in_a_merge_commit_is_shown_on_its_path`
+  `@anchor test test_conflicted_paths_are_read_raw_whatever_their_names`
   会话先以 `declare_session_wi` 只声明该 WI，再执行 `receive_pull_request_review {candidate_id,
   attempt_id}`（运行时接收回执：须为当前尝试、同一 Agent 的非作者会话、要求的运行时、只声明了本 WI，
   成本在审核开始前即绑定）。每次尝试只绑定第一个接收会话，其他会话的回执被拒；有回执的轮次只接受当前
@@ -656,13 +753,13 @@ Host 策略的可选段 `pull_request_gate` 启用该关卡，例如：
   所有 Agent 共用读取：审核会话以任务的 owner 身份运行，内核只接受作者所属 Agent 的会话，所以每个
   Agent 各有一对任务（`<agent>-pr-review-codex|cc`，owner 与 `--actor` 为该 Agent，workspace 为其工作区）；
   同一安装上的所有 gate 在 `views_root` 下共用锁 `.pr-review-dispatch.shared.lock`（至多等 60 秒，拿不到
-  则按上段单独读取）和两份记录。`.pr-review-dispatch.head.json` 存最近一次 `git ls-remote` 读到的生产头、
+  则输出 `PR_REVIEW_SKIP`、退出 3，不读账本也不派发，下次运行再试）和两份记录。`.pr-review-dispatch.head.json` 存最近一次 `git ls-remote` 读到的生产头、
   读取时刻与安装指纹，45 秒内（短于每分钟一次的节奏）其他 gate 直接复用，所以每分钟只读一次远端头，
   不随 Agent 数增加。`.pr-review-dispatch.index.json` 存某个头下所有 Agent 与运行时的未结审核请求
   （`actor/runtime` → WI 列表）：头变化后第一个 gate 拉取并回放一次账本写入索引，其余 gate 在同一头、
   指纹相同且索引不足 30 分钟时直接读索引；本 Agent 与运行时没有未结请求即输出 `PR_REVIEW_SKIP`，
   不拉取也不回放；有则用索引中的 WI 完整检查并派发。缓存的头不超过 45 秒且在任何检查之前读取，记录与
-  索引描述的都是该头或更晚的状态：账本写入最多把开始推迟 45 秒，不会被漏掉。身份规则不变：gate 只派发
+  索引描述的都是该头或更晚的状态：账本写入最多把开始推迟 45 秒，不会被漏掉。头查询失败时，完整发现也在共享锁内进行，释放锁后只派发已发现的 WI。身份规则不变：gate 只派发
   `--actor` 自己的请求，回执与评分仍要求作者所属 Agent 的非作者会话与另一模型家族。
 
   每个 Agent 每个运行时一个 Relay 任务，例如：
@@ -675,7 +772,7 @@ Host 策略的可选段 `pull_request_gate` 启用该关卡，例如：
               "args": ["pr-review-dispatch", "--actor", "pulse", "--runtime", "codex",
                        "--default-minutes", "7,22,37,52"],
               "timeout": 150, "skipExitCode": 3, "skipOutput": "PR_REVIEW_SKIP"},
-     "prompt": "你是 Pulse 的异构审核者。上方批次只有一项。先用 declare_session_wi 声明其 work_item_id（只声明这一个），再用 harness-native execute 提交 receive_pull_request_review {candidate_id, attempt_id}；先读 PR（repository、number）在 head_sha 的差异，定下要跑哪些测试、它们读写什么，再准备副本：D=$(realpath \"$(mktemp -d)\")（沙箱规则按真实路径匹配）；本地检出（工作区所在仓即是它时用工作区的仓，否则用 /Users/owner/Coevolution 下该仓）里 git cat-file -e <head_sha>^{commit} 成功就以它为 R，只读导出，不在共享检出 fetch；不成功就 git init -q \"$D/r\"，在其中 git fetch <该仓 GitHub 地址> pull/<number>/head，确认 git rev-parse FETCH_HEAD 等于 head_sha，以 $D/r 为 R；mkdir \"$D/t\" \"$D/.home\" \"$D/tmp\"，硬排除 X 为 ':(exclude).harness' ':(exclude,glob)**/.env*' ':(exclude,glob)**/secrets.yaml*' ':(exclude,glob)**/*.key' ':(exclude,glob)**/*.pem'，再按本会话文件访问规则加上该仓不得读取的目录；git -C R archive <head_sha> -- . X ':(exclude,glob)**/*credential*' ':(exclude,glob)**/*token*' | tar -x -C \"$D/t\"，导出其余完整树（含同 head 的 Scripts/、.github/、config/ 等测试依赖）；再补回名字含 credential、token 的源代码与文档：用 git -C R ls-tree -r -z --name-only <head_sha> 按 NUL 分隔读出路径，取路径含 credential 或 token（不分大小写）且以 .py .ts .tsx .js .mjs .cjs .md .swift .sh 结尾的，每条写成 ':(literal)<路径>'；清单为空就跳过这一步（只有排除项时 Git 会对整棵树导出），不空才 git -C R archive <head_sha> -- <这些字面路径> X | tar -x -C \"$D/t\"，补回同样受 X 约束，其余同名文件仍不导出；不从别的提交或生产目录补文件；被排除的文件是测试依赖时，相关测试记为未验证。把 (version 1)(allow default)(deny file-read* (subpath \"/Users\") (subpath \"/Volumes\") (subpath \"/private/tmp\") (subpath \"/private/var/folders\"))(allow file-read-metadata)(deny file-write*)(allow file-read* (subpath \"$D\") (subpath \"/Users/owner/.local/share/coevolution/python-env\") (subpath \"/Users/owner/.local/share/uv/python\")<RELAY_READ>)(allow file-write* (subpath \"$D\") (literal \"/dev/null\") (literal \"/dev/tty\") (regex #\"^/dev/fd/\"))(deny network*) 写入 \"$D/p.sb\"（$D 换成实际路径，<RELAY_READ> 平时为空；允许读路径元数据，严格路径解析要逐级 stat 上级目录）。要跑 Relay 测试时，在沙箱外为副本单独装依赖：N=$(dirname \"$(realpath \"$(command -v node)\")\")；mkdir \"$D/npm-cache\"，cp -R ~/.npm/_cacache \"$D/npm-cache/_cacache\"；在 \"$D/t/Relay\" 里 env -i PATH=$N:/usr/bin:/bin HOME=\"$D/.home\" npm ci --offline --ignore-scripts --no-audit --no-fund --cache \"$D/npm-cache\"，按候选 head 的 package-lock.json 逐包校验完整性、不联网、不跑安装脚本，不读不写共享安装；失败（缓存缺包、完整性不符）则 Relay 测试记为未验证；依赖安装脚本或原生构建的测试也记为未验证。<RELAY_READ> 换成 (subpath \"$(dirname \"$N\")\")，只放行这一个 Node 版本；不跑 Relay 测试时 <RELAY_READ> 为空、N 为空。在 $D/t 里用 env -i PATH=${N:+$N:}/Users/owner/.local/share/coevolution/python-env/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin HOME=\"$D/.home\" TMPDIR=\"$D/tmp\" sandbox-exec -f \"$D/p.sb\" <测试命令> 跑候选测试：不继承生产环境变量，文件只能写 $D，读不到 $D、Python 运行时（跑 Relay 测试时另加该 Node 版本）以外的用户目录、外置盘和其他临时目录，也不能联网；用完 rm -rf \"$D\"。然后按正确性与风险打 0–100 分，提交 record_pull_request_review {candidate_id, score, reason}；缺依赖、被沙箱挡住或跑到时限没跑完的测试在 reason 里写明未验证，不记为通过。不修改 PR。"},
+     "prompt": "你是 Pulse 的异构审核者。上方批次只有一项。先用 declare_session_wi 声明其 work_item_id（只声明这一个），再用 harness-native execute 提交 receive_pull_request_review {candidate_id, attempt_id}；先读 PR（repository、number）在 head_sha 的差异，定下要跑哪些测试、它们读写什么，再准备副本：D=$(realpath \"$(mktemp -d)\")（沙箱规则按真实路径匹配）；本地检出（工作区所在仓即是它时用工作区的仓，否则用 /Users/owner/Coevolution 下该仓）里 git cat-file -e <head_sha>^{commit} 成功就以它为 R，只读导出，不在共享检出 fetch；不成功就 git init -q \"$D/r\"，在其中 git fetch <该仓 GitHub 地址> pull/<number>/head，确认 git rev-parse FETCH_HEAD 等于 head_sha，以 $D/r 为 R；mkdir \"$D/t\" \"$D/.home\" \"$D/tmp\"，硬排除 X 为 ':(exclude).harness' ':(exclude,glob)**/.env*' ':(exclude,glob)**/secrets.yaml*' ':(exclude,glob)**/*.key' ':(exclude,glob)**/*.pem'，再按本会话文件访问规则加上该仓不得读取的目录；git -C R archive <head_sha> -- . X ':(exclude,glob)**/*credential*' ':(exclude,glob)**/*token*' | tar -x -C \"$D/t\"，导出其余完整树（含同 head 的 Scripts/、.github/、config/ 等测试依赖）；再补回名字含 credential、token 的源代码与文档：用 git -C R ls-tree -r -z --name-only <head_sha> 按 NUL 分隔读出路径，取路径含 credential 或 token（不分大小写）且以 .py .ts .tsx .js .mjs .cjs .md .swift .sh 结尾的，每条写成 ':(literal)<路径>'；清单为空就跳过这一步（只有排除项时 Git 会对整棵树导出），不空才 git -C R archive <head_sha> -- <这些字面路径> X | tar -x -C \"$D/t\"，补回同样受 X 约束，其余同名文件仍不导出；不从别的提交或生产目录补文件；被排除的文件是测试依赖时，相关测试记为未验证。把 (version 1)(allow default)(deny file-read* (subpath \"/Users\") (subpath \"/Volumes\") (subpath \"/private/tmp\") (subpath \"/private/var/folders\"))(allow file-read-metadata)(deny file-write*)(allow file-read* (subpath \"$D\") (subpath \"/Users/owner/.local/share/coevolution/python-env\") (subpath \"/Users/owner/.local/share/uv/python\")<RELAY_READ>)(allow file-write* (subpath \"$D\") (literal \"/dev/null\") (literal \"/dev/tty\") (regex #\"^/dev/fd/\"))(deny network*) 写入 \"$D/p.sb\"（$D 换成实际路径，<RELAY_READ> 平时为空；允许读路径元数据，严格路径解析要逐级 stat 上级目录）。要跑 Relay 测试时，在沙箱外为副本单独装依赖：N=$(dirname \"$(realpath \"$(command -v node)\")\")；mkdir \"$D/npm-cache\"，cp -R ~/.npm/_cacache \"$D/npm-cache/_cacache\"；在 \"$D/t/Relay\" 里 env -i PATH=$N:/usr/bin:/bin HOME=\"$D/.home\" npm ci --offline --ignore-scripts --no-audit --no-fund --cache \"$D/npm-cache\"，按候选 head 的 package-lock.json 逐包校验完整性、不联网、不跑安装脚本，不读不写共享安装；失败（缓存缺包、完整性不符）则 Relay 测试记为未验证；依赖安装脚本或原生构建的测试也记为未验证。<RELAY_READ> 换成 (subpath \"$(dirname \"$N\")\")，只放行这一个 Node 版本；不跑 Relay 测试时 <RELAY_READ> 为空、N 为空。在 $D/t 里用 env -i PATH=${N:+$N:}/Users/owner/.local/share/coevolution/python-env/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin HOME=\"$D/.home\" TMPDIR=\"$D/tmp\" sandbox-exec -f \"$D/p.sb\" <测试命令> 跑候选测试：不继承生产环境变量，文件只能写 $D，读不到 $D、Python 运行时（跑 Relay 测试时另加该 Node 版本）以外的用户目录、外置盘和其他临时目录，也不能联网；用完 rm -rf \"$D\"。然后按批次的 review_rubric 与 review_scope 打 0–100 分，提交 record_pull_request_review {candidate_id, score, reason}；缺依赖、被沙箱挡住或跑到时限没跑完的测试在 reason 里写明未验证，不记为通过。不修改 PR。"},
    "delivery": {"mode": "none"}}
   ```
 
@@ -748,8 +845,28 @@ For such a non-holder caller, `inspect`/`resume` return `next_action`
 carries `main_only: true` and `agent_action` "主身合同：在与人类的会话中处理", and
 takes precedence over settling answered contracts. A session entered by a Relay
 scheduler run (`entry: scheduler`) cannot answer a main-only contract
-(`authority_denied`). Notice routes reach only the local Relay's human channels, so a
+(`authority_denied`). Such a run holds no WI. On a draft, which nobody holds,
+every session of the owner Agent, scheduler runs included, keeps the owner's
+rights to offer, withdraw and reassign. On an active WI a non-holder offers
+nothing, with one exception: on a WI its Agent owns and one of its Agent's
+sessions holds, a scheduler run may offer one `request` with `main_only: true`
+whose only recipient is its own Agent (`{"actor"}`), `target_work_item_id` this
+WI and resources within it. The contract records `escalation: true`. Only the
+session holding the WI answers it, every decision alike (after a rollover, its
+successor); another session of the Agent is `authority_denied`, and
+`awaiting_response` and `next_action` list it for the holding session alone,
+while the Agent's `collaboration-inbox` lists it and routes it to the holder
+through its target WI. The holder is not the requesting side and settles it as
+holder; its options leave out `resend` (it answered itself): returned offers
+`reassign` (another Agent), `withdraw`, `adopt_partial`; rejected `reassign`,
+`withdraw`; completed `adopt`. Every other offer from a non-holder of an active
+WI stays `authority_denied` ("Current responsible owner/holder is required"; for
+the owner's scheduler run the reason also states this exception). Notice routes reach only the local Relay's human channels, so a
 recipient Agent discovers contracts by these reads.
+`@anchor test test_scheduler_run_escalates_to_its_own_main_session`
+`@anchor test test_only_the_session_holding_the_wi_answers_an_escalation`
+`@anchor test test_a_returned_escalation_settles_without_resend`
+`@anchor test test_on_a_draft_a_scheduler_run_keeps_the_owner_rights_and_escalates_nothing`
 
 `respond_collaboration` takes the returned `contract_id`, `decision`
 (`accept`, `reject`, `return`, `complete`) and `reason`. Completion also captures
@@ -847,6 +964,64 @@ A fresh command does not redirect an original physical binding. When the Host
 moves a repository's managed root, earlier resources of the same repository keep
 their original path and can still be revised, replaced and retired.
 
+### Sparse paths in any spelling
+
+A sparse path is any UTF-8 literal relative path, kept exactly as given: Chinese
+and other non-ASCII names, inner and trailing spaces included, and no Unicode
+normalization (Git matches sparse patterns byte for byte). Refused with
+`invalid_input` and the reason `Sparse paths must be literal relative paths:
+<path> <problem>`: empty, `.` or `..` segments, a leading `/`, duplicates, text
+that is not valid UTF-8, control characters (including line and paragraph
+separators) and the pattern characters `*`, `?`, `[`, `]` and `\`.
+
+The Git adapter writes each path as the non-cone pattern `/<path>`, escaping
+every trailing space as `\ `, because Git drops unescaped trailing spaces.
+`git sparse-checkout list` echoes the pattern file as written, so readback
+compares its lines byte for byte with the patterns written for the recorded
+paths: a rule with the same text but other meaning (unanchored `a`, which also
+selects `nested/a`, or a trailing space left unescaped) is not the recorded
+scope. Every Git call of the adapter passes `-c core.precomposeUnicode=false`,
+so file names are read as stored, also on macOS, where Git defaults it to true
+and would read a decomposed (NFD) name from disk as composed, reporting a
+checked-out file as untracked; the shared source repository's configuration is
+not changed.
+
+Before any Git change, allocation (against `base_commit` in the bound
+repository, before its resource marker or worktree) and revision (against the
+workspace `HEAD`, before its action marker) check the spelling of each path
+against `git ls-tree -r -t -z --name-only` of that tree, prefix by prefix, on
+raw bytes. A prefix present byte for byte is used as written. A prefix absent as
+written but equal after NFC normalization to tree names fails the effect
+(`observed_failure`, reason `sparse_path_spelling`) with `paths` and a
+`message` such as `sparse path "文档/résumé.md" is spelled
+"文档/re\u0301sume\u0301.md" in the repository` (combining marks escaped); with
+several such names the message says `is ambiguous in the repository` and lists
+them all. A prefix the tree does not hold at all is allowed as before, with the
+rest of its path.
+
+A workspace failure whose details carry `git_unchanged: true` (a misspelled
+sparse path, or a `base_commit` that is not a commit) is withdrawn in the same
+settlement that records it: `WorkspaceRequestWithdrawn` removes a failed
+allocation (freeing a replaced predecessor) and restores the previous record of a
+failed revision, so the scope is free and the corrected request can be made at
+once. Before reporting such a failure the adapter writes the effect's
+withdrawal marker, with the failure details, under the root's writer lock. Any
+later run of the same effect (a readback after a crash that lost the
+observation, or an earlier attempt resuming) reads the marker under the same
+lock, checks that it names this effect and an unchanged failure, and reports
+that failure again without acting, so the settlement still withdraws the
+request. A probe's marker (no failure) reports `absence`
+(`withdrawn_intention_fenced`); a marker naming another effect, unreadable, or
+holding any other failure leaves the outcome unknown. The fenced probe of an
+obsolete intention applies the same check under the same lock: only a verified
+marker reports `absence` (and so cancels the intention). A late
+`git_unchanged: true` failure of a workspace allocation or revision that is
+already cancelled agrees with that cancellation: it is kept as evidence without
+`late_result_after_cancel`; every other late result after a cancel still marks
+it.
+Tests: `agent-harness/tests_rewrite/test_sparse_unicode_paths.py` (its fixture
+repository keeps `core.precomposeUnicode=true`).
+
 After business completion or explicit termination, first read the exact managed
 inventory. A real human/controller may approve `retire_resources` with
 `resource_ids` and `reason`. On an active WI its current holder may retire its
@@ -894,8 +1069,13 @@ request covers every ready, unretired resource. An effect is unsettled while it
 may still act: requested, started, unknown, or proven absent (absence may begin a
 new round). Success, cancellation and a read-back failure are settled; a failure
 acts again only on its owner's `retry_effect`, so it does not hold a terminal WI's
-workspaces. The reclaim request ID names the pending resources and the effects
-that still wait, so a deferral is asked again once those settle, while an
+workspaces. An effect that never writes a workspace does not hold them either, in
+any status: a `verification_dispatch` writes only its own dispatch directory from
+the journal's fixed candidate bytes, and an unobserved one may stay unknown or
+absent for ever. Every other unsettled effect still holds them; the ended owner's
+`retire_resources` follows the same rule. The reclaim request ID names the
+pending resources and the effects that still wait (those that never write a
+workspace excluded), so a deferral is asked again once those settle, while an
 unchanged deferral or a refused retirement is not requested again. After the last workspace is gone the empty WI directory is removed. That command records obligations before touching Git.
 The adapter removes only the exact original owned, unlocked, clean worktree and
 its branch; it preserves unique commits, ignored files, original allocation
@@ -1004,6 +1184,63 @@ remain visible in `delivery_obligations` even when business_progress is complete
 resume advances them through the original external-effect protocol. Conflicting
 destination files remain untouched, and outstanding effects block physical
 retirement without rewriting the original business completion.
+
+## Deliveries drawn after verification
+
+A delivery node is formal delivery: it writes frozen bytes to a target and runs
+only after the candidate is verified and approved (`begin_effect` refuses
+earlier). The order stays verification, human approval, delivery, `complete`;
+verification is not deferred until a delivery has run, so a plan may draw
+`verification → delivery` or `verification → review → delivery`. What a
+criterion asks to see delivered is produced upstream of verification and frozen
+with the candidate; the verifier reads that artifact.
+
+Every standard candidate frozen from now on carries
+`post_approval_deliveries`: for a final candidate every delivery node not yet
+finished or skipped, for a gate candidate its delivery gate, each as
+`{node_id, required, outputs: [{name, artifact}]}` in graph order. Each output
+name the node declares is bound to the bytes upstream nodes produced under that
+name: references with the same SHA-256 (different object names or versions)
+count as one, and `artifact` is the first of them in the graph's topological
+order among the upstream nodes. `artifact` is
+null when no upstream node, or several with different bytes, produced it, and
+then any frozen artifact may serve. A node without declared outputs owes one
+output with `name` null. The verifier's `candidate.json` holds the list. When
+the list is not empty its instructions add: when a criterion asks for something
+to be delivered and the frozen artifact for it is listed there, judge the
+criterion on that artifact and do not fail it because the delivery has not run
+yet. Without listed deliveries the instructions keep their earlier bytes, so a
+verifier dispatch begun before the list (a candidate snapshot without the field,
+its journal naming those bytes) still continues after an upgrade, and a changed
+candidate, instruction or artifact input is still refused. Tests also cover
+`agent-harness/tests_rewrite/test_verifier_recovery.py`.
+
+For such a candidate, a `declare_delivery` row with a `node_id` must name a node
+in the list (`domain_conflict` otherwise), an
+output it owes (`invalid_input`) and, when the output is bound, a frozen
+artifact with the bound bytes (`source_invalid`: `Delivery <node> output <name>
+must deliver the artifact frozen for it in post_approval_deliveries`). Each node
+output takes one target: a second row for the same node and output, in the same
+request or a later one, is refused. Rows are checked in order, each in full
+before it counts against a later one, so a malformed later row is
+`invalid_input`. The target is any
+unique relative path, as before; the graph names none. `complete` (and the
+`awaiting_delivery` progress) additionally waits until every required listed
+output has a delivery of its node, output and bound bytes read back as
+`observed_success`; a `node_id:null` delivery of the same bytes does not count.
+A listed node the actual verification or review outcome skipped (a branch not
+taken, such as `verification → delivery[rejected]` after `accepted`) is not
+owed. A delivery already declared for such a node and never begun no longer
+counts for `complete` or the required-pending progress either. It is cancelled
+unsent (`EffectCancelled`, reason `delivery_branch_not_taken`) by whichever
+comes first: the delivery worker's `begin_effect`, or `complete` itself, in the
+same decision as `WorkCompleted`, so nothing stays unsettled for the worker or
+for workspace retirement after completion.
+Rows with `node_id:null` keep the existing rule (any frozen artifact, any unique
+target), including the completed owner's deliveries above. Candidates frozen
+before this list existed keep the previous rules (no list, nothing more to
+meet). Tests:
+`agent-harness/tests_rewrite/test_post_approval_delivery.py`.
 
 
 ## Native dispatch crash recovery
@@ -1338,10 +1575,44 @@ An audit policy also disables view publication; neither behavior alters facts.
 Optional verification_compute is a complete object with provider, model, thinking
 and tools. Review and install the exact policy change through policy-diff/install;
 business inputs cannot override it. The absent default remains openai-codex /
-gpt-6.1-sol / high with read,bash,edit,write. An explicit example is:
-{"provider":"openai-codex","model":"gpt-6.1-sol","thinking":"medium","tools":["read","bash"]}.
-This example is a proposal, not confirmation that the installed catalog has that
-exact model or that Muse adopted it. No tools are silently added. Without bash,
+gpt-6.2-sol / high with read,bash,edit,write.
+
+Production deployment resolves the value; the kernel pins no model for it.
+Native preparation decides it once per source revision and account, in this order:
+
+1. installed: the active program is this revision and no record of this
+   revision names another value (a rollback cohort, or a continued reader, of
+   what runs now). The installed value is carried unchanged, absent stays
+   absent, and nothing is resolved or probed.
+2. recorded: `<state>/native-core/<sha>/verifier-selection.json`
+   (`pulse_native_verifier_selection/v1`: source_revision, verification_compute,
+   verification_profile) exists. It is read back and never resolved again, so a
+   retry, a second cohort of the same attempt or a retry after a restored
+   activation compiles the policy, and the consumer admission bound to its
+   digest, that the first preparation produced.
+3. resolved: the first preparation runs the deployed Relay release's resolver
+   (`Relay/dist/compute-profile-cli.js resolve review --provider codex --json`,
+   the entry the PR review gate uses) with the account HOME, PATH=/usr/bin:/bin,
+   LANG and PULSE_RELAY_PATHS only, and takes the exact answer:
+   {"provider":"openai-codex","model":<model>,"thinking":<reasoning_effort>,"tools":["read","bash"]}.
+
+A recorded or resolved value is then probed before anything switches: the
+runner from this revision's bundle runs with the policy's Node, Pi SDK and agent
+configuration in a private temporary directory that has no instructions. It
+must resolve the exact model from the local catalog, build a session with the
+exact thinking level and tools, and write selection.json; it then stops before
+any prompt. A first preparation writes the record only after the probe passes.
+Each new revision therefore follows the current flagship of the Relay review
+profile (codex-sol-latest), and one revision installs one value. A resolver
+failure (including a Codex catalog older than the resolver accepts), another
+profile or provider, an incomplete answer, a value that fails the policy's
+verifier validation, a record of another revision, or a model or thinking level
+the Pi runtime does not construct fails preparation with the reason; no earlier
+model stands in. Repair the named catalog and prepare again, or deploy a newer
+revision when a recorded value is no longer available. The preparation result
+records verification_compute and verification_profile (origin, the resolution
+and the probe's runner, SDK and agent configuration). Dispatch only reads the
+installed exact value. No tools are silently added. Without bash,
 native identity/ACK/result submission cannot run and dispatch fails before launch.
 
 New assignments use the fixed, manifest-verified SDK runner and the same admitted
@@ -1353,6 +1624,114 @@ failure in runner-result.json, not a successful verification. No fuzzy CLI
 fallback runs. selection.json and the native custom session entry retain the
 original selection and runner/config hashes; spawn.json retains the child-owned
 kernel process stamp. Historical CLI dispatch evidence remains readable.
+
+The journal fixes what a verifier dispatch launches. The first begin_effect of a
+verification_dispatch carries an optional `launch` {config, instructions}: two
+artifacts captured with that request, the launch-config.json and
+instructions.txt bytes. launch-config.json holds the selection, runner SHA-256,
+runtime paths, effect, candidate, assignment and native Session ids,
+source_revision (the WI revision read when it was built), policy_sha256 and the
+SHA-256 of every input (candidate.json re-encoded from the effect's snapshot,
+instructions.txt, each artifact-N by its snapshot reference). The kernel admits
+it only for verification_dispatch, only with its bytes captured in the request
+and only when it names this effect's assignment. The first EffectAttemptStarted
+that carries one sets effect.launch; every later begin keeps it, so a policy or
+program installed later never changes what an assignment launches. A journal
+without `launch` replays unchanged; an installed reader that does not know the
+field ignores it.
+
+The dispatch directory is a cache of that manifest plus physical evidence.
+Before a launch, under one per-directory preparation lock and only while no
+native process of the directory can run, the dispatcher (and recovery) rewrites
+launch-config.json, candidate.json, instructions.txt, each artifact-N and the
+runner to the manifest's bytes, never following a link. The runner is not in the
+journal: when the directory's runner differs and the installed one has another
+SHA-256, the dispatch fails sealed_runner_unavailable with model_invoked false.
+launch.json, spawn.json, attempts/, session/ and runner-result.json are evidence
+and are never rewritten. launch.json requests the launch and precedes every
+process start. The dispatcher hands the wrapper the manifest's SHA-256
+(HARNESS_REWRITE_MANIFEST). Immediately before it writes spawn.json and execs,
+the wrapper reads launch-config.json, the attempt's configuration, launch.json
+and every input once, checks those bytes against h and the input digests and
+decides only from them; a mismatch leaves no spawn.json and no process.
+
+When the configuration names the installed runner, Node never runs the
+directory's runner file: the wrapper writes the runner bytes of its own
+installed release to a private unlinked file and execs Node with that file as
+standard input (`node --input-type=module`); a probe runs its runner the same
+way. The executed code is therefore the admitted runner even if the
+directory's copy changes after the check. An earlier reviewed runner (in
+HISTORICAL_RUNNERS) checks that its own module is the directory's
+verifier-runner.mjs, so it keeps its original launch by that path after the
+wrapper checked the file's SHA-256.
+
+The wrapper hands the runner the SHA-256 of the configuration it checked, of
+instructions.txt and of every input (HARNESS_REWRITE_CONFIG_SHA256,
+HARNESS_REWRITE_INSTRUCTIONS_SHA256, HARNESS_REWRITE_VERIFIED_INPUTS). The runner
+reads launch-config.json, a continuation's original launch-config.json (against
+h) and instructions.txt once each before it opens the SDK and uses only those
+bytes; a difference stops it with pre_model_failure sdk_configuration_unavailable.
+It hashes candidate.json and every artifact-N against the handed digests before
+it opens the SDK and again right before the first prompt (a difference is
+pre_model_failure verifier_inputs_differ), and again when the run ends: a
+difference records runner-result inputs_changed
+verifier_inputs_changed_during_run with model_invoked true. The Host admits
+every command of a dispatched verifier, record_verification included, only
+while the dispatch directory still holds those digests (the manifest's inputs,
+else the handed ones): it checks them when it resolves the invocation's
+principal, before the command is prepared or written, and refuses the command
+otherwise. A probe hands no instructions digest, so its runner never prompts.
+
+Known limitations. Verifier and dispatcher run as the same user with no
+filesystem sandbox, and the verifier reads candidate.json and artifact-N from
+the writable dispatch directory. Same-user tampering with those inputs during a
+run is detected at the checkpoints above (the wrapper's check before exec, the
+runner's checks before the SDK opens, before the first prompt and when the run
+ends, and the Host's check when it admits each verifier command); it is not
+prevented. A change confined between two checkpoints, for example one made and
+undone around the verifier's own read, is not detected. A record_verification
+admitted by the Host is written in the same invocation without a further
+check, so a change in the window between the Host's admission check and the
+journal write leaves that verdict standing; the runner's final check then
+records verifier_inputs_changed_during_run and the dispatch never reads back as
+success, but the recorded verdict is not withdrawn. Closing these gaps needs an
+OS-level read boundary (a separate user or a sandbox); that is out of scope.
+
+Readback and recovery decide only from the manifest M the journal holds and its
+SHA-256 h; they never parse the directory's configuration:
+
+| Evidence | Result |
+|---|---|
+| no launch.json, spawn.json, attempts/ or assigned session file | absence (no_original_launch_intention); the next drain rebuilds from M and launches |
+| the assigned session's opening records name M's model and thinking and the config_sha256 h | success (assigned_native_session_observed) |
+| they name another selection or configuration | failure launched_configuration_differs, without a model_invoked claim; recovery does not continue it |
+| any runner-result.json (original or continuation) records verifier_inputs_differ or verifier_inputs_changed_during_run | failure with that reason, before any session match; recovery does not continue it |
+| no session; the latest runner-result.json is pre_model_failure, or the latest spawn.json is empty where that proves no exec | failure with model_invoked false |
+| anything else (a session not yet readable, a redirected session, damaged evidence) | unknown |
+
+A continuation keeps the process-presence, fence and budget rules below; it
+takes its configuration from M, rebuilds the directory from M first and hands
+the wrapper h. Each continuation attempt's launch.json records the runner
+SHA-256 it launched; at most four attempts run per installed runner, with
+exponential backoff from the latest launch.json time. A past attempt whose
+launch.json names no runner SHA-256 (64 lowercase hex digits) is counted by its
+configuration's, and one where neither names a well-formed SHA-256 counts
+against the installed runner. A launch.json that cannot be read or parsed, or
+has no time, is dated by its modification time. Damaged past attempts never
+block recovery.
+
+A dispatch begun before launch manifests (attempts in the journal, no `launch`)
+reads back as the earlier program did, from the directory's own configuration.
+It continues only from an assigned session whose opening records match that
+configuration, and only when candidate.json equals the re-encoded snapshot,
+each artifact-N matches its reference and instructions.txt equals the rendered
+instructions; otherwise recovery reports failure
+legacy_continuation_inputs_differ. Recovery hands the wrapper those journal
+digests (HARNESS_REWRITE_INPUTS), which it checks as it checks a manifest's.
+Its SDK configuration must carry the effect, candidate and native Session ids,
+runner SHA-256, SDK, HTTP and agent paths as text, a two-part argv and a
+selection object; any other shape reads back unknown. Without a session it never continues
+(failure legacy_unsealed_never_started).
 The stamp is {pid, start_ticks, boot} from procfs on Linux and {pid, started,
 boot} from `ps lstart` and kern.bootsessionuuid on macOS. The wrapper, and the
 recovery's no-spawn fence, write spawn.json through a fsynced temporary file
@@ -1509,7 +1888,9 @@ rejection, pending/unknown effects and current execution capability.
 Daily vocabulary: `/wi` or `/wi help`, `/wi list`, `/wi status [WI]`,
 `/wi continue [WI]`, `/wi watch [WI]`, `/wi checkpoint [WI] SUMMARY`,
 `/wi cancel [WI] REASON`, `/wi reinit [WI] REASON` and `/wi switch WI`.
-The existing shorthand `/wi WI` means `/wi continue WI`.
+The existing shorthand `/wi WI` means `/wi continue WI`. On an exploratory
+draft `/wi continue WI`, `/wi WI` and `/wi switch WI` only read; it starts only
+through `start_work` with the human's approval.
 Continue resumes bounded effects under the existing native identity; it never
 assumes another Agent's grant. When the same Agent holds the WI from another
 session (`local_work` reason `held_by_same_agent_in_another_session`),
@@ -1519,6 +1900,22 @@ previous session's attempts stop counting and its own scopes follow it. Reinit i
 decision, not a generic retry. Omitted WI requires exactly one native binding.
 Checkpoint scopes come from current authenticated capabilities, not caller paths.
 Missing/ambiguous business arguments are rejected before mutation.
+
+When `/wi continue WI` or `/wi WI` commits `start_work` or `continue_here`
+(`status: local_committed`), the answer adds the optional `start_card {title,
+latest_checkpoint, latest_checkpoint_truncated, local_work}` with the fields,
+limits, redaction and order of the `/wi switch` enter card (see its Answers).
+The card is read after the commit and its effect drain, as this session sees
+the WI: from the producer's `latest_observation`, otherwise from one more read.
+Its `local_work` is therefore the grant after it moved; the answer's top-level
+`capabilities` stay those judged before. A rejected or uncommitted execute and a
+read-only continue carry no card, and a failed read leaves it out. Relay builds
+the start card from `start_card` when present, otherwise from the whole answer;
+when `latest_checkpoint_truncated` is true the card marks the clip and says to
+read the whole text from `resume` `result.latest_checkpoint`, whatever Relay's
+own count after folding whitespace.
+
+`@anchor test test_human_continue_here_cards_the_grant_it_moved`
 
 Other lifecycle operations use the same native `execute` interface described
 above through the installed lifecycle skill, preserving full business inputs and
@@ -1533,6 +1930,20 @@ original request and successor. Private Host custody stores identities and
 original inputs only; committed status and execution authority come from the
 core journal. Explicit `rollover(target)` remains available when both real native
 sessions already exist. Neither path creates a replacement WI.
+
+`relay-session` answers Relay with the handover facts only: `schema`, `status`,
+`request_id`, `operation_id`, `next_action`, `error`, `session_handover` and
+`work_item {id, generation, local_revision}`, never a whole WI view. When its
+read carries them it adds the optional `start_card {title, latest_checkpoint,
+latest_checkpoint_truncated}`
+with the same limits, redaction and order as `/wi switch` enter; it carries no
+`local_work`, because that read is the rollover controller's, not the
+successor's. A retry of the same stage reads the WI again and answers the same
+shape; without a card the successor's start card omits title and checkpoint.
+
+`@anchor test test_cli_answers_relay_with_the_handover_only_for_a_large_work_item`
+`@anchor test test_cli_bounds_the_start_card_of_a_large_work_item`
+`@anchor test test_start_card_redacts_whole_fields_before_clipping`
 
 An Agent may also roll its own WI over without a human command, because
 execution stays with the same Agent. The holder session executes
@@ -1565,19 +1976,68 @@ runs in the current session: when the session holds no WI or already holds the
 target it records nothing; when the target is a child of the WI it holds, it
 answers `no_switch` ("执行权已在本会话，无需切换") and records nothing;
 otherwise it records the automatic checkpoint `channel.<ref>.leave` on the held
-WI. `enter` runs in the target's original or new session: a draft the Agent owns
-starts (`start_work`), work the same Agent holds in another session continues
-here (`continue_here`), and work already held here is only read. Both phases
-read the WI once, drain no effects and answer only `status`, `request_id`,
-`error`, `next_action` and `work_item {id, generation, local_revision,
-business_progress}`; a repeated phase with the same ref returns the committed
-original or the current read. The left WI stays held by the session it left.
-A third phase, `readback`, runs in any session of the conversation and answers
-`{phase: "readback", wi, committed}`: whether enter's request `channel.<ref>`
-committed on the target. Relay uses it after a restart or an unknown enter to
-settle on the recorded target session or return; the committed request binds
-the session that entered, and another session repeating enter with the same ref
-gets `request_conflict`.
+WI. `enter` runs in the target's original or new session: a draft the Agent
+owns that can start (a lightweight draft, or a standard draft with an adopted
+plan) starts (`start_work`); work the same Agent holds in another session
+continues here (`continue_here`); work already held here, a standard draft
+without an adopted plan, and an exploratory draft are only read and move
+nothing (an exploratory draft starts only through `start_work` with the human's
+approval). No phase drains
+effects. A repeated phase with the same ref returns the committed original or
+the current read.
+
+Reads per phase, as `relay-channel` makes them. A state read of a WI
+(`observe_current`) is two `state` queries: the first learns the generation, the
+second reads the capabilities at that generation. With a production ledger the
+command opens one read snapshot before its first query, so every query before
+the first write observes one ledger revision; the write closes it and the
+switch phases do not reopen it, so each query after the write observes the
+ledger anew and the two are not one consistent revision.
+- `leave`: one `bindings` query finds the held WI, in the snapshot. When it
+  records nothing (no held WI, the target itself or its child, an Agent's own
+  request) that is all; otherwise one `state` query of the held WI, in the
+  snapshot, then the checkpoint write.
+- `enter` that only reads: one state read of the target (two queries) in the
+  snapshot; its answer and start card come from that read.
+- `enter` that executes `start_work` or `continue_here`: one state read before
+  the write, in the snapshot, then the write, then one more state read of the
+  target as the entering session (two queries) outside any snapshot; the start
+  card comes from that last read, never from the execute response, whose
+  capabilities were judged before the grant moved.
+- `readback`: one `request` query of `channel.<ref>` in the snapshot; when it is
+  committed, one more state read of the target as the reading session (two
+  queries), still in the snapshot, since readback writes nothing.
+
+Answers. Every switch answer is projected, not a WI view: of the kernel
+response it keeps `schema`, `status`, `request_id`, `operation_id`,
+`next_action`, `error` and `session_handover` when present, and
+`work_item {id, generation, local_revision, business_progress}`. A leave that
+records nothing answers `{schema, phase: "leave", left, recorded: false}` with
+`agent_request` or `no_switch` when they apply; a readback answers `{schema,
+phase: "readback", wi, committed}`, or the projected rejection. Callers ignore fields they do not
+know. From the entering session's read, enter and a committed readback may add
+the optional `start_card {title, latest_checkpoint, latest_checkpoint_truncated,
+local_work}`: the WI title (at most 80 characters), the summary of its latest
+`CheckpointRecorded` record (at most 1600, the transport bound),
+`latest_checkpoint_truncated: true` only when that summary was clipped, and the
+reason of the reading session's `local_work` capability. All sizes count Unicode
+code points. Relay's start card shows at most 1200; when either the core or Relay
+clipped the summary, the card marks the clip and says to read the whole text from
+`resume` `result.latest_checkpoint`.
+Each text field is redacted whole by `public_response`, then its whitespace is
+collapsed, then it is clipped with `…`; every switch answer leaves through
+`public_response`. An absent fact is left out, and an absent card is no
+failure: Relay then writes the execution right as 未确认. The left WI stays
+held by the session it left.
+
+Relay uses `readback`, from any session of the conversation, after a restart
+or an unknown enter to settle on the recorded target session or return; the
+committed request binds the session that entered, and another session
+repeating enter with the same ref gets `request_conflict`. Relay keeps a
+readback's `start_card` only when the readback was made on the session that
+entered; otherwise, settled there, it reads the card once more as that session
+before the continuation, outside the acquisition slot, once and briefly (see
+Relay's conversation-runtime design), and a failed read leaves it out.
 
 An Agent switches its own conversation without a human command through
 `request_switch {target, summary}` (`harness_rewrite/self_switch.py`) on the WI
@@ -1600,7 +2060,8 @@ records no further checkpoint, since the Agent's own is the latest record.
 `enter` executes `start_work`, or `continue_here` with Host-attested
 `session_switch {source, source_wi, request_id, target}` in place of a human
 decision; `continue_here` accepts it only for the named target and the same
-Agent.
+Agent. An exploratory draft target is only read: no `start_work` is made for it,
+and the Agent's request is never consent to start it.
 
 `@anchor test test_holder_may_request_a_switch_and_nothing_moves`
 `@anchor test test_request_needs_the_own_checkpoint_last_the_holder_and_the_same_agent`
@@ -1609,6 +2070,8 @@ Agent.
 `@anchor test test_continue_here_accepts_the_host_attested_switch_of_the_same_agent_only`
 `@anchor test test_human_switch_to_a_child_answers_before_leaving`
 `@anchor test test_human_leave_answers_with_the_bounded_facts_only`
+`@anchor test test_switch_enter_reports_the_entering_sessions_own_grant`
+`@anchor test test_read_only_switch_enter_prints_a_redacted_start_card`
 `@anchor test test_agent_request_leaves_its_own_session_and_enters_a_draft_it_owns`
 `@anchor test test_agent_request_enters_work_held_by_another_session_of_the_same_agent`
 `@anchor test test_agent_switch_notice_needs_a_committed_request_of_this_conversation`
@@ -1735,7 +2198,8 @@ transport, preserving source history and normal compare-and-swap publication.
 按原尝试时间退避，单轮最多八次发送。`effect_retry_backoff` 返回最早重试时间；
 `effect_retry_exhausted` 要求处理实际交付故障。负责该 WI 的当前所有者可用
 `retry_effect {effect_id, reason}` 记录修复并开始下一轮预算；原尝试和未结义务仍保留。
-只有 `observed_absence` 可开始新轮，未知、成功或取消的效果均不可据此重发。
+只有 `observed_absence` 可开始新轮，未知、成功或取消的效果均不可据此重发；例外是下文
+失败交付的重开。
 该维护动作不是新的业务批准、执行授予或自动核销失败。
 `cancel_effect {effect_id, reason}` 需人类批准，只结清非必需、仍为 `requested` 或
 `observed_absence`（读回证明未发生）的效果；进行中的 WI 由当前持有者提出，已
@@ -1765,6 +2229,32 @@ completed/terminated 的 WI 由当前所有者提出。未知结果和 `workspac
 `late_observations`；结果不是 absence 时效果带 `attention: late_result_after_cancel`，
 需人工核对物理状态。预算已耗尽的 `requested`/`observed_absence` 效果在 `retry_effect`
 前不再重复提交（过时意图仍走上面的探查）。
+
+#### 失败交付的重开
+
+`deliver_artifact` 读回为 `observed_failure`（如目标处已有不同内容）后，当前所有者可对同一
+effect ID 记 `retry_effect {effect_id, reason}` 重开。重开与 `begin_effect` 共用同一组条件
+（`delivery.reopen_refusal`）：WI 进行中，或 WI 已完成且交付无图节点（`node_id:null`）；
+效果属于当前候选与当前执行代际；standard 还要求该候选已验真通过并获人类批准；有图节点的
+交付其节点须为 ready。任一不满足即以 `domain_conflict` 拒绝，原因写明哪一条，不写任何事件，
+所以重开时效果可以开始发送。之后候选或执行代际被替换，或 WI 结束而它不是已完成 WI 的无图节点交付，重开的效果
+即过时（`delivery.stale_reopened`）：`begin_effect` 永久拒绝它，效果视图带 `startable: false`，
+批次跳过它、不占预算；所有者经人类批准的 `cancel_effect` 把它结清为 `cancelled`（必需的也可），
+原尝试与观测保留在效果上。产物与目标随效果固定，不会改变。其他效果种类的失败照旧
+拒绝，原因说明各自的恢复路径；对已是 `retry_requested` 的效果再次请求，拒绝原因说明它已重开、
+等 producer 发送。
+
+重开写入 `EffectRetryRequested`（`attempt_offset` 为现有尝试数，`reopened:
+"observed_failure"`），重放后效果状态为持久的 `retry_requested`，开新的八次预算。
+`begin_effect` 与 worker 把它与 `requested`/`observed_absence` 一样当作可开新尝试的状态
+（`delivery.NEW_ATTEMPT`）。产物交付不归账号级 effect service，仍由 producer 发送：自动模式下
+`retry_effect` 这条命令成功后的批次即以新尝试 ID 发送，手动模式下由持有会话 `resume` 发送。
+每个批次先排已重开（`retry_requested`）且仍可开始的效果，其余效果保持原有相对顺序，所以反复读回仍失败
+或未知的效果不会用完预算、饿死已重开可发送的交付，失败后改正的必需交付也照原顺序读回，不被
+排在后面的可选交付读回挤掉。原失败尝试的读回在 `retry_requested` 期间只记入
+`late_observations`，不改状态；新尝试开始后，指名旧尝试的观测以 `authority_denied` 拒绝。
+新尝试按原协议读回，成功后 `complete` 照常通过。测试：
+`agent-harness/tests_rewrite/test_delivery_retry.py`。
 
 
 ## Account resource and source effect service
@@ -1931,6 +2421,38 @@ the Agent is woken instead of waiting for one of its sessions to `list`. The
 protected active installation is the reader, as for the record receipt; the seal
 is checked again after the read. It holds no intent or effect kind.
 
+On each installation, readers share `.collaboration-inbox.index.json` under
+`views_root`: one ledger read builds the inboxes for every actor, bound to the
+read head and installation fingerprint and valid for at most ten minutes.
+Each reader takes `.collaboration-inbox.lock` before its single remote-head
+check, verifies `inboxes_sha256` (SHA-256 of the canonical JSON of the entire
+`inboxes` object), then validates every existing lane and the required index
+fields with the kernel-only `inbox_schema.py`. The same exact schema validates
+`read()` output before it is indexed: required and optional fields, recipient
+and requester shapes, requester targets, PR substructures and routing rules
+(including lowercase 64-digit hexadecimal holder and author keys). A missing
+digest, digest mismatch or any schema failure rebuilds the index under the lock.
+An actor absent from a structurally valid index has an empty inbox and never triggers a
+rebuild; an existing malformed lane does. Lock waiting and
+the head query share a deadline of at most 75 seconds; the gate bounds the
+whole inbox subprocess below its 100-second outer limit. Subprocess expiry is
+an inbox timeout, distinct from the kernel's explicit `inbox_busy` response.
+A busy or timed-out check prints `COLLAB_INBOX_SKIP`, exits 3 and leaves wake
+state unchanged. A scheduled wake uses one end-to-end deadline of 95 seconds
+within the scheduler's 100-second limit. It reserves the lesser of the configured
+delivery timeout and half the remaining time for delivery; the rest (capped by
+`--inbox-timeout`) is one positive read budget. A cold read receives that whole
+budget, and only an explicit kernel `inbox_busy` is retried within it. The actual
+Relay HTTP timeout is the lesser of `--deliver-timeout` and the time left before
+the same deadline; delivery timeouts of 20, 95 and 100 seconds all permit both
+reading and delivery. Read budget exhaustion returns
+`WAKE_NOT_DELIVERED inbox_busy`, while a subprocess timeout returns
+`WAKE_NOT_DELIVERED inbox_timeout`, both with exit 3.
+Each read shares one replay per WI between the main loop and parent lookup,
+releases history and full state after that WI's main turn, retains only parent
+authority fields for later child lookups, and reuses one Git object stream per
+read connection. An actor's selected inbox has the same contents as its own read.
+
 One read of the production ledger replays every WI journal and keeps Draft and
 active WIs. Each item names its `role`. As `recipient`, it lists each contract the
 Agent still has to accept (`pending`) or settle (`accepted`, except accepted full
@@ -1953,7 +2475,11 @@ or answers a contract it offered, read from the production checkout's local
 remote-tracking ref; the schedule stays the fallback (Relay
 `specs/relay-scheduler-jobs.md` §4e). The native cohort installs the gate from the
 release at `~/.local/share/pulse/tools/collab-inbox/collab-inbox-gate.py`, the path
-the jobs run. The gate
+the jobs run, as a standalone single file with its pre-existing compatible
+parser for kernel output. `inbox_schema.py` ships only inside the harness package;
+it adds no separately managed consumer path or cohort asset. Consumer paths stay
+the same as before this change, so existing rollback cohorts remain compatible
+and preparing an older release does not try to read the new schema file. The gate
 `Scripts/collab-inbox-gate.py` keeps its wake and delivery state per contract and
 role, and wakes the Agent only for `main_only: false` items (an item without the
 field counts as false; one without `role` is a recipient item); main-only items
@@ -1987,18 +2513,78 @@ except one reminder when its deadline is within 24 hours or past. The inbox itse
 accepted contracts as owed, as `list`, `next` and the Stats board do. Every other main-only item stays in the inbox; every other
 `main_only: false` requester item wakes the Agent with its `holder` in the batch.
 
+### Target status and contracts on a WI no longer open
+
+Every `target` (and every `held` entry) also carries `status`: the target WI's
+own status from the same read, or `unknown` when the read did not replay it (no
+such WI, or its journal is unreadable). A `completed` or `terminated` target adds
+`ended: true`. The schema keeps `status` optional so an index written before it
+still validates.
+
+On an offering WI that is `draft` or `active`, recipient answers are unchanged.
+On any other status (`transferring`, `stopped`, `completed`, `terminated`) a
+recipient may only close what it owes: `reject` a pending contract, `return` or
+`complete` an accepted one (completion still needs its evidence). `accept` is
+refused with `domain_conflict`, reason `Original WI is <status>: only reject,
+return or complete closes this contract now`; a withdrawn contract still refuses
+every answer (`Original collaboration is no longer open`). An escalation may then
+be closed from any recipient session off the requesting side, since nobody holds
+the WI. A closing answer writes only `CollaborationResponded`, plus `ScopeRevoked`
+for a delegation grant that is still active; the WI's status, holder, generation
+and grants stay as they were.
+
+A closed child is such a WI even while its parent is stopped or ended: the
+paused-child guard, which otherwise refuses every execution write on a child whose
+parent is not active, lets through only these closing answers (`reject`, `return`,
+`complete`, given as a string); `accept`, a decision of any other type and
+execution writes stay refused with the guard's `authority_denied`.
+
+The inbox therefore keeps reading such WIs for recipients: each contract the
+Agent still owes there is listed as a `recipient` item with `origin_status` (the
+offering WI's status) and `actions` (`["reject"]` for pending, `["complete",
+"return"]` for accepted). `list`'s `awaiting_response` and the recipient's
+`inspect` `next_action` (`respond_collaboration`, with the same `origin_status`
+and `actions`) show the same entries. Requester settlement and pull request
+results stay limited to Draft and active WIs. Tests:
+`agent-harness/tests_rewrite/test_collaboration_closing.py`.
+
+The board's `next` for owing recipients lists `actors` and, when all of them may
+give the same answers, one `actions` list. Recipients whose answers differ (one
+pending, one accepted, on any WI status) are also listed as `groups`, each
+`{actors, actions}`; the top-level `actors` and `actions` are then the first
+group, so a Stats reader older than `groups` (kernel and Stats publish and roll
+back separately) still renders the contract and offers each recipient it names
+only actions that recipient may give, for example `Amanda：可拒绝`. Stats shows each
+group as `<names>：可<actions>`, groups separated by `；`. Tests:
+`agent-harness/tests_rewrite/test_collaboration_closing.py`,
+`Stats/exporter/tests/test_work_board.py`.
+
+The collaboration inbox gate (`Scripts/collab-inbox-gate.py`) carries
+`origin_status` and `actions` into each woken recipient contract, with an
+`agent_action` naming the only answers left (`accept is refused`), and into the
+Relay delivery body of a main-only one. Relay accepts both fields only together
+(`actions` from `reject`, `complete`, `return`) and adds to the recipient prompt
+`发起方 WI 已是 <status>：只能 <actions>，accept 会被拒绝。` Tests:
+`Scripts/tests/test_collab_inbox_gate.py`, `Relay/tests/collab-delivery.test.ts`.
+
 The same read adds `pull_requests`: the results of pull requests on a Draft or
 active WI whose latest round the inbox Agent registered (`role: submitter`), so
 the holding session continues without a human prompt. A row appears for 24
 hours after its result: `merged` (the kernel's merge read back), `changes_requested`,
-`checks_failed`, `merge_failed`, `merge_blocked` (merge pending with its retries
+`checks_failed`, `merge_failed`, `merged_outside_kernel` (merged by hand with proof the
+reviewed head is in main; no next step), `merge_blocked` (merge pending with its retries
 spent) or `human_confirmation_required`. It carries `work_item_id`,
 `candidate_id` (the round), `repository`, `number`, `status`, `head_sha`, `at`
 (journal commit instant of the merge read-back, else of the review, else of the
 registration), `next` (`intent`, `agent_action` and, for failed checks,
 `failed_checks` cut to the delivery bound of 16 one-line names of at most 200
-characters, with `failed_checks_omitted` counting the rest; absent once merged),
-`review` (`score` and first-line `summary`, absent once merged) and `target` as a
+characters, with `failed_checks_omitted` counting the rest; absent once merged;
+for `changes_requested` and `human_confirmation_required` it is the same step as the
+WI's `next_action`: any review of round two or later scored below 60 gives
+`withdraw_pull_request`, closing the PR (status `changes_requested`, `review` the closing
+one, even for a later round an older kernel admitted); otherwise a revision, or a confirmation by a
+standing merge authority on a head fixed after three rounds, else by the human, in the
+holding session), `review` (`score` and first-line `summary`, absent once merged) and `target` as a
 requester item on its own WI. Every holder the inbox reports, for contracts and
 results alike, is read as `children.followed` gives it in the same read: a child
 WI is held by its parent's current holder, and by nobody while the parent is

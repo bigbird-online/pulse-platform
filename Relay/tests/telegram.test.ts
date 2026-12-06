@@ -920,6 +920,10 @@ function createMockAdapter(id: 'cc' | 'codex' | 'pi' | 'agy'): ConversationRunti
       return proc;
     }),
     send: vi.fn(async () => {}),
+    // This immediate-send fake has no runtime FIFO, preparing turn, or queued payload owner.
+    prepareCustody: () => [],
+    custodyKeys: () => [],
+    releaseCustody: () => {},
     kill: vi.fn(async (tenantId: string) => {
       processes.delete(tenantId);
     }),
@@ -2608,6 +2612,16 @@ describe('TG CC slash command passthrough', () => {
       expect(cc.send).toHaveBeenCalledWith('owner:emi', { type: 'human', content: '/compact' } satisfies StreamJsonMessage, anyTurnContext());
       const messages = bot.api.sendMessage.mock.calls.map((call) => String(call[1]));
       expect(messages).not.toContain('/compact 暂不支持，将在后续版本实现。');
+
+      // A /compact sent as a reply: grammy hands over only the human's argument, never the quoted
+      // message, and Relay appends nothing to it.
+      await compactHandler?.({
+        chat: { id: 111222333 },
+        match: '只留结论\n- PR 列表',
+        message: { text: '/compact 只留结论\n- PR 列表', reply_to_message: { text: 'Amanda 发来的 WI 摘要' } },
+        reply: vi.fn(async () => {}),
+      });
+      expect(cc.send).toHaveBeenLastCalledWith('owner:emi', { type: 'human', content: '/compact 只留结论\n- PR 列表' } satisfies StreamJsonMessage, anyTurnContext());
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -3066,7 +3080,7 @@ describe('TG /wi command', () => {
       expect(adapter.spawn).toHaveBeenCalledWith(expect.objectContaining({sessionId:'original-pi'}));
       // The core executes the command; the accepted work is then handed to the Agent once.
       expect(adapter.send).toHaveBeenCalledTimes(1);
-      expect(adapter.send.mock.calls[0][1].content).toMatch(/^接手 wi_native_fixture：/);
+      expect(adapter.send.mock.calls[0][1].content).toMatch(/^接手 wi_native_fixture[：。]/);
       expect(JSON.parse(readFileSync(join(dir,'request.json'),'utf8')).ref).toBe(latestHumanInput('owner:pulse'));
       expect(reply).toHaveBeenCalledWith(expect.stringContaining('local_committed'));
     } finally {
@@ -3124,6 +3138,15 @@ describe('TG collaboration delivery', () => {
       expect(html).toContain('处理 WI：wi_20261024_002');
       expect(options).toEqual({ parse_mode: 'HTML' });
       expect(cc.send).toHaveBeenCalledWith('owner:aki', { type: 'human', content: 'contract prompt' }, anyTurnContext());
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('marks the delivered message with the WI its prompt names for declaration', async () => {
+    const { dir, cc, bots } = await setup();
+    try {
+      expect(await bots.deliverInternalTurn('owner:aki', 'contract prompt', ['session-aki'], undefined, undefined, 'wi_20261024_002')).toBe(true);
+      expect(cc.send).toHaveBeenCalledWith('owner:aki',
+        { type: 'human', content: 'contract prompt', relay_named_request_wi: 'wi_20261024_002' }, anyTurnContext());
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 

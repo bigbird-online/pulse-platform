@@ -11,6 +11,7 @@ from harness_rewrite.effects import Effects
 from harness_rewrite.github_merge import GitHubUnavailable, PullRequestMerge, git_blob
 from harness_rewrite.model import encoded
 from harness_rewrite.merge_authority import INTENTS as STANDING_INTENTS
+from harness_rewrite import pull_requests
 from harness_rewrite.pull_requests import INTENTS
 from tests_rewrite.test_lightweight import light
 from tests_rewrite.test_workflow import BASE, DEFINITION, error, original
@@ -604,7 +605,9 @@ class FakeGitHub:
 
     def __init__(self, head=HEAD, merged=False, state="open", refuse=False, on_main=True,
                  repo=REPO, runs=GREEN, statuses=(), checks_down=False, files=None,
-                 workflows=None):
+                 workflows=None, base="main", compare_down=False):
+        self.base, self.compare_down = base, compare_down
+        self.compare_fails, self.merge_commit = 0, "f" * 40
         self.head, self.merged, self.state, self.refuse, self.on_main = head, merged, state, refuse, on_main
         self.repo = repo
         self.runs, self.statuses, self.checks_down = list(runs), list(statuses), checks_down
@@ -757,12 +760,17 @@ class FakeGitHub:
         if "/commits?" in path:
             return {"items": [{"sha": self.head}]}
         if "/compare/" in path:
+            if self.compare_down or self.compare_fails:
+                self.compare_fails = max(0, self.compare_fails - 1)
+                raise GitHubUnavailable("compare unreadable")
+            if getattr(self, "compare_body", None) is not None:
+                return self.compare_body
             return {"status": "ahead" if self.on_main else "diverged"}
         return {"number": 7, "head": {"sha": self.head}, "changed_files": len(self.file_rows()),
-                "base": {"ref": "main", "repo": {"full_name": self.repo,
+                "base": {"ref": self.base, "repo": {"full_name": self.repo,
                                                  "html_url": "https://github.com/" + self.repo}},
                 "merged": self.merged, "state": "closed" if self.merged else self.state,
-                "merge_commit_sha": "f" * 40 if self.merged else None,
+                "merge_commit_sha": self.merge_commit if self.merged else None,
                 "merged_at": "2026-10-26T10:00:00Z", "merged_by": {"login": "example-owner"}}
 
 
@@ -794,12 +802,126 @@ def test_merged_before_the_kernel_attempt_is_not_a_kernel_merge(tmp_path):
     original(review(rig, candidate, 92))
     github = FakeGitHub(merged=True)
     drain(rig, github)
-    assert pr(rig)["status"] == "merge_failed"
+    # The reviewed head is what landed: terminal, nothing to register again.
+    assert pr(rig)["status"] == "merged_outside_kernel"
     assert pr(rig)["rounds"][0]["merge"]["observation"]["reason"] == "merged_outside_kernel"
+    assert view(rig, "author")["next_action"]["intent"] != "submit_pull_request"
     # Codex repro: a second drain must not turn the failure into a merge.
     assert drain(rig, github) == []
-    assert pr(rig)["status"] == "merge_failed"
+    assert pr(rig)["status"] == "merged_outside_kernel"
     assert not any(c[:2] == ["--method", "PUT"] for c in github.calls)
+
+
+def test_merged_outside_the_kernel_with_another_head_still_asks_for_a_new_round(tmp_path):
+    rig, candidate = rig_with_pr(tmp_path)
+    original(review(rig, candidate, 92))
+    github = FakeGitHub(merged=True, head=NEXT)
+    drain(rig, github)
+    observation = pr(rig)["rounds"][0]["merge"]["observation"]
+    assert observation["reason"] == "merged_outside_kernel" and observation["observed_head"] == NEXT
+    assert pr(rig)["status"] == "merge_failed"
+    assert view(rig, "author")["next_action"]["intent"] == "submit_pull_request"
+
+
+def outside_status(tmp_path, **fake):
+    rig, candidate = rig_with_pr(tmp_path)
+    original(review(rig, candidate, 92))
+    drain(rig, FakeGitHub(merged=True, **fake))
+    return rig
+
+
+def test_merged_outside_the_kernel_records_its_evidence(tmp_path):
+    rig = outside_status(tmp_path)
+    observation = pr(rig)["rounds"][0]["merge"]["observation"]
+    assert (observation["base"], observation["target_base"]) == ("main", "main")
+    assert observation["merge_commit"] == "f" * 40 and observation["merge_commit_on_base"] is True
+    assert pr(rig)["status"] == "merged_outside_kernel"
+
+
+def test_merged_outside_into_another_branch_is_not_closed_out(tmp_path):
+    rig = outside_status(tmp_path, base="release")
+    assert pr(rig)["rounds"][0]["merge"]["observation"]["reason"] == "merged_outside_kernel"
+    assert pr(rig)["status"] == "merge_failed"
+    assert view(rig, "author")["next_action"]["intent"] == "submit_pull_request"
+
+
+def test_merged_outside_with_a_merge_commit_off_main_is_not_closed_out(tmp_path):
+    rig = outside_status(tmp_path, on_main=False)
+    assert pr(rig)["rounds"][0]["merge"]["observation"]["merge_commit_on_base"] is False
+    assert pr(rig)["status"] == "merge_failed"
+
+
+def test_merged_outside_with_an_unreadable_compare_reads_back_until_it_recovers(tmp_path):
+    rig, candidate = rig_with_pr(tmp_path)
+    original(review(rig, candidate, 92))
+    github = FakeGitHub(merged=True)
+    github.compare_fails = 1
+    drain(rig, github)
+    merge = pr(rig)["rounds"][0]["merge"]
+    assert merge["status"] == "unknown"
+    assert merge["observation"]["reason"] == "merged_outside_kernel_evidence_unavailable"
+    assert pr(rig)["status"] == "merge_pending"
+    assert view(rig, "author")["next_action"]["intent"] != "submit_pull_request"
+    assert error(submit(rig, NEXT)) == "domain_conflict"
+    drain(rig, github)
+    merge = pr(rig)["rounds"][0]["merge"]
+    assert merge["observation"]["reason"] == "merged_outside_kernel"
+    assert merge["observation"]["merge_commit_on_base"] is True
+    assert pr(rig)["status"] == "merged_outside_kernel"
+    assert view(rig, "author").get("next_action") in (None, {}) or (
+        view(rig, "author")["next_action"]["intent"] != "submit_pull_request")
+    assert not any(c[:2] == ["--method", "PUT"] for c in github.calls)
+
+
+def test_merged_outside_elsewhere_fails_even_when_the_compare_is_unreadable(tmp_path):
+    for fake in ({"base": "release"}, {"head": NEXT}):
+        root = tmp_path / "-".join(fake)
+        root.mkdir()
+        rig, candidate = rig_with_pr(root)
+        original(review(rig, candidate, 92))
+        github = FakeGitHub(merged=True, **fake)
+        github.compare_down = True
+        drain(rig, github)
+        assert pr(rig)["rounds"][0]["merge"]["observation"]["reason"] == "merged_outside_kernel"
+        assert pr(rig)["status"] == "merge_failed"
+
+
+def test_merged_outside_with_an_empty_compare_response_is_unknown_evidence(tmp_path):
+    rig, candidate = rig_with_pr(tmp_path)
+    original(review(rig, candidate, 92))
+    github = FakeGitHub(merged=True)
+    github.compare_body = {}
+    drain(rig, github)
+    merge = pr(rig)["rounds"][0]["merge"]
+    assert merge["status"] == "unknown"
+    assert merge["observation"]["reason"] == "merged_outside_kernel_evidence_unavailable"
+    assert merge["observation"]["merge_commit_on_base"] is None
+    assert pr(rig)["status"] == "merge_pending"
+
+
+def test_merged_outside_with_no_merge_commit_keeps_the_failure_and_records_null(tmp_path):
+    rig, candidate = rig_with_pr(tmp_path)
+    original(review(rig, candidate, 92))
+    github = FakeGitHub(merged=True)
+    github.merge_commit = None
+    drain(rig, github)
+    merge = pr(rig)["rounds"][0]["merge"]
+    assert merge["status"] == "observed_failure"
+    assert merge["observation"]["merge_commit_on_base"] is None
+    assert pr(rig)["status"] == "merge_failed"
+
+
+def test_an_older_merged_outside_observation_without_evidence_stays_merge_failed(tmp_path, monkeypatch):
+    rig = outside_status(tmp_path)
+    original_last = pull_requests.last_observation
+
+    def older(state, item):
+        found = dict(original_last(state, item) or {})
+        for key in ("target_base", "merge_commit", "merge_commit_on_base"):
+            found.pop(key, None)
+        return found
+    monkeypatch.setattr(pull_requests, "last_observation", older)
+    assert pr(rig)["status"] == "merge_failed"
 
 
 def test_crash_before_the_merge_request_never_credits_a_later_merge(tmp_path):
@@ -814,7 +936,7 @@ def test_crash_before_the_merge_request_never_credits_a_later_merge(tmp_path):
         drain(rig, github, crash)
     github.merged = True  # Someone merged it by hand meanwhile.
     drain(rig, github)
-    assert pr(rig)["status"] == "merge_failed"
+    assert pr(rig)["status"] == "merged_outside_kernel"
     assert pr(rig)["rounds"][0]["merge"]["observation"]["reason"] == "merged_outside_kernel"
     assert not any(c[:2] == ["--method", "PUT"] for c in github.calls)
 
@@ -1163,6 +1285,13 @@ def test_an_incomplete_changed_file_list_never_releases_the_merge(tmp_path):
             return answer
     outcome, details = verdict(tmp_path, Truncated(runs=[], files=["README.md"]))
     assert (outcome, details["reason"]) == ("absence", "checks_unavailable")
+
+
+def test_a_changed_file_list_beyond_three_pages_is_read_whole(tmp_path):
+    # A 528-file deletion PR (#1824) stayed checks_unavailable while three pages capped the list.
+    files = [f"docs/f{i}.md" for i in range(528)]
+    outcome, details = verdict(tmp_path, FakeGitHub(files=files))
+    assert (outcome, details["checks"]["state"]) == ("success", "passed")
 
 
 def test_workflow_trigger_filters_follow_github_patterns():
@@ -1784,20 +1913,11 @@ def test_the_released_reader_refuses_pull_request_events(tmp_path):
     import json
     import subprocess
     import sys
-    from pathlib import Path
 
-    root = Path(__file__).resolve().parents[2]
-    old = tmp_path / "released"
-    old.mkdir()
-    try:
-        # The last main commit before the gate merged (#1403 merge); fixed, not merge-base,
-        # because the gate itself is on main now.
-        base = "e7fec2599de6f82a9b16449cb97bf89cef0668fe"
-        archive = subprocess.run(["git", "-C", str(root), "archive", base, "agent-harness/harness_rewrite"],
-                                 check=True, capture_output=True).stdout
-    except (OSError, subprocess.CalledProcessError):
-        pytest.skip("released kernel source unavailable")
-    subprocess.run(["tar", "-x", "-C", str(old)], input=archive, check=True)
+    from tests_rewrite.released_kernels import released_kernel
+
+    # The last main commit before the gate merged (#1403 merge).
+    old = released_kernel("e7fec2599de6f82a9b16449cb97bf89cef0668fe", tmp_path / "released")
     rig, _ = rig_with_pr(tmp_path)
     import sqlite3
     rows = sqlite3.connect(tmp_path / "journal.sqlite").execute(
@@ -1808,7 +1928,7 @@ def test_the_released_reader_refuses_pull_request_events(tmp_path):
               "from harness_rewrite.domain import reduce; from harness_rewrite.model import Rejected\n"
               "try:\n reduce(None, json.load(sys.stdin)); print('read')\n"
               "except Rejected as exc: print(exc.code)")
-    result = subprocess.run([sys.executable, "-I", "-c", script, str(old / "agent-harness")],
+    result = subprocess.run([sys.executable, "-I", "-c", script, str(old)],
                             input=json.dumps(events), capture_output=True, text=True, check=True)
     assert result.stdout.strip() == "journal_reader_upgrade_required"
 
@@ -1901,7 +2021,8 @@ def test_a_standing_merge_authority_merges_a_head_fixed_after_three_rounds_on_gr
     candidate = original(submit(rig, HEAD))["candidate_id"]
     _, fixed = fixed_after_three_rounds(rig, candidate)
     assert pr(rig)["status"] == "human_confirmation_required"
-    assert view(rig, "author")["next_action"]["agent_action"].startswith("A standing merge")
+    assert view(rig, "author")["next_action"]["agent_action"].startswith(
+        "If your Agent holds a standing merge authority, the holding session confirms")
     # Never an override of the checks.
     assert error(standing_confirm(rig, fixed, override_checks=True)) == "source_invalid"
     confirmed = original(standing_confirm(rig, fixed))
@@ -1941,8 +2062,42 @@ def test_a_standing_merge_authority_never_covers_the_rejected_third_round_head(t
         if head:
             candidate = original(submit(rig, head))["candidate_id"]
     assert pr(rig)["status"] == "human_confirmation_required"
-    assert "agent_action" not in view(rig, "author")["next_action"]
+    assert view(rig, "author")["next_action"]["agent_action"] == (
+        "Tell the human the review outcome and ask them to confirm in the holding session")
     assert error(standing_confirm(rig, candidate)) == "source_invalid"
+
+
+@pytest.mark.parametrize("scores, intent", [
+    ((40,), "submit_pull_request"),  # The first round is revised whatever its score.
+    ((70, 59), "withdraw_pull_request"),
+    ((70, 60), "submit_pull_request"),
+    ((70, 70, 55), "withdraw_pull_request"),
+    ((70, 70, 60), "confirm_pull_request_merge"),
+])
+def test_a_second_or_later_round_below_60_is_closed_not_confirmed(tmp_path, scores, intent):
+    rig, candidate = rig_with_pr(tmp_path)
+    for n, score in enumerate(scores):
+        if n:
+            candidate = original(submit(rig, "cd"[n - 1] * 40))["candidate_id"]
+        original(review(rig, candidate, score))
+    step = view(rig, "author")["next_action"]
+    assert step["intent"] == intent
+    if intent == "withdraw_pull_request":
+        assert (step["repository"], step["number"]) == (REPO, 7)
+        assert step["agent_action"].startswith(f"Round {len(scores)} scored {scores[-1]}, below 60")
+        # The PR stays closed: no new head and no confirmation, by the human or a grant.
+        assert error(submit(rig, "e" * 40)) == "domain_conflict"
+        assert error(rig.approve("confirm_pull_request_merge",
+                                 {"candidate_id": candidate, "reason": "Merge anyway"},
+                                 actor=GATE)) == "domain_conflict"
+        assert view(rig, "author")["next_action"]["intent"] == "withdraw_pull_request"
+
+
+def test_the_review_receipt_says_close_for_a_later_round_below_60(tmp_path):
+    rig, candidate = rig_with_pr(tmp_path)
+    assert original(review(rig, candidate, 40))["next"] == "revise"
+    candidate = original(submit(rig, "c" * 40))["candidate_id"]
+    assert original(review(rig, candidate, 59))["next"] == "close"
 
 
 def test_a_revoked_merge_authority_no_longer_stands_in_for_the_human(tmp_path):
@@ -2069,3 +2224,48 @@ def test_a_merge_of_terminated_work_is_never_begun_nor_kept_due(tmp_path):
     # An attempt left unknown is still read back, so it stays due.
     unknown = {**current, "effects": [{**e, "status": "unknown"} for e in current["effects"]]}
     assert due(unknown, kinds, {"progress": "same"}, [])
+
+
+def test_a_pull_request_closed_for_a_low_score_stays_closed_on_another_wi(tmp_path):
+    rig, candidate = rig_with_pr(tmp_path)
+    first = rig.wi
+    original(review(rig, candidate, 70))
+    original(review(rig, original(submit(rig, NEXT))["candidate_id"], 59))
+    original(rig.send("withdraw_pull_request",
+                      {"repository": REPO, "number": 7, "reason": "Closed below 60"}))
+    created = rig.kernel.execute(Command("light-2", "create_lightweight", DEFINITION), "create")
+    rig.wi = original(created)["work_item_id"]
+    original(rig.send("start_work", {}))
+    refused = submit(rig, "c" * 40)
+    assert error(refused) == "domain_conflict"
+    assert first in refused["error"]["reason"] and "below 60" in refused["error"]["reason"]
+    rig.wi = first  # Nor on the WI that closed it.
+    assert error(submit(rig, "c" * 40)) == "domain_conflict"
+
+
+def test_a_round_registered_after_the_closing_score_is_neither_reviewed_nor_merged(
+    tmp_path, monkeypatch
+):
+    # An older kernel let a third head follow round two's 59; that head stays closed.
+    rig, candidate = rig_with_pr(tmp_path)
+    original(review(rig, candidate, 70))
+    original(review(rig, original(submit(rig, NEXT))["candidate_id"], 59))
+    with monkeypatch.context() as old:
+        old.setattr(pull_requests, "closing_review", lambda pr: None)
+        later = original(submit(rig, "c" * 40))["candidate_id"]
+    assert pr(rig)["status"] == "changes_requested"
+    step = view(rig, "author")["next_action"]
+    assert step["intent"] == "withdraw_pull_request" and step["candidate_id"] == later
+    assert error(review(rig, later, 90)) == "domain_conflict"
+    github = FakeGitHub()
+    drain(rig, github)
+    assert not any(c[:2] == ["--method", "PUT"] for c in github.calls)
+    # Even a passed review recorded by the older kernel requests no merge.
+    with monkeypatch.context() as old:
+        old.setattr(pull_requests, "closing_review", lambda pr: None)
+        merge = original(review(rig, later, 90))["merge_effect_id"]
+    assert pr(rig)["status"] == "changes_requested"
+    assert view(rig, "author")["next_action"]["intent"] == "withdraw_pull_request"
+    drain(rig, github)
+    assert not any(c[:2] == ["--method", "PUT"] for c in github.calls)
+    assert next(e for e in view(rig)["effects"] if e["effect_id"] == merge)["startable"] is False

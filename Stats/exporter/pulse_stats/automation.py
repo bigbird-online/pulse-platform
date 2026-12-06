@@ -5,16 +5,23 @@ from functools import lru_cache
 import json
 import re
 import subprocess
-from zoneinfo import ZoneInfo
+import unicodedata
 from pathlib import Path
 from .automation_source import catalog, catalog_digest, gather, SCHEMA, SITES as SOURCE_SITES
-from .automation_layout import category, family_plan, groups, plan_lines
+from .automation_layout import category, family_plan, groups, plan_lines, plan_text, schedule_zone
+from .agent_day import REPOSITORIES
 from .live_contract import DISPLAY_TZ
 
 METRIC_ID = 'automation.tasks'
 MAX_AGE = 2700
 # A peer stamps its own observation; its clock may lead this reader's slightly.
 CLOCK_SKEW = timedelta(seconds=5)
+# Relay claims a due slot at its cron instant and persists the claim (`currentRun`)
+# within its 200 ms state debounce; a slot it could not claim then (maintenance
+# barrier, restart) is claimed by its missed-run reconciliation, which runs every
+# 60 s (Relay DEFAULT_MISSED_RUN_RECONCILE_INTERVAL_MS). Within this window after
+# a slot, a round without a receipt or a recorded run is still starting.
+START_WINDOW = timedelta(seconds=61)
 SITES = set(SOURCE_SITES)
 # Family row ids, as the service map names them.
 INBOX_ID = 'collab-inbox'
@@ -22,7 +29,22 @@ DELIVER_ID = 'collab-deliver'
 REVIEW_ID = 'pr-review-dispatch'
 # A round in progress is not a missed round.
 RUNNING = {'执行中', '排队中'}
-UNCHECKED = '已执行 · 未配结果检查'
+# This round still running or not yet started, the round right before it on time (7.1).
+ON_TIME_RUNNING = '上轮按时 · 本轮执行中'
+ON_TIME_QUEUED = '上轮按时 · 本轮排队中'
+ON_TIME = {ON_TIME_RUNNING, ON_TIME_QUEUED}
+UNCHECKED = '已执行 · 未核验'
+DUE = '未到时间'
+SKIPPED = '本轮跳过（有据）'
+NOT_PERMITTED = '未获许可'
+# A standing platform gap is one sentence of the row's own reason, read when the row opens.
+NO_CHECK = '未配业务结果检查，只能确认程序跑完'
+NO_CAPTION_RECEIPT = '本轮未读到飞书说明文字回执，只能确认文档送达'
+CAPTION_FAILED = '文档已发出，说明文字发送失败'
+# Neither a due slot nor a first round still ahead can be confirmed.
+UNKNOWN_SLOT = '启用时刻未知、计划无法解析或八天计划投影内找不到已到时点，不能确认本轮时点；'
+# A one-time moment has passed with neither a receipt nor a claim of its run.
+ONCE_UNSEEN = '时刻已过，未见运行记录'
 
 
 def family_members(valid, family):
@@ -92,12 +114,17 @@ def slots(expr, tz, minute, floor):
 
     Unsupported calendars are unknown; no guessed default cadence or manual backfill.
     Iterate UTC instants so repeated or nonexistent local times remain real instants.
+    Returns the last and next slots and whether the last one is settled: found,
+    or no slot between the activation floor and `minute` because the scan
+    reached the floor. A floor beyond the scan leaves the last slot unknown.
     """
     fields = expr.split()
     if len(fields) != 5:
         raise ValueError('unsupported cron')
     allowed = [_field(t,*bounds) for t,bounds in zip(fields,((0,59),(0,23),(1,31),(1,12),(0,7)))]
-    zone = ZoneInfo(tz)
+    zone = schedule_zone(tz)
+    if zone is None:
+        raise ValueError('unknown schedule zone')
     now = date(minute)
     start = date(floor)
     def matches(stamp):
@@ -106,19 +133,57 @@ def slots(expr, tz, minute, floor):
         dom_ok, dow_ok = local.day in allowed[2], dow in allowed[4] or (dow == 0 and 7 in allowed[4])
         day_ok = dom_ok or dow_ok if fields[2] != '*' and fields[4] != '*' else dom_ok and dow_ok
         return local.minute in allowed[0] and local.hour in allowed[1] and local.month in allowed[3] and day_ok
-    last, upcoming = None, None
+    last, upcoming, floored = None, None, False
     for offset in range(8*24*60 + 1):
-        if last is None:
+        if last is None and not floored:
             prior = now - timedelta(minutes=offset)
-            if prior >= start and matches(prior):
+            if prior < start:
+                floored = True
+            elif matches(prior):
                 last = prior
         if upcoming is None:
             future = now + timedelta(minutes=offset + 1)
             if future >= start and matches(future):
                 upcoming = future
-        if upcoming is not None and (last is not None or now-timedelta(minutes=offset) < start):
+        if upcoming is not None and (last is not None or floored):
             break
-    return last, upcoming
+    return last, upcoming, last is not None or floored
+
+
+def _at(job):
+    """A one-time job's moment as written, or None for a recurring job or an unknown plan."""
+    schedule = job.get('schedule')
+    return schedule.get('at') if isinstance(schedule, dict) else None
+
+
+# Triggers of the schedule itself; only they run a one-time job's round.
+SCHEDULED_TRIGGERS = ('cron', 'reconcile')
+
+
+def _once_round(job, run):
+    """Whether `run` is a one-time job's round: this definition, exactly its moment, started by the schedule."""
+    try:
+        return (isinstance(run, dict) and run.get('trigger') in SCHEDULED_TRIGGERS
+                and run.get('definitionHash') == job['state'].get('definitionHash')
+                and date(run.get('scheduledFor')) == date(_at(job)))
+    except ValueError:
+        return False
+
+
+def _once_waiting(job, now):
+    """The deferred receipt a one-time row stands for while its round waits or is retried, or None.
+
+    Only the round's own receipt (`_once_round`: this definition, exactly the
+    moment, started by the schedule), current and deferred, of an enabled job
+    whose definition is verified. The row then shows 「等待重试」, or 排队中 /
+    执行中 when the live run is that round's retry; a live run of anything else
+    changes neither. `stage` decides the wait and `shown_run` leaves the receipt
+    out of what is owed by this one call, so both judge the same record.
+    """
+    if _at(job) is None or not job.get('enabled') or not job.get('definition_verified'):
+        return None
+    raw, _, _, _, stale = _round(job, now)
+    return raw if raw is not None and not stale and raw.get('deferred') and _once_round(job, raw) else None
 
 
 def _receipt(job, now):
@@ -127,7 +192,7 @@ def _receipt(job, now):
     if not isinstance(raw, dict) or not raw.get('runId') or raw.get('definitionHash') != state.get('definitionHash'):
         return None
     try:
-        if not date(state['activatedAt']) <= date(raw['startedAt']) <= date(raw['finishedAt']) <= now:
+        if not date(state['activatedAt']) <= date(raw['startedAt']) <= date(raw['finishedAt']) <= _clock(job, now):
             return None
         if raw.get('status') not in ('ok','error','timeout'):
             return None
@@ -138,23 +203,93 @@ def _receipt(job, now):
 
 
 
+def _clock(job, now):
+    """The instant the node's scheduler state was read; receipts, the due slot and the next slot
+    are all judged there, not at the later render."""
+    try:
+        return date(job['observed_at'])
+    except (KeyError, ValueError):
+        return now
+
+
 def _round(job, now):
-    """This definition's receipt, the due and next slots, and whether the receipt is an earlier round's."""
+    """This definition's receipt, the due and next slots, whether the due slot is known,
+    and whether the receipt is not proven to be this round's.
+
+    The due slot is the one at the source's own observation: a slot that
+    falls after the read, while peers are still being read, has no facts yet.
+    It is known only where the projection settles it; with `due` None it then
+    means no slot since activation. An unknown activation, plan, or a last
+    slot beyond the projection leaves it unknown, and then no receipt is this round's.
+    """
     state = job['state']
     raw = _receipt(job, now)
     floor = state.get('activatedAt')
+    clock = _clock(job, now)
     try:
-        if date(floor) > now:
+        if date(floor) > clock:
             raise ValueError('future activation')
-        due, upcoming = slots(job['schedule']['expr'], job['schedule']['tz'],
-            now.replace(second=0, microsecond=0).isoformat(), floor)
+        if _at(job) is not None:
+            # A one-time job is a plan of one slot, its moment; a zone outside the contract is an unknown plan.
+            if schedule_zone(job['schedule'].get('tz')) is None:
+                raise ValueError('unknown schedule zone')
+            at = date(_at(job))
+            due, upcoming, known = (at if at <= clock else None), (at if at > clock else None), True
+        else:
+            due, upcoming, known = slots(job['schedule']['expr'], job['schedule']['tz'],
+                clock.replace(second=0, microsecond=0).isoformat(), floor)
     except (ValueError, KeyError, TypeError):
         due = upcoming = None
+        known = False
     try:
-        stale = raw is not None and due is not None and (not raw.get('scheduledFor') or date(raw['scheduledFor']) < due)
+        stale = raw is not None and (not known or due is not None and (
+            not raw.get('scheduledFor') or date(raw['scheduledFor']) < due))
     except ValueError:
         stale = True
-    return raw, due, upcoming, stale
+    return raw, due, upcoming, known, stale
+
+
+def _round_before(job, raw, due):
+    """Whether the last receipt is exactly the round of the plan's slot right before `due`.
+
+    Otherwise a job whose period is shorter than the start window would look
+    like it is starting with its scheduler stopped, and an older receipt would
+    stand in for a round never claimed. A first round after activation, or a
+    previous slot beyond the bounded projection (e.g. a monthly plan), cannot
+    be confirmed. A receipt names no trigger source: a cron or reconciliation
+    run records its slot, an event run the minute it started, a manual run
+    none. So the receipt is that round's only where `scheduledFor` is exactly
+    that slot; an event run between two slots is no round's.
+    """
+    if raw is None or due is None or _at(job) is not None:
+        # A one-time job has no round before its moment to have been the last one.
+        return False
+    try:
+        before, _, _ = slots(job['schedule']['expr'], job['schedule']['tz'],
+            (due - timedelta(minutes=1)).isoformat(), job['state']['activatedAt'])
+        return before is not None and date(raw['scheduledFor']) == before
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def _starting(job, raw, due, now):
+    """Whether the due slot is still inside its start window with the round before it received."""
+    return due is not None and _clock(job, now) < due + START_WINDOW and _round_before(job, raw, due)
+
+
+def _before_on_time(job, raw, due, now, spec):
+    """Whether the round right before `due` has its own receipt and is green, judged at its own slot.
+
+    The same rules as any round apply (delivery, checks, declared skips), read
+    as the state stood just before `due`; a round that ended after `due` is
+    not yet in it, so it is not on time.
+    """
+    if not _round_before(job, raw, due):
+        return False
+    prior = dict(job, current_run_live=False, observed_at=(due - timedelta(microseconds=1)).isoformat(),
+                 state={k: v for k, v in job['state'].items() if k != 'currentRun'})
+    color, status = stage(prior, now, spec)[:2]
+    return color == 'green' and status != DUE
 
 
 def outcome(result):
@@ -166,62 +301,102 @@ def outcome(result):
     return '核验失败' if result.get('verifyStatus') == 'failed' else '执行失败'
 
 
+# A live run that is not a one-time job's round is said apart from the round.
+OTHER_RUN = '另有一次运行仍在进行，不属本轮（旧定义、其他时刻或非计划触发）'
+
+
 def stage(job, now, spec=None):
     """This round's colour, status text, detail, latest result timestamp, next plan.
 
     Only the current definition's current round speaks here; earlier unsettled
-    rounds and history gaps are `history`, never this status.
+    rounds and history gaps are `history`, never this status. A one-time job's
+    round is in flight only when the live run is that round (`_once_round`).
     """
+    if (job.get('enabled') and job.get('current_run_live') and _at(job) is not None
+            and not _once_round(job, job['state'].get('currentRun'))):
+        color, status, reason, latest, next_at = _stage(dict(job, current_run_live=False), now, spec)
+        return color, status, '；'.join(part for part in (reason, OTHER_RUN) if part), latest, next_at
+    return _stage(job, now, spec)
+
+
+def _stage(job, now, spec):
     spec = spec or {}
     state = job['state']
     if not job['enabled'] and job.get('current_run_live'):
         return 'orange','暂停后仍有运行','暂停配置不等于上一轮已停止；本次观察不干预在途执行。',None,None
     if not job['enabled']:
-        return 'gray','未运行 · 待恢复','该技术阶段尚未恢复；此次发布不改变调度。',None,None
+        return 'gray','暂停待恢复','',None,None
     if not job.get('definition_verified'):
         # The reader names a missing check dependency; it never stands in for a match.
         reason = job.get('definition_reason')
         return 'orange','配置待核验',reason if isinstance(reason,str) and reason else '尚不能确认运行记录属于当前任务定义。',None,None
-    raw, due, upcoming, stale = _round(job, now)
+    raw, due, upcoming, known, stale = _round(job, now)
     latest = raw.get('finishedAt') if raw else None
     next_at = upcoming.isoformat() if upcoming else None
     if job.get('current_run_live'):
-        phase = state.get('currentRun',{}).get('phase')
-        return 'orange','排队中' if phase == 'queued' else '执行中','当前已登记运行仍由同一调度进程承载。',latest,next_at
-    if raw and not stale and raw.get('deferred'):
-        # Relay marks a round deferred only while its slot is planned to run again.
-        return 'orange','等待重试','本轮主动延期，尚未完成业务交付。',latest,next_at
+        # On time only for this slot's own run with the round right before it received and green.
+        current = state.get('currentRun') or {}
+        queued = current.get('phase') == 'queued'
+        try:
+            this_slot = due is not None and date(current.get('scheduledFor')) == due
+        except ValueError:
+            this_slot = False
+        if this_slot and _before_on_time(job, raw, due, now, spec):
+            return 'green',ON_TIME_QUEUED if queued else ON_TIME_RUNNING,'',latest,next_at
+        return 'orange','排队中' if queued else '执行中','',latest,next_at
+    if raw and not stale and raw.get('deferred') and (_at(job) is None or _once_waiting(job, now) is not None):
+        # Relay marks a round deferred only while its slot is planned to run again;
+        # a one-time job's wait is only its round's own receipt.
+        return 'orange','等待重试','',latest,next_at
     if raw and not stale and raw['status'] in ('error','timeout'):
-        return 'red',outcome(raw),'当前定义下的本轮失败已被任务自身记录。',latest,next_at
-    if due is None and upcoming is not None:
-        return 'green','按计划待执行','当前生效计划尚未到本轮执行时间，不代表已经完成。',latest,next_at
+        return 'red',outcome(raw),CAPTION_FAILED if raw.get('captionStatus') == 'failed' else '',latest,next_at
+    if stale or (raw is None and due is not None):
+        if _starting(job, raw, due, now):
+            if _before_on_time(job, raw, due, now, spec):
+                return 'green',ON_TIME_RUNNING,'',latest,next_at
+            return 'orange','执行中','',latest,next_at
+    if known and due is None:
+        # The scan reached activation without a slot: the first round is confirmed not yet due.
+        return 'green',DUE,'',latest,next_at
+    if raw is None and known and _at(job) is not None:
+        # Whether a passed moment is still run is the scheduler's to decide; the row only says what it sees.
+        if state.get('onceFiredFor') == _at(job):
+            return 'orange','结果待核验','调度器已认领这一次，未见运行结果；不会用历史记录补猜。',None,None
+        return 'orange',ONCE_UNSEEN,'',None,None
     if raw is None:
-        return 'orange','结果待核验','缺少与当前定义绑定的运行结果；不会用历史错误或退出码补猜。',None,next_at
+        return ('orange','结果待核验',UNKNOWN_SLOT if not known else
+                '缺少与当前定义绑定的运行结果；不会用历史错误或退出码补猜。',None,next_at)
     if stale:
         prior = raw.get('scheduledFor') or raw.get('finishedAt')
         try:
             when = date(prior).astimezone(DISPLAY_TZ).strftime('%m-%d %H:%M')
         except ValueError:
             when = '时间无效'
-        known = outcome(raw) if raw['status'] in ('error','timeout') else '已结束'
-        return 'orange','本轮结果待核验',f'最后已知结果属于上一轮（{when} {known}），不代表本轮。',latest,next_at
+        result = outcome(raw) if raw['status'] in ('error','timeout') else '已结束'
+        if not known:
+            return 'orange','本轮结果待核验',f'{UNKNOWN_SLOT}最后已知结果（{when} {result}）不能确认属于本轮。',latest,next_at
+        return 'orange','本轮结果待核验',f'最后已知结果属于上一轮（{when} {result}），不代表本轮。',latest,next_at
     if raw.get('skipped') and raw.get('reasonCode') == 'automatic_paused':
-        return 'gray','未运行 · 未获许可','任务已启用，但未登记执行许可；调度器到点拦下，本轮没有执行。',latest,next_at
+        return 'gray',NOT_PERMITTED,'',latest,next_at
     if raw.get('skipped') and raw.get('reasonCode') == 'wake_delivered':
         # A wake job starts no session of its own; what the woken session does is its WI's record.
-        return 'green','已唤醒','已把任务说明交给握着该 WI 的会话；办理结果看该 WI 的记录。',latest,next_at
+        return 'green','已唤醒','',latest,next_at
     if raw.get('skipped') and raw.get('reasonCode') == 'wake_not_delivered':
         reminded = raw.get('deliveryStatus') == 'sent'
-        return ('orange','未送达','没有会话握着该 WI，本轮唤醒未送达；'
+        return ('orange','未送达','没有会话握着该 WI，或握着它的会话没接下这一轮，本轮唤醒未送达；'
                 + ('已提醒负责人。' if reminded else '提醒也未发出。'),latest,next_at)
+    if raw.get('skipped') and raw.get('reasonCode') == 'wake_unknown':
+        # Relay took the wake or did not answer, and did not confirm the turn started in time.
+        return ('orange','结果未知','唤醒已发给 Relay，但没在时限内确认会话开始处理，可能已送达；'
+                '确认时限内未发提醒，随后确认被拒收才补发提醒。',latest,next_at)
     if raw.get('skipped') and job.get('skip_allowed'):
         summary = raw.get('skipSummary')
         declared = spec.get('skip')
         if declared and isinstance(summary, str):
             if declared.get('attention') and re.search(declared['attention'], summary):
                 return 'orange',declared['attention_status'],declared['attention_detail'],latest,next_at
-            return 'green',declared['status'],declared['detail'],latest,next_at
-        return 'green','按约定无需执行','原任务记录本轮符合预先声明的静默/跳过条件。',latest,next_at
+            return 'green',declared['status'],'',latest,next_at
+        return 'green',SKIPPED,'',latest,next_at
     if raw.get('executionStatus') != 'ok':
         return 'orange','结果待核验','运行结束，但缺少明确的执行结果。',latest,next_at
     return checked(job, raw, spec, latest, next_at)
@@ -230,10 +405,21 @@ def stage(job, now, spec=None):
 # Each configured check needs its own receipt in this same-definition round's result.
 CHECKS = (('requires_artifact', '产物检查', lambda raw: raw.get('artifactVerified') is True),
           ('requires_verify', '核验命令', lambda raw: raw.get('verifyStatus') == 'passed'))
-# A Feishu document's template caption goes out as a separate best-effort text
-# whose result the scheduler keeps no receipt of; a captionPath text, or a
-# Telegram caption on the document itself, is inside the delivery receipt.
-UNRECEIPTED_CAPTION = {('feishu_document', 'text')}
+# A Feishu document's template caption goes out as a separate text with its own
+# receipt (`captionStatus`); a round recorded by an older scheduler has none. A
+# captionPath text, or a Telegram caption on the document itself, is inside the
+# delivery receipt.
+
+
+def _separate_caption(job):
+    """Whether this Feishu document's delivery needs the template caption's own receipt.
+
+    The reader states `template_caption` true or false. An older reader has no
+    such field and cannot rule a template caption out: it names only the
+    captionPath (`file`) when both are set, and skips a whitespace-only
+    template the scheduler still sends; so its rounds need the receipt too.
+    """
+    return job['delivery'] == 'feishu_document' and job.get('template_caption') is not False
 
 
 def checked(job, raw, spec, latest, next_at):
@@ -247,7 +433,10 @@ def checked(job, raw, spec, latest, next_at):
     if delivers:
         if raw.get('deliveryStatus') != 'sent':
             return 'orange','投递待核验','执行结束，尚无本轮成功投递凭据。',latest,next_at
-        caption_gap = (job['delivery'], job.get('caption')) in UNRECEIPTED_CAPTION
+        separate = _separate_caption(job)
+        if separate and raw.get('captionStatus') == 'failed':
+            return 'red','交付失败',CAPTION_FAILED,latest,next_at
+        caption_gap = separate and raw.get('captionStatus') != 'sent'
         proven.append('投递出口记录成功' + ('（含说明文字）' if job.get('caption') else ''))
     configured = [(name, passed) for key, name, passed in CHECKS if job.get(key)]
     missing = [name for name, passed in configured if not passed(raw)]
@@ -258,19 +447,17 @@ def checked(job, raw, spec, latest, next_at):
     if checks:
         proven.append(f'{checks}本轮通过')
     if not proven:
-        return 'green',UNCHECKED,'程序正常结束；本任务尚未配置可验证的业务结果检查（已知缺口），不代表产出已核验。',latest,next_at
+        return 'green',UNCHECKED,NO_CHECK,latest,next_at
+    # The delivery line repeats the status; only further checks are this row's own fact.
+    further = proven[1:] if delivers else proven
     if delivers and caption_gap:
-        # A known platform gap, not this round's outcome: once every configured
-        # check passed, the colour follows the document.
-        return ('green','文档已送达','；'.join(['文档已送达'] + proven[1:]) + '；同段说明文字由调度器另发且不保存送达回执（已知缺口），'
-                '不能单独确认文字送达。',latest,next_at)
-    unproven = spec.get('unproven') or []
-    if unproven:
-        return ('green','部分已核验',f"{'；'.join(proven)}；{'、'.join(unproven)}没有生产者回执（已知缺口），"
-                '不能据此确认这部分完成。',latest,next_at)
-    if delivers:
-        return 'green','已送达','；'.join(proven) + '；不等同于人类已验收内容质量。',latest,next_at
-    return 'green','本轮已核验',f'原任务配置的{checks}本轮通过。',latest,next_at
+        # A round without the caption's receipt (older scheduler or reader):
+        # once every configured check passed, the colour follows the document.
+        return 'green','文档已送达','；'.join(further + [NO_CAPTION_RECEIPT]),latest,next_at
+    if spec.get('unproven'):
+        gap = f"{'、'.join(spec['unproven'])}没有生产者回执，只能确认已核验的部分"
+        return 'green','部分已核验','；'.join(further + [gap]),latest,next_at
+    return 'green','已送达' if delivers else '本轮已核验','；'.join(further),latest,next_at
 
 
 HISTORY_SHOWN = 3
@@ -293,7 +480,6 @@ def history(site, job, now, shown=None):
     runId) is left out; every other copy and status keeps all unsettled rounds.
     """
     state = job['state']
-    raw, _, _, stale = _round(job, now)
     owed, old, invalid = [], [], 0
     for prior in state.get('unresolvedResults', []):
         if not isinstance(prior, dict):
@@ -330,16 +516,11 @@ def history(site, job, now, shown=None):
 
 
 def _history_fields(lines):
-    """Row fields for history kept apart from this round's status."""
+    """Row fields for history kept apart from this round's status; the query interface reads them, the card does not."""
     if not lines:
         return dict(history='', note='', attention=False)
     return dict(history='\n'.join(lines), attention=True,
                 note=f'另有 {len(lines)} 项历史待核销，不计入本期状态')
-
-
-def _with_history(progress, lines):
-    """The App shows progress on expanding a row; history goes there, apart from this round."""
-    return progress + ('\n历史（不计入本期）：\n' + '\n'.join(lines) if lines else '')
 
 
 def _executable(source, job):
@@ -380,15 +561,24 @@ def _safe_stage(job, now, spec=None):
 
 
 def shown_run(job, result, now):
-    """The runId of the failed current receipt a displayed stage result shows, or None."""
+    """The runId of the failed current receipt a displayed stage result shows, or None.
+
+    A one-time job's round waiting for its subscription limit, or retried now,
+    is shown by its row: the receipt `_once_waiting` names is that round's, not
+    an earlier one owed, whatever else runs beside it.
+    """
     try:
-        raw, _, _, stale = _round(job, now)
+        waiting = _once_waiting(job, now)
+        raw, _, _, _, stale = _round(job, now)
     except (KeyError, TypeError, ValueError, AttributeError):
         return None
-    if (raw is None or stale or result[0] != 'red' or raw.get('status') not in ('error', 'timeout')
-            or result[1] != outcome(raw)):
+    if waiting is not None:
+        return waiting.get('runId')
+    if raw is None or stale or raw.get('status') not in ('error', 'timeout'):
         return None
-    return raw.get('runId')
+    if result[0] == 'red' and result[1] == outcome(raw):
+        return raw.get('runId')
+    return None
 
 
 def _safe_history(site, job, now, shown=None):
@@ -410,8 +600,8 @@ def _found(valid, job_id):
 
 
 # A service speaks with its weakest stage: proven failure, evidence to check,
-# a round in progress, a stage still due, then a completed stage.
-GREEN_PENDING = {'按计划待执行'}
+# a round in progress, a stage still due or on time and in progress, then a completed stage.
+GREEN_PENDING = {DUE}
 
 
 def _weight(result):
@@ -422,7 +612,7 @@ def _weight(result):
         return 2 if status in RUNNING else 1
     if color == 'gray':
         return 2.5  # Not run: weaker than any green, still after every orange.
-    return 3 if status in GREEN_PENDING else 4
+    return 3 if status in GREEN_PENDING or status in ON_TIME else 4
 
 
 def _draft(job, result, now):
@@ -446,15 +636,15 @@ def aggregate(results, now):
         proof = (spec or {}).get('proven_by')
         if proof in delivered and _draft(job, result, now):
             result = delivered[proof]
-        judged.append((site, job, result))
-    return sorted(judged, key=lambda item: (_weight(item[2]), item[1]['id'], item[0]))[0][2]
+        judged.append((site, job, spec, result))
+    return sorted(judged, key=lambda item: (_weight(item[3]), item[1]['id'], item[0]))[0][3]
 
 
 def folded_row(valid, now, pause, spec, members):
     """One row for a family of jobs; `members` maps each job id to (label, owner)."""
     unit, count = spec['unit'], spec['count']
     complete = set(valid) == SITES
-    owners, problems, paused, results, sites, past, schedules = set(), [], [], [], [], [], []
+    owners, problems, paused, results, sites, past, schedules, running, waiting = set(), [], [], [], [], [], [], [], []
     for job_id, (label, owner) in sorted(members.items()):
         found = _found(valid, job_id)
         active = [(site, j) for site, j in found if j.get('enabled') is True]
@@ -478,6 +668,11 @@ def folded_row(valid, now, pause, spec, members):
         # A member that did not run (gray) is no more a success than a failure.
         if result[0] in ('red', 'gray') or (result[0] == 'orange' and result[1] not in RUNNING):
             problems.append((label, site, result, job.get('schedule')))
+        elif result[0] == 'orange':
+            running.append(label)
+        elif result[1] in GREEN_PENDING:
+            # Before its first slot a member has no round to be on time in.
+            waiting.append(label)
     red = [p for p in problems if p[2][0] == 'red']
     idle = [p for p in problems if p[2][0] == 'gray']
     pending = len(problems) - len(red) - len(idle)
@@ -504,7 +699,7 @@ def folded_row(valid, now, pause, spec, members):
         color, status = ('red', f'{len(red)} {unit}有失败') if red else ('orange', '来源待核验')
         reason = _missing(valid) + ' 来源不可读取，' + spec['partial'] + (' 已读取节点中' + summary if problems else '')
     elif not owners:
-        color, status, reason = 'gray', '未运行 · ' + pause['reason'], spec['idle']
+        color, status, reason = 'gray', '暂停' + pause['reason'], spec['idle']
     elif problems:
         color = 'red' if red else 'orange' if pending else 'gray'
         if len(problems) == 1:
@@ -514,25 +709,35 @@ def folded_row(valid, now, pause, spec, members):
         else:
             status = tally
         reason = problems[0][2][2] if len(problems) == 1 else summary
+    elif running:
+        # A round still in progress is not late, nor yet proven on time.
+        color, status, reason = 'orange', '执行中', f"{'、'.join(running)} 本轮尚无回执"
+    elif waiting:
+        # On time only where every executable member's current round has its receipt.
+        color = 'green'
+        status = (DUE if len(waiting) == len(results) else
+                  f'{waiting[0]} {DUE}' if len(waiting) == 1 else f'{len(waiting)} {unit}{DUE}')
+        reason = f"{'、'.join(waiting)} 启用后第一轮尚未到点"
     else:
         clock = datetime.fromisoformat(latest.replace('Z', '+00:00')).astimezone(DISPLAY_TZ).strftime('%H:%M') if latest else ''
-        color, status = 'green', (clock + ' 全部按时').strip()
-        reason = spec['calm']
+        color, status, reason = 'green', (clock + ' 全部按时').strip(), ''
     lines = [f'{label} · {site} · {result[1]}' for label, site, result, _ in problems]
     if paused:
         lines.append('未启用：' + '、'.join(paused))
-    plans = '；'.join(f"{label} {plan['expr']} ({plan['tz']})" for label, _, _, plan in problems if isinstance(plan, dict))
+    plans = '；'.join(f"{label} {plan_text(plan)}" for label, _, _, plan in problems if isinstance(plan, dict))
     observed = min((date(s['observed_at']) for s in valid.values()), default=now)
     past_fields = _history_fields(past)
     past_fields['attention'] = past_fields['attention'] or bool(problems)
     return dict(id=spec['id'], title=f"{spec['title']} · {len(owners)} 个 Agent", owner='各 Agent', color=color,
         status=status, reason=reason, expectation=spec['expectation'],
-        plan=plans or '各 Agent 按各自登记的计划运行', progress=_with_history('\n'.join(lines) or spec['empty'], past),
+        plan=plans or '各 Agent 按各自登记的计划运行', progress='\n'.join(lines),
+        # A family is inactive only when no member runs; one that runs keeps the row in its purpose.
+        idle=color == 'gray' and all(r[0] == 'gray' for r in results),
         next_at=next_at, last_result_at=latest, reference=','.join(sorted(members)),
         node=','.join(dict.fromkeys(sites)) or '未运行', mapping='',
         source_at=observed.isoformat(), expires_at=(observed+timedelta(seconds=MAX_AGE)).isoformat(),
         coverage=f'已读 {len(valid)}/{len(SITES)} 个节点的任务来源', decision_ref=pause['source_ref'],
-        **family_plan(schedules), **past_fields)
+        **family_plan(schedules, now), **past_fields)
 
 
 def _permitted(source, job):
@@ -540,6 +745,19 @@ def _permitted(source, job):
     permission = control.get('entries', {}).get('job:' + job['id'], {})
     return (job['enabled'] and control.get('automatic_enabled') is True
             and permission.get('enabled') is True and permission.get('owner') == job['owner'])
+
+
+# A one-time job that succeeded leaves the board this long after its moment.
+ONCE_DONE_SHOWN = timedelta(hours=24)
+
+
+def _once_done(job, result, now):
+    """A one-time job whose single run ended green and whose moment is long past: finished, nothing to show."""
+    try:
+        at = date(job['schedule']['at'])
+    except (KeyError, TypeError, ValueError):
+        return False
+    return result[0] == 'green' and result[1] != DUE and at + ONCE_DONE_SHOWN <= now
 
 
 def _valid_sources(document, now):
@@ -564,13 +782,122 @@ def _valid_sources(document, now):
                 continue
             if len({j['id'] for j in jobs}) != len(jobs):
                 continue
-            valid[source['site']] = source
+            # Each job carries its source's observation, the instant its round is judged at.
+            valid[source['site']] = dict(source, jobs=[dict(j, observed_at=source['observed_at']) for j in jobs])
     except (ValueError, TypeError, KeyError):
         return {}
     return valid
 
 
-def service_row(service, valid, now, pause):
+SYNC_ID = 'checkout-follow'
+# The convergence script's kinds of local change (`blocked_paths[].kind`).
+KINDS = {'tracked': '未提交修改', 'untracked': '未提交文件'}
+# The convergence script's own reasons; any other is to be checked.
+SYNC_REASONS = ((re.compile(r'^local main has commits that are not on GitHub'), '本地 main 有未推送到 GitHub 的提交'),
+                (re.compile(r'^local main and GitHub main have diverged'), '本地 main 与 GitHub main 分叉'),
+                (re.compile(r'^fetch failed'), '拉取 GitHub main 失败'),
+                (re.compile(r'^checkout is on (.+), not main$'), '检出在 {0} 分支，不在 main'),
+                (re.compile(r'^(?:path is a linked worktree|path is not the repository root|origin is not the registered)'),
+                 '该目录不是登记的共享检出'))
+SHOWN_PATHS = 3
+
+
+def visible(path):
+    """A file name as one line of text: controls, line or paragraph separators and format characters escaped."""
+    return ''.join({'\n': '\\n', '\t': '\\t', '\r': '\\r'}.get(c) or (
+        f'\\u{ord(c):04x}' if unicodedata.category(c) in ('Cc', 'Cf', 'Zl', 'Zp') else c) for c in path)
+
+
+def path_owner(repository, path, workspaces):
+    """(Agent or None, path shown from its workspace) for a repository-relative path, by the registry."""
+    prefix = next((inner for _, slug, inner in REPOSITORIES if slug.lower() == repository.lower()), None)
+    if prefix is None or not workspaces:
+        return None, path
+    full = prefix + path
+    home = max((w for w in workspaces if full.startswith(w)), key=len, default=None)
+    if home is None:
+        return None, path
+    return workspaces[home], home.rstrip('/').rsplit('/', 1)[-1] + '/' + full[len(home):]
+
+
+def blocker(site, root, workspaces):
+    """One blocked or failed shared checkout: node, repository, and whose change in what form blocks it."""
+    head = f"{site} · {root['repository'].rsplit('/', 1)[-1]}："
+    reason = root.get('reason') or ''
+    if root['status'] == 'failed':
+        return head + f"同步出错（{reason or '原因未记'}）"
+    # Paths come only from the script's structured list; Git's words name nobody.
+    found = root.get('blocked_paths')
+    if isinstance(found, list) and found and all(
+            isinstance(e, dict) and isinstance(e.get('path'), str) and e.get('kind') in KINDS for e in found):
+        owners = {}
+        for entry in found:
+            agent, shown = path_owner(root['repository'], entry['path'], workspaces)
+            # Unregistered changes are one group whatever their kind.
+            owners.setdefault((agent, KINDS[entry['kind']] if agent else None), []).append(visible(shown))
+        parts = []
+        for (agent, kind), shown in owners.items():
+            who = (f'{_name(agent)} 工作区的{kind}' if agent else
+                   '未登记的改动' if workspaces is not None else '归属不可读的改动')
+            more = ' 等' if len(shown) > SHOWN_PATHS else ''
+            parts.append(f"{who}与 main 冲突（{'、'.join(shown[:SHOWN_PATHS])}{more}）")
+        return head + '，'.join(parts) + ('（路径清单被截断，可能还有其它挡路改动）' if root.get('blocked_paths_truncated') else '')
+    for pattern, text in SYNC_REASONS:
+        match = pattern.search(reason)
+        if match:
+            return head + text.format(*match.groups())
+    # An older script's receipt, or a refusal no local change explains: Git's text is not parsed for paths.
+    return head + '挡路原因待核验：回执没有结构化的挡路路径，无法确认是哪些文件、归谁'
+
+
+def sync_blockers(valid, raw, workspaces):
+    """What blocked each node's shared checkouts in the round `raw` records, as far as it is proven.
+
+    A node's convergence receipt speaks for that round only when it carries
+    that round's run id (`relay_run_id`, the gate's `RELAY_JOB_RUN_ID`): the
+    manual entry and other rounds write the same file, so a time inside the
+    round proves nothing. A node read by an older reader exports no receipt
+    and says nothing.
+    """
+    run = raw.get('runId')
+    named, unbound, unreadable = [], [], []
+    for site in SOURCE_SITES:
+        if site not in valid or 'checkout_sync' not in valid[site]:
+            continue
+        sync = valid[site]['checkout_sync']
+        if not isinstance(sync, dict) or sync.get('status') != 'available':
+            unreadable.append(site)
+        elif not isinstance(run, str) or not run or sync.get('relay_run_id') != run:
+            unbound.append(site)
+        else:
+            named.extend(blocker(site, root, workspaces) for root in sync.get('roots') or []
+                         if isinstance(root, dict) and isinstance(root.get('repository'), str)
+                         and root.get('status') in ('blocked', 'failed'))
+    lines = list(named)
+    if unbound:
+        lines.append(f"挡路原因待核验：{'、'.join(unbound)} 最近的同步回执不带该轮运行号，不能确认属于该轮")
+    if unreadable:
+        lines.append(f"{'、'.join(unreadable)} 的同步回执不可读")
+    return lines
+
+
+def _sync_reason(reason, results, valid, now, workspaces):
+    """The checkout row's reason, naming what blocks each node where its shown round failed or skipped on a block."""
+    for _, job, spec, result in results:
+        raw = _receipt(job, now)
+        attention = (spec or {}).get('skip') or {}
+        blocked = raw is not None and (raw.get('status') in ('error', 'timeout') or (
+            raw.get('skipped') and attention.get('attention') and isinstance(raw.get('skipSummary'), str)
+            and re.search(attention['attention'], raw['skipSummary'])))
+        if not blocked or not (result[0] == 'red' or result[1] in (attention.get('attention_status'), '本轮结果待核验')):
+            continue
+        lines = sync_blockers(valid, raw, workspaces)
+        if lines:
+            reason += '；'.join(lines) + '。'
+    return reason
+
+
+def service_row(service, valid, now, pause, workspaces=None):
     """One service row: its stages' current round, mapping differences and history, apart."""
     complete = set(valid) == SITES
     entries, diffs, copies, gaps = [], [], [], []
@@ -589,9 +916,9 @@ def service_row(service, valid, now, pause):
             if j.get('owner') != owner:
                 conflict = True
                 diffs.append(f"{job_id} 负责人：目录为 {owner}，{site} 实际为 {j.get('owner')}")
-            gap = _permission_gap(valid[site], j)
-            if gap:
-                gaps.append(gap)
+            lack = _permission_gap(valid[site], j)
+            if lack:
+                gaps.append(lack)
         if not found and complete:
             diffs.append(f'{job_id} 未在任何节点配置')
         copies.extend((site, j, '') for site, j in found)
@@ -626,31 +953,35 @@ def service_row(service, valid, now, pause):
         color, status, reason = (known_red[:3] if known_red else ('orange', '来源待核验',
             f'{_missing(valid)} 来源不可读取，不能确认该服务的阶段是否在其上运行；不从已知暂停推断全部仍暂停。'))
     elif not activated:
-        color, status, reason = (('gray', '未运行 · 未获许可', f"任务已启用但未获执行许可：{'；'.join(gaps)}；Stats 不自动登记。")
-            if gaps else ('gray', '未运行 · ' + pause['reason'], '已决定恢复，改造完成前暂停；Stats 不自动启用。'))
+        decided = str(pause.get('decision_date', ''))[5:]
+        color, status, reason = (('gray', NOT_PERMITTED, f"缺执行许可：{'；'.join(gaps)}")
+            if gaps else ('gray', '暂停' + pause['reason'],
+                          f"{decided} 决定恢复，" + ('尚未启用' if any(_found(valid, s['job']) for s in service['stages']) else '至今未部署')))
     elif len(activated) != len(service['stages']):
         color, status, reason = known_red[:3] if known_red else ('orange', '部分阶段未启用',
             '该服务的部分技术阶段仍暂停' + (f'：{mapping}。' if mapping else '。'))
     else:
         color, status, reason = aggregate(results, now)[:3]
-    details = '\n'.join([f"{site} · {job['id']} · {r[1]}" for site, job, _, r in results]
-                        + ([f'{_missing(valid)} · 来源不可读取'] if not complete and results else []))
-    plan = '；'.join(f"{j['schedule']['expr']} ({j['schedule']['tz']})" for _, j, _ in entries if isinstance(j.get('schedule'), dict))
+    if service['id'] == SYNC_ID and not conflict and not retired_live:
+        reason = _sync_reason(reason, results, valid, now, workspaces)
+    # Stage lines only where a row has more than one stage; one stage is the row itself.
+    details = '\n'.join(([f"{site} · {job['id']} · {r[1]}" for site, job, _, r in results]
+                          if len(service['stages']) > 1 else [])
+                         + ([f'{_missing(valid)} · 来源不可读取'] if not complete and results else []))
+    plan = '；'.join(plan_text(j['schedule']) for _, j, _ in entries if isinstance(j.get('schedule'), dict))
     latest = max((r[3] for *_, r in results if r[3]), default=None)
     next_at = min((r[4] for *_, r in results if r[4]), default=None)
     observed = min((date(s['observed_at']) for s in valid.values()), default=now)
-    progress = (details or '当前没有启用中的技术阶段。') if complete else (details or '节点来源尚未完整读取。')
-    progress = _with_history(progress, past)
     return dict(id=service['id'], title=service['title'], owner=service['owner'], color=color, status=status,
         reason=reason, expectation=service['expectation'],
         plan=plan or ('参考定义尚未部署；当前按迭代安排暂停' if complete and not activated else '未取得有效计划'),
-        progress=progress, next_at=next_at, last_result_at=latest,
+        progress=details, next_at=next_at, last_result_at=latest,
         reference=','.join(spec['job'] for spec in service['stages']),
         node=','.join(dict.fromkeys(site for site, _, _ in activated)) or '未运行', mapping=mapping,
         source_at=observed.isoformat(), expires_at=(observed+timedelta(seconds=MAX_AGE)).isoformat(),
         coverage=f'已读 {len(valid)}/{len(SITES)} 个节点的任务来源', decision_ref=pause['source_ref'],
         **plan_lines([j.get('schedule') for _, j, _ in entries],
-                     ('计划未定', '未部署 · 暂停') if complete else ('计划未知', '来源待核验')),
+                     ('计划未定', '未部署 · 暂停') if complete else ('计划未知', '来源待核验'), now),
         **_history_fields(past))
 
 
@@ -659,7 +990,10 @@ def metrics(document, now):
     valid = _valid_sources(document, now)
     stamps = [date(s['observed_at']) for s in valid.values()]
     observed = min(stamps) if stamps else now
-    rows = [service_row(service, valid, now, cfg['pause']) for service in cfg['services']]
+    workspaces = document.get('agent_workspaces') if isinstance(document, dict) else None
+    if not isinstance(workspaces, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in workspaces.items()):
+        workspaces = None
+    rows = [service_row(service, valid, now, cfg['pause'], workspaces) for service in cfg['services']]
     known = {spec['job'] for service in cfg['services'] for spec in service['stages']}
     known |= {old['job'] for service in cfg['services'] for old in service.get('retired', [])}
     for family in cfg['families']:
@@ -684,42 +1018,40 @@ def metrics(document, now):
                 past = _safe_history(site, job, now)
                 if past:
                     rows.append(dict(id='job:' + site + ':' + job['id'], title=job.get('name') or job['id'],
-                        owner=job['owner'], color='gray', status='未运行 · 已停用',
-                        reason='任务已停用；停用不核销此前未核销的轮次。', expectation='按登记计划运行；本轮结果以任务自身的检查回执为准',
-                        plan=f"{(job.get('schedule') or {}).get('expr')} ({(job.get('schedule') or {}).get('tz')})",
-                        progress=_with_history(f"{site} · {job['id']} · 已停用", past), next_at=None, last_result_at=None,
+                        owner=job['owner'], color='gray', status='已停用', reason='', expectation='',
+                        plan=plan_text(job.get('schedule') or {}),
+                        progress='', next_at=None, last_result_at=None,
                         reference=entry, node=site, source_at=native['observed_at'], expires_at=expires,
                         coverage='实际任务来源', mapping='未归入服务目录',
                         decision_ref=control.get('decision_ref', 'missing_execution_registration'),
-                        **plan_lines([job.get('schedule')], ('计划未知', '')), **_history_fields(past)))
+                        **plan_lines([job.get('schedule')], ('计划未知', ''), now), **_history_fields(past)))
                 continue
             if _permitted(native, job):
                 color, status, reason, latest, next_at = result = _safe_stage(job, now)
                 past = _safe_history(site, job, now, shown_run(job, result, now))
-                schedule = job.get('schedule') or {}
+                if _once_done(job, result, now) and not past:
+                    continue
                 rows.append(dict(id='job:' + site + ':' + job['id'], title=job.get('name') or job['id'],
-                    owner=job['owner'], color=color, status=status, reason=reason,
-                    expectation='按登记计划运行；本轮结果以任务自身的检查回执为准',
-                    plan=f"{schedule.get('expr')} ({schedule.get('tz')})",
-                    progress=_with_history(f"{site} · {job['id']} · {status}", past), next_at=next_at, last_result_at=latest,
+                    owner=job['owner'], color=color, status=status, reason=reason, expectation='',
+                    plan=plan_text(job.get('schedule') or {}),
+                    progress='', next_at=next_at, last_result_at=latest,
                     reference=entry, node=site, source_at=native['observed_at'], expires_at=expires,
                     coverage='实际任务来源', mapping='未归入服务目录', decision_ref=control.get('entries', {}).get(entry, {}).get('decision_ref')
                     or control.get('decision_ref', 'missing_execution_registration'),
-                    **plan_lines([job.get('schedule')], ('计划未知', '')), **_history_fields(past)))
+                    **plan_lines([job.get('schedule')], ('计划未知', ''), now), **_history_fields(past)))
                 continue
             # Without permission nothing runs this round; a withdrawn permission settles no earlier round.
             past = _safe_history(site, job, now)
-            rows.append(dict(id='job:' + site + ':' + job['id'], title='新增任务 · ' + job['id'],
-                owner=job['owner'], color='gray', status='未运行 · 未获许可',
-                reason='任务已启用，但未登记执行许可；调度器到点拦下，不会执行。', expectation='不通过新增入口绕过暂停',
-                plan=job['schedule']['expr'], progress=_with_history('', past).lstrip('\n'), next_at=None, last_result_at=None,
+            rows.append(dict(id='job:' + site + ':' + job['id'], title=job.get('name') or job['id'],
+                owner=job['owner'], color='gray', status=NOT_PERMITTED, reason='', expectation='',
+                plan=(job.get('schedule') or {}).get('expr') or plan_text(job.get('schedule') or {}), progress='', next_at=None, last_result_at=None,
                 reference=entry, node=site, source_at=native['observed_at'], expires_at=expires,
                 coverage='实际任务来源', mapping='未归入服务目录', decision_ref=control.get('decision_ref','missing_execution_registration'),
-                **plan_lines([job.get('schedule')], ('计划未知', '')), **_history_fields(past)))
+                **plan_lines([job.get('schedule')], ('计划未知', ''), now), **_history_fields(past)))
     layout = groups()
     for row in rows:
         job_id = row['reference'][4:] if row['id'].startswith('job:') else None
-        row.update(category(row['id'], job_id, layout))
+        row.update(category(row['id'], job_id, layout, idle=row.pop('idle', row['color'] == 'gray')))
     metric=dict(id=METRIC_ID,capability_id='automation.service_results',status='available',value=rows,
         unit='tasks',window='current',sample_count=len(rows),quality='descriptive',scope='Selected automation services',
         observed_at=observed.isoformat(),reason='暂停是已确认安排；只有有证据的本轮失败才用红色。')

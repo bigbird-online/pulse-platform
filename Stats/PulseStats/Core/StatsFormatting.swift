@@ -40,6 +40,25 @@ enum StatsFormat {
         return value.formatted(.number.grouping(.automatic))
     }
 
+    /// A quota's used share, rounded down so a window with any room left never reads as spent:
+    /// 99.6% used shows "99%", "100%" only at 100. The tiny tolerance absorbs 100 − 49.000000001.
+    /// Menu bar, accessibility labels and panel rows all format quota through this.
+    static func usedPercent(_ used: Double) -> String {
+        guard used.isFinite, used >= 0 else { return unknown }
+        let whole = (used + 1e-9).rounded(.down)
+        guard let value = safeInt(used < 100 ? min(whole, 99) : whole) else { return unknown }
+        return "\(value)%"
+    }
+
+    /// Used share of a window reported as remaining (Antigravity), judged on the raw remainder:
+    /// only exactly 0 left is "100%"; any positive remainder, however small, reads at most "99%".
+    static func usedPercentOfRemaining(_ remaining: Double) -> String {
+        guard remaining.isFinite, (0...100).contains(remaining) else { return unknown }
+        guard remaining > 0 else { return "100%" }
+        guard let value = safeInt(min((100 - remaining + 1e-9).rounded(.down), 99)) else { return unknown }
+        return "\(value)%"
+    }
+
     static func percent(_ value: Double?) -> String {
         guard let rounded = safeInt(value?.rounded()) else { return unknown }
         return "\(rounded)%"
@@ -71,20 +90,6 @@ enum StatsFormat {
         return String(format: "$%.2f", NSDecimalNumber(decimal: value).doubleValue)
     }
 
-    /// Milliseconds → human duration. p50 turn length is minutes-scale.
-    static func duration(milliseconds: Double?) -> String {
-        guard let milliseconds, milliseconds >= 0,
-              let seconds = safeInt((milliseconds / 1000).rounded())
-        else { return unknown }
-        if seconds < 60 { return "\(seconds)秒" }
-        let minutes = seconds / 60
-        let remainder = seconds % 60
-        if minutes < 60 {
-            return remainder == 0 ? "\(minutes)分" : "\(minutes)分\(remainder)秒"
-        }
-        return "\(minutes / 60)小时\(minutes % 60)分"
-    }
-
     static func minutesOnly(milliseconds: Double?) -> String {
         guard let milliseconds, milliseconds >= 0,
               let minutes = safeInt((milliseconds / 60000).rounded())
@@ -92,12 +97,6 @@ enum StatsFormat {
         return minutes <= 0 ? "<1分" : "\(minutes)分"
     }
 
-    /// Share of a total, e.g. output as a fraction of all tokens.
-    static func share(_ part: Int?, of total: Int?) -> String? {
-        guard let part, let total, total > 0 else { return nil }
-        let value = Double(part) / Double(total) * 100
-        return String(format: "%.1f%%", value)
-    }
 
     /// Wall-clock in UTC, matching the aggregation window (spec §3.2 says the
     /// day boundary is UTC and the panel must say so).
@@ -135,6 +134,18 @@ enum StatsFormat {
         return String(format: "%02d-%02d %02d:%02d", month, day, hour, minute)
     }
 
+    /// "14:30" on the same 北京时间 day as `now`, "昨日 23:50" the day before, else "11-26 14:30";
+    /// short enough for a summary tile.
+    static func shortClockBeijing(_ date: Date, now: Date) -> String {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = displayTimeZone
+        let clock = clockBeijing(date)
+        if calendar.isDate(date, inSameDayAs: now) { return String(clock.suffix(5)) }
+        if let yesterday = calendar.date(byAdding: .day, value: -1, to: now),
+           calendar.isDate(date, inSameDayAs: yesterday) { return "昨日 " + clock.suffix(5) }
+        return clock
+    }
+
     /// "40 秒前" / "3 分钟前" — how stale the numbers are, in words.
     ///
     /// Only ever counts forward. A snapshot stamped in the future means the
@@ -152,12 +163,30 @@ enum StatsFormat {
         return "\(hours / 24) 天前"
     }
 
-    static func timeOnlyUTC(_ date: Date?) -> String {
-        guard let date else { return unknown }
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(identifier: "UTC") ?? .gmt
-        let parts = calendar.dateComponents([.hour, .minute], from: date)
-        guard let hour = parts.hour, let minute = parts.minute else { return unknown }
-        return String(format: "%02d:%02d", hour, minute)
+    /// An Agent's name from its registry id, one rule everywhere: the first letter upper-case
+    /// ("hestia" → "Hestia"); an id of one or two letters is an abbreviation, all upper-case
+    /// ("bb" → "BB", as its IDENTITY registers it). The registry carries no display-name field.
+    static func agentName(_ id: String) -> String {
+        guard let first = id.first else { return id }
+        return id.count <= 2 ? id.uppercased() : first.uppercased() + id.dropFirst()
     }
+
+    /// A moment in the detail texts: "11-27 14:30（北京）".
+    static func beijingMinute(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        formatter.dateFormat = "MM-dd HH:mm（北京）"
+        return formatter.string(from: date)
+    }
+
+    /// 子 WI 的编号或标题前加「↳ 」。是否子 WI 只认内核的 `parent`；旧快照没有该字段，当非子 WI。
+    /// `notingParent`：父 WI 不在紧上方时，行尾注明「· 父 wi_xxx」。
+    static func workItem(_ text: String, parent: String?, notingParent: Bool = false) -> String {
+        guard let parent, !parent.isEmpty else { return text }
+        return "↳ " + text + (notingParent ? " " + parentNote(parent) : "")
+    }
+
+    /// 行尾的父 WI 注记「· 父 wi_xxx」；窄行里单独排版，不随正文截断。
+    static func parentNote(_ parent: String) -> String { "· 父 " + parent }
 }

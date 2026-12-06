@@ -1,4 +1,8 @@
+import {TurnCustodyTransferred,type RuntimeKillOptions,type CustodyBatch,type CustodyIntent} from './turn-custody.js';
 import { stripRelaySecrets } from './relay-secrets.js';
+import { CC_CHILD_ENV, CC_CHILD_SETTINGS, CC_DISALLOWED_TOOLS, ccSdkAgentWorktreeGuardHooks } from './cc-session-settings.js';
+import { ccHostHooks } from './session-wi-guard.js';
+import { CC_SESSION_WI_SERVER, CC_SESSION_WI_TOOL, type CcSessionWiMcp } from './cc-session-wi-mcp.js';
 import { resolveClaudeRuntimeModel } from './model-context.js';
 import {spawn as spawnNative,type ChildProcess} from 'node:child_process';
 import {forgetNativeProofOnExit,nativeCoreRuntime,observeNativeSession} from './native-core-runtime.js';
@@ -68,7 +72,7 @@ export async function loadClaudeAgentSdkQuery(
  * strips it from process.env; only an explicit `engineRoute` option sets it.
  */
 import { EventEmitter } from 'node:events';
-import { recordQueuedAtShutdown } from './shutdown-interrupts.js';
+import { persistCustodyStrict, recordQueuedAtShutdown } from './shutdown-interrupts.js';
 import { nextTurnSeq } from './maintenance-barrier.js';
 import type {
   ConversationProcess,
@@ -101,6 +105,7 @@ export interface SdkQueryOptions {
   model?: string;
   pathToClaudeCodeExecutable?: string;
   allowedTools?: string[];
+  disallowedTools?: string[];
   permissionMode?: string;
   cwd?: string;
   env?: Record<string, string | undefined>;
@@ -155,6 +160,13 @@ export interface CcSdkRuntimeOptions {
   /** Resolve per-agent provider mode. Defaults to reading AgentConfig-shaped fields
    *  off the spawn config; tests can override. */
   resolveProviderMode?: (config: ConversationSpawnConfig) => CcSdkProviderMode;
+  /**
+   * The session WI declaration server Relay resolved for every CC session
+   * (cc-session-wi-mcp.ts). Each engine gets the server in its plain form (the
+   * SDK cannot honour request_compact), its tool pre-approved, and its
+   * evidence hook as a command hook in the settings.
+   */
+  sessionWiMcp?: CcSessionWiMcp;
 }
 
 interface CcSdkSession {
@@ -232,7 +244,8 @@ interface PendingTurn {
  * Build the env passed to the SDK-spawned engine.
  *
  * Poison guard: start from process.env, strip inherited ANTHROPIC_* routing and
- * retired provider credentials, then apply the explicit override, if any.
+ * retired provider credentials, then apply the explicit override, if any, and
+ * Relay's CC child settings (`CC_CHILD_ENV`).
  */
 export function buildSdkEngineEnv(override?: Record<string, string>): Record<string, string> {
   const base: Record<string, string> = {};
@@ -242,7 +255,7 @@ export function buildSdkEngineEnv(override?: Record<string, string>): Record<str
   }
   stripInheritedProviderRoutingEnv(base);
   stripRelaySecrets(base);
-  return { ...base, ...(override ?? {}) };
+  return { ...base, ...(override ?? {}), ...CC_CHILD_ENV };
 }
 
 /**
@@ -288,11 +301,32 @@ export function createCcSdkConversationRuntime(
   const emitter = new EventEmitter();
   emitter.setMaxListeners(0);
   const sessions = new Map<string, CcSdkSession>();
+  let custodyFrozen=false;
+  const frozenCustodyKeys=new Set<string>();
+  function custodyKeys():string[]{return [...sessions].filter(([,session])=>session.heldSends?.length).map(([key])=>key);}
+  function prepareCustody(tenantId?:string,intent:CustodyIntent='cancel'):CustodyBatch[]{
+    if(tenantId===undefined)custodyFrozen=true;
+    return (tenantId===undefined?[...sessions.keys()]:[tenantId]).flatMap(key=>{
+      frozenCustodyKeys.add(key);const session=sessions.get(key);if(!session)return [];
+      const held=[...(session.heldSends??[])];
+      const batch:CustodyBatch={tenantId:key,runtime:'cc-sdk' as const,
+        binding:{isCurrent:()=>sessions.get(key)===session,sessionId:()=>session.sessionId},turns:held.map(row=>({message:row.message,queuedAt:row.queuedAt,seq:row.seq,turn:row.turn})),
+        ...(intent==='resume'&&session.busy?{interruption:{messageText:typeof session.inFlightTurn?.message.message.content==='string'?session.inFlightTurn.message.message.content:JSON.stringify(session.inFlightTurn?.message.message.content??'')}}:{}),
+        confirm(){if(!options.stateManager)throw new Error('SDK custody persistence unavailable');persistCustodyStrict(options.stateManager,[batch]);},
+        commit(owner){
+          if(session.heldSends){for(const row of held){const index=session.heldSends.indexOf(row);if(index>=0)session.heldSends.splice(index,1);}if(!session.heldSends.length)session.heldSends=undefined;}
+          for(const row of held)row.reject(owner==='cancelled'?new Error('SDK killed before ownership transfer'):new TurnCustodyTransferred(owner));
+          if(custodyFrozen&&!session.busy&&session.resident)evictSession(session,'idle-reclaimed');
+        }};return [batch];
+    });
+  }
   const idleResidenceMs = options.idleResidenceMs ?? DEFAULT_IDLE_RESIDENCE_MS;
   const backgroundWorkHardCapMs = options.backgroundWorkHardCapMs ?? resolveBackgroundWorkHardCapMs();
   const firstChunkTimeoutMs = options.firstChunkTimeoutMs ?? DEFAULT_FIRST_CHUNK_TIMEOUT_MS;
   const stallRetries = options.stallRetries ?? DEFAULT_STALL_RETRIES;
   const engineRoute = options.engineRoute;
+  const sessionWiMcp = options.sessionWiMcp;
+  const evidenceHook = sessionWiMcp?.evidenceHook;
 
   const resolveProviderMode = options.resolveProviderMode ?? ((config: ConversationSpawnConfig): CcSdkProviderMode => {
     const mode = config.ccSdkProviderMode;
@@ -326,7 +360,7 @@ export function createCcSdkConversationRuntime(
   }
 
   function persistSession(session: CcSdkSession, patch: Record<string, unknown> = {}): void {
-    if (!options.stateManager) return;
+    if (!options.stateManager||sessions.get(session.tenantId)!==session) return;
     options.stateManager.updateSession(session.tenantId, {
       runtime: 'cc-sdk',
       sessionId: session.sessionId,
@@ -364,6 +398,8 @@ export function createCcSdkConversationRuntime(
   /** Send parked human turns once the turn in flight has settled. The first
    *  takes the session; the rest park again behind it, still in order. */
   function dispatchHeldSends(session: CcSdkSession): void {
+    // A fault leaves accepted sends owned here until manager fallback or explicit retention.
+    if(custodyFrozen||frozenCustodyKeys.has(session.tenantId)||session.state==='dead')return;
     const held = session.heldSends ?? [];
     session.heldSends = undefined;
     for (const item of held) {
@@ -511,16 +547,24 @@ export function createCcSdkConversationRuntime(
 
     const options: SdkQueryOptions = {
       allowedTools: session.allowedTools,
+      disallowedTools: [...CC_DISALLOWED_TOOLS],
+      hooks: ccSdkAgentWorktreeGuardHooks(),
+      // The evidence hook is ComputeCost's script, so it joins the settings as a command hook.
+      settings: evidenceHook ? { ...CC_CHILD_SETTINGS, hooks: ccHostHooks({ evidence: evidenceHook }) } : CC_CHILD_SETTINGS,
       permissionMode: DEFAULT_PERMISSION_MODE,
       cwd: session.workspace,
       env,
       maxTurns: session.maxTurns,
       abortController: abort,
     };
+    if(sessionWiMcp) {
+      options.mcpServers={[CC_SESSION_WI_SERVER]:sessionWiMcp.server};
+      options.allowedTools=Array.from(new Set([...(options.allowedTools ?? []),CC_SESSION_WI_TOOL]));
+    }
     const core=nativeCoreRuntime(session.tenantId,session.nativeHandoverRef);
     if(core) {
       options.env={...env,...core.env};
-      options.mcpServers={pulse:core.server};
+      options.mcpServers={...(options.mcpServers as Record<string, unknown> | undefined),pulse:core.server};
       options.allowedTools=Array.from(new Set([...(options.allowedTools ?? []),'mcp__pulse__pulse_work_item','mcp__pulse__pulse_stats','mcp__pulse__pulse_jobs']));
       // Native --session-id is fixed before the first tool, and reused on resume.
       if(!resume) options.sessionId=session.sessionId;
@@ -757,6 +801,9 @@ export function createCcSdkConversationRuntime(
     admitsTurns: true,
     fencesInternalTurns: true,
     async spawn(config: ConversationSpawnConfig): Promise<ConversationProcess> {
+      if((config.adoptionFence&&!config.adoptionFence.isCurrent())||(config.recoveryTicket&&(!config.recoveryTicket.isCurrent()||!config.recoveryTicket.canSubmit())))throw new Error('recovery_cancelled');
+      if(custodyFrozen||custodyKeys().includes(config.tenantId))throw new Error('runtime_custody_frozen');
+      frozenCustodyKeys.delete(config.tenantId);
       const existing = sessions.get(config.tenantId);
       if (existing && existing.state !== 'dead') {
         throw new Error(`cc-sdk process already exists for tenant ${config.tenantId}`);
@@ -821,6 +868,8 @@ export function createCcSdkConversationRuntime(
       };
     },
     async send(tenantId: string, message: StreamJsonMessage, turn?: import('./types.js').ConversationTurnContext): Promise<void> {
+      if(turn?.arrival?.recovery&&!turn.arrival.recovery.isCurrent())throw new Error('recovery_cancelled');
+      if(custodyFrozen||frozenCustodyKeys.has(tenantId))throw new Error('runtime_custody_frozen');
       const session = sessions.get(tenantId);
       if (!session || session.state === 'dead') {
         throw new Error(`No active cc-sdk conversation process for tenant ${tenantId}`);
@@ -892,6 +941,7 @@ export function createCcSdkConversationRuntime(
         settleInternalTurn(message, 'refused');
         return;
       }
+      if(custodyFrozen||frozenCustodyKeys.has(tenantId))throw new Error('runtime_custody_frozen');
       session.state = 'busy';
       emitter.emit('turn-accepted', tenantId);
       // In the engine: the shutdown records the session as interrupted.
@@ -899,15 +949,20 @@ export function createCcSdkConversationRuntime(
       pushTurn(session, {message: toSdkUserMessage(message), turn});
       settleInternalTurn(message, 'consumed');
     },
-    async kill(tenantId: string): Promise<void> {
-      const session = sessions.get(tenantId);
-      if (!session) return;
+    prepareCustody,
+    custodyKeys,
+    releaseCustody(){custodyFrozen=false;for(const key of [...frozenCustodyKeys])if(!custodyKeys().includes(key))frozenCustodyKeys.delete(key);},
+    async kill(tenantId:string,killOptions?:RuntimeKillOptions):Promise<void>{
+      const batches=prepareCustody(tenantId,'cancel'),transferring=killOptions?.queueDisposition==='transfer',rows=batches.flatMap(batch=>batch.turns);
+      if(!transferring&&rows.length){if(options.stateManager)persistCustodyStrict(options.stateManager,batches);else if(rows.some(row=>row.turn?.arrival))throw new Error('Cannot retain admitted SDK turns without session state');}
+      for(const batch of batches)batch.commit(transferring?'fallback-runtime':options.stateManager?'durable-pending':'cancelled');
+      const session=sessions.get(tenantId);if(!session)return;
       clearIdleTimer(session);
       session.closing = true;
       session.state = 'dead';
       const held = session.heldSends ?? [];
       session.heldSends = undefined;
-      for (const item of held) item.reject(new Error(`cc-sdk conversation for tenant ${tenantId} was killed`));
+
       const waiting = session.waiting;
       session.waiting = undefined;
       if (waiting) waiting({ value: undefined as never, done: true });
@@ -918,7 +973,7 @@ export function createCcSdkConversationRuntime(
       }
       session.abort = undefined;
       session.resident = false;
-      sessions.delete(tenantId);
+      if(sessions.get(tenantId)===session)sessions.delete(tenantId);
     },
     async killAll(): Promise<void> {
       await Promise.all(Array.from(sessions.keys(), (tenantId) => adapter.kill(tenantId)));

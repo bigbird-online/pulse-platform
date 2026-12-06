@@ -116,6 +116,28 @@ describe('collab turn notice rendering', () => {
     expect(collabTurnHeadline({ ...settle, status: 'rejected' })).toContain('（已拒绝）');
   });
 
+  it('never asks the human to confirm a merge the Agent may confirm or close itself', () => {
+    const pr: CollabTurnNotice = { ...RECIPIENT, role: 'submitter', kind: 'pull_request',
+      status: 'human_confirmation_required', pullRequest: 'bigbird-online/PULSE#1977' };
+    const headline = '🔀 bigbird-online/PULSE#1977 待确认合并或关闭，开始处理（wi_20261023_675）。';
+    expect(collabTurnHeadline(pr)).toBe(headline);
+    expect(telegramTurnNoticeHtml(pr).split('\n')[0]).toBe(headline);
+    expect((feishuTurnNoticeCard(pr).header as { title: { content: string } }).title.content).toBe(headline);
+    for (const text of [telegramTurnNoticeHtml(pr), JSON.stringify(feishuTurnNoticeCard(pr))]) {
+      expect(text).not.toContain('需要你确认');
+    }
+  });
+
+  it('heads a pull request the kernel closes for a low score as closed, not as revised', () => {
+    const low: CollabTurnNotice = { ...RECIPIENT, role: 'submitter', kind: 'pull_request',
+      status: 'changes_requested', pullRequest: 'bigbird-online/PULSE#1977', nextIntent: 'withdraw_pull_request' };
+    const headline = '🔀 bigbird-online/PULSE#1977 审核低于 60 分，关闭并撤回登记（wi_20261023_675）。';
+    expect(collabTurnHeadline(low)).toBe(headline);
+    expect(telegramTurnNoticeHtml(low).split('\n')[0]).toBe(headline);
+    expect((feishuTurnNoticeCard(low).header as { title: { content: string } }).title.content).toBe(headline);
+    expect(collabTurnHeadline({ ...low, nextIntent: 'submit_pull_request' })).toContain('审核未通过，开始修改');
+  });
+
   it('folds the contract details into an escaped Telegram expandable blockquote', () => {
     const html = telegramTurnNoticeHtml({ ...RECIPIENT, offeredBy: '<A&B>' });
     const [head, ...rest] = html.split('\n');

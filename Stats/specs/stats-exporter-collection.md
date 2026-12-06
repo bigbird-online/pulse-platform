@@ -812,7 +812,7 @@ auto-memory `main-only-true-source-has-two-carriers-collector-read-one`）：
 `@anchor test Stats/exporter/tests/test_context_compactions.py :: CompactionQueryTests.test_a_wi_total_is_complete_only_when_the_coverage_spans_the_wi`
 `@anchor test Stats/exporter/tests/test_context_compactions.py :: CompactionQueryTests.test_a_publication_without_its_observation_time_is_partial`
 
-### 6.5.3 agy 额度（`agy_quota`）
+### 6.5.3 Antigravity 配额（`agy_quota`）
 
 - 成本发布任务每个周期调用一次 `refresh_agy_quota()`：按 `refresh.json` 的 `agy_quota.command`
   与 `agy_quota.home` 以账户 HOME 执行 `agy -p /quota --output-format json`（在临时目录、独立进程组中运行，
@@ -822,16 +822,39 @@ auto-memory `main-only-true-source-has-two-carriers-collector-read-one`）：
   无 `agy_quota` 项时不执行，状态为 `source_not_configured`；`prepare_stats()` 只在 ownermac 补默认项
   （`~/.local/bin/agy`，账户 HOME），已有显式项则保留。
 - `projection()` 只读 `command.data.groups[]`：组名、`buckets[].window`（只认 `weekly` 与 `5h`）、
-  `remaining_fraction`（0–1 的有限数）与带时区的 `reset_time`（须在读取时刻之后、8 天之内）。
-  每组须有 `weekly`；`5h` 可缺（Gemini 4 Argon 只有周额度）。`status` 不是 `SUCCESS` 记 `agy_command_failed`；
+  `remaining_fraction`（0–1 的有限数）与带时区的 `reset_time`：截为整数纪元秒后须满足
+  `读取时刻 − 60 秒 < reset_time ≤ 读取时刻 + 8 天`（采集端容许 60 秒时钟差）。
+  每组须有 `weekly`；`5h` 可缺（Gemini 4 Argon 只有周配额）。周配额用尽的组，其 `5h` 桶带
+  `disabled: true`、没有 `reset_time`，发布为 `{"window": "5h", "disabled": true}`，不当作读数；
+  `disabled` 只许是布尔值，且只许出现在 `5h` 桶。尚未用过的桶（agy 1.5.22 起）报 `remaining_fraction` 为 1、
+  `reset_time` 恰为纪元零点 `1970-01-01T00:00:00Z` 这一精确瞬间，发布为满额、无重置时间的 `{"window", "remaining_fraction": 1.0}`。
+  判定按原文拆分、不经解析降精度：同一精确瞬间（小数秒全零、任意时区，如 `1970-01-01T00:00:00.000Z`、
+  `1970-01-01T08:00:00+08:00`）算未用桶；任何非零小数秒（差一纳秒也算）都不算，按普通重置时间校验。
+  重置时间落在上述采集允许区间之外才记 `quota_schema_changed`。组名不固定，现时只有两组也照常读出。`status` 不是 `SUCCESS` 记 `agy_command_failed`；
   其余字段缺失或形态不符记 `quota_schema_changed`。
 - 任何读取失败（`READ_FAILURES`：`agy_command_unavailable`、`agy_command_timeout`、`agy_command_failed`、
   `quota_output_too_large`、`quota_schema_changed`）都以带原因与读取时间的 `unavailable` 事实**替换**旧读数，
-  不保留旧数当新数。`available` 读数自读取起 `MAX_AGE_SECONDS = 3600` 秒内有效，超过记 `quota_reading_stale`。
+  不保留旧数当新数。`available` 读数自读取起 `MAX_AGE_SECONDS = 3600` 秒内有效，超过记 `quota_reading_stale`：发布时已过期的读数以 unknown 发布、不带数值与读取时间，查询（`state=stale`）与 App 仍判为“待更新”。
 - exporter 读发布物产出一个 `relay.agy.quota`（`unit=buckets`），值为各个尚未重置的桶：
-  `group`、`window`、`remaining_fraction`、`resets_at`（纪元秒）；全部已重置记 `quota_window_elapsed`。
+  `group`、`window`、`remaining_fraction`、`resets_at`（纪元秒）；disabled 桶只有 `group`、`window`、
+  `disabled`，仅在同组 `weekly` 桶未重置时保留；未用过的桶只有 `group`、`window`、`remaining_fraction`（须恰为 1），
+  没有重置时间可过，与整份读数同进退（读取起 1 小时内有效），算作该组的当前读数。
+  逐桶到期不带容差：查询（`agy_quota.current_rows`）与 App（`QuotaWindowRule.judge`）都只收
+  `查询时刻 < resets_at ≤ 查询时刻 + 8 天` 的带重置时间桶，`resets_at` 已到即视为已重置。没有当前桶时，只有某个桶的重置时间确已到达才记 `quota_window_elapsed`（App 写“配额窗口已重置”）；重置时间都在 8 天之后、或只剩 disabled 桶，记 `invalid_quota_window`（`agy_quota.withheld_reason`，发布、查询与 App 同判）。
+  有当前桶时，每个已知组（发布物里有名的组，含桶读不出的组）若没有当前 `weekly` 桶，再追加一行
+  `{"group", "window": "weekly", "withheld": "quota_window_elapsed" | "invalid_quota_window"}`（`agy_quota.published_rows`；
+  周重置确已到达记前者），它不是读数，只说明该组存在、周读数缺失，使 App 不把剩下的组当成全部。
+  `query quotas` 以同一函数在查询时刻重判，快照后才重置的组同样变为 withheld 行。
   unknown 时带原因码，失败事实保留其读取时间。未配置文件路径时不产出。`query quotas` 的 `agy.quota` 返回同一指标。
-- 这是账号级额度，不是单个 Agent 的成本，**不得计入任何成本合计**。
+- 读发布物（`validate`／`load_quota`）与按查询时刻裁剪桶都逐行严格校验（`valid_row`）：组名须为非空字符串，
+  disabled 须恰为布尔 `true`（`1` 不算）。形态不符的桶单独丢弃（有合格组名的组保留为空组，以便发 withheld 行），其余组照常读出，不让 `query quotas`
+  的其他订阅失效；重复的组名或同组重复窗口保留第一条（App 同样保留第一条）；
+  没有一行合格时 `agy.quota` 记 unknown，原因 `invalid_quota_window`。剩余比例先查类型与 0–1 范围再查有限性，
+  `10**309` 这类整数按整数比较、不经浮点溢出；重置时间超出查询时刻 8 天的行不算读数。
+  `query quotas` 对 Codex、CC、GROK、Antigravity 分别兜底：某个订阅判定时出现任何异常，
+  只让它自己记 unknown（`quota_query_failed`），其余订阅照常返回。`overview` 不带窗口详情，只给
+  Codex、CC、GROK 三项周配额标量（`quota_used_percent`），判定异常或非当前读数的那一项为 null，其余照常。
+- 这是账号级配额，不是单个 Agent 的成本，**不得计入任何成本合计**。
 - 手动单次读取：`pulse-stats-cost-refresh.py agy-quota --config <含 agy_quota 的配置>`，只打印状态词。
 
 <!-- anchor: symbol refresh_agy_quota -->
@@ -840,6 +863,13 @@ auto-memory `main-only-true-source-has-two-carriers-collector-read-one`）：
 <!-- anchor: symbol current_buckets -->
 <!-- anchor: test Bigbird/Stats/exporter/tests/test_agy_quota.py :: test_recorded_output_projects_three_groups -->
 <!-- anchor: test Bigbird/Stats/exporter/tests/test_agy_quota.py :: test_argon_group_has_only_a_weekly_window -->
+<!-- anchor: test Stats/exporter/tests/test_agy_quota.py :: test_a_disabled_five_hour_bucket_is_published_without_a_reading -->
+<!-- anchor: test Stats/exporter/tests/test_agy_quota.py :: test_disabled_bucket_ends_with_its_groups_weekly_window -->
+<!-- anchor: test Stats/exporter/tests/test_agy_quota.py :: test_malformed_rows_are_dropped_one_by_one -->
+<!-- anchor: test Stats/exporter/tests/test_query.py :: test_a_malformed_agy_row_is_dropped_and_other_readings_survive -->
+<!-- anchor: test Stats/exporter/tests/test_query.py :: test_a_huge_or_nonfinite_agy_row_never_ends_the_quota_query -->
+<!-- anchor: test Stats/exporter/tests/test_agy_quota.py :: test_a_partly_valid_publication_keeps_its_valid_groups -->
+<!-- anchor: test Stats/exporter/tests/test_query.py :: test_one_subscription_failing_leaves_the_others -->
 <!-- anchor: test Bigbird/Stats/exporter/tests/test_agy_quota.py :: test_missing_or_changed_fields_are_unavailable_not_simulated -->
 <!-- anchor: test Bigbird/Stats/exporter/tests/test_agy_quota.py :: test_any_failure_replaces_the_old_reading_with_reason_and_time -->
 <!-- anchor: test Bigbird/Stats/exporter/tests/test_agy_quota.py :: test_unavailable_states_are_unknown_with_reason -->

@@ -369,7 +369,7 @@ grep -c 'static let'，2026-08-10 实测 45）。
 | `AgentUsage` | `usage.by_agent` | `agent` `output_tokens` | `input_tokens` `turns` `session_count` → `nil` |
 | `AgentMonthlyCost` | `usage.mtd.by_agent` | `agent` `output_tokens` `amortized_usd` | `share` → **`0`**（登记于 §7） |
 | `SessionUsage` | `usage.by_session` | `agent` `session_prefix` `output_tokens` | `turns` `last_activity` → `nil` |
-| `InFlightWorkItem` | `harness.wi.in_flight` | `work_item_id` `days` | `title` → **回落成 id**；`blocked_by` `status` → **`"?"`**；`needs_owner` → **`false`** |
+| `InFlightWorkItem` | `harness.wi.in_flight` | `work_item_id` `days` | `title` → **回落成 id**；`blocked_by` `status` → **`"?"`**；`needs_owner` → **`false`**；`parent`（子 WI 的父 WI）→ `nil`，即非子 WI |
 | `StalledWorkItem` | `harness.wi.stalled` | `work_item_id` `days` | `title` → **回落成 id**；`status` → `nil` |
 
 `@anchor symbol AgentUsage`
@@ -382,7 +382,7 @@ id 字段名是 **`work_item_id` 不是 `id`** —— 两个 wi 行模型都靠�
 
 `AgentUsage.hasMultipleSessions` 判据是 `(sessionCount ?? 0) > 1`：
 `session_count` 读不到时**不算**多会话（不告警），这是刻意的保守方向。
-`@anchor test Bigbird/Stats/PulseStatsTests/PanelViewModelTests.swift :: testMultiSessionAgentIsDetected`
+`@anchor test Stats/PulseStatsTests/MetricValueTests.swift :: testAgentRowsMetricDecodes`
 
 `SessionUsage.id` 是合成键 `"<agent>/<sessionPrefix>"` —— 同一个 session 前缀
 在两个 agent 下不会撞。
@@ -652,7 +652,7 @@ exporter 把整行打包进 `Alert.reason`，形如
 
 ### 5.5 `MenuBarViewModel`：两条线各管各的
 
-菜单栏只有这些东西：CODEX、CC、AGY 三个配额已用百分比（AGY 取最紧一桶），WI 要你出手计数，以及一个可选状态标记。
+菜单栏只有这些东西：CODEX、CC、AGY 三个周配额已用百分比（AGY 只取 Gemini 组），WI 要你出手计数，以及一个可选状态标记。
 
 - `actCount` 直接读 `alertTiers.act`（App 不自己数）。
 - `statusLamp` / `statusText` 全部来自 `SnapshotStatusSummary`，
@@ -697,9 +697,9 @@ exporter 把整行打包进 `Alert.reason`，形如
 >
 > 活的消费面只有两处（`PulseStatsApp.swift` 里唯一的 `MenuBarExtra`）：
 > `StatsPopoverView`（面板）与 `PulseMenuBarLabel`（菜单栏标题）。
-> `RelayPanelView` / `HarnessPanelView` / `RelayMenuBarLabel` / `HarnessMenuBarLabel`
-> 四个 View 已在 `stats-app-presentation.md` §8 登记为死代码。
-> **凡只被这四个死 View 消费的 Core 派生，就是传递性死代码。**
+> `HarnessPanelView` / `RelayMenuBarLabel` / `HarnessMenuBarLabel`
+> 三个 View 已在 `stats-app-presentation.md` §8 登记为死代码；`RelayPanelView` 已删除。
+> **凡只被这些死 View 消费、或原先只被 `RelayPanelView` 消费的 Core 派生，就是死代码。**
 
 ### 6.1 全仓零引用（连测试都没有）—— 用 `wire` 锚死
 
@@ -764,22 +764,15 @@ exporter 把整行打包进 `Alert.reason`，形如
 
 | Core 符号 | 唯一消费者 | 消费者状态 |
 |---|---|---|
-| `RelayViewModel.concerns`（含 `quotaConcern` / `leftoverDescription`） | `RelayPanelView:16` | 死 |
 | `HarnessViewModel.concerns` | `HarnessPanelView:16` | 死 |
-| `RelayViewModel.multiSessionAgents` | 仅 `concerns` 内部 | 传递死 |
-| `RelayViewModel.outputShare` | `RelayPanelView:112` | 死 |
-| `RelayViewModel.ccLivenessLamp` | `RelayPanelView:60` | 死 |
-| `SnapshotMetrics.sessions(for:)` | 无 —— `RelayPanelView:179` 调的是它**自己的同名私有方法**（`:201`） | 名字撞车，Core 那份零引用 |
-| `StatsFormat.duration(milliseconds:)` | `RelayPanelView:126` | 死（另有 6 处测试） |
-| `StatsFormat.timeOnlyUTC(_:)` | `PanelViewModels:347`（在 `leftoverDescription` 里） | 传递死 |
 | `HarnessViewModel.weekLamp` / `dayLamp` / `completionLamp` / `weekMenuBarText` / `dayMenuBarText` / `completedMenuBarText` / `completionRateText` | `HarnessPanelView` + `HarnessMenuBarLabel` | 两者皆死 |
 | `RelayViewModel.ccMenuBarText` / `codexMenuBarText` | `RelayMenuBarLabel` | 死 |
 
-**连带结论（重要）**：`RelayViewModel.concerns` 与 `HarnessViewModel.concerns`
-是整个「要你操心的」派生逻辑 —— 配额告急、进程为 0、撞限流、多会话残留、
-今日失败回合、停滞 wi、待接 handoff **共七类 Concern 的判据全在这里**，
-`PanelViewModelTests.swift` 有 5 个测试盯着它们的措辞与阈值，
-**而现在的面板一条都不渲染**。
+**连带结论（重要）**：`HarnessViewModel.concerns` 是剩下的「要你操心的」派生逻辑
+—— 停滞 wi、待接 handoff 两类 Concern 的判据在这里，
+`PanelViewModelTests.swift` 有 3 个测试盯着它们的措辞与阈值，
+**而现在的面板一条都不渲染**。原 `RelayViewModel.concerns`（配额告急、进程为 0、撞限流、
+多会话残留、今日失败回合）已随 `RelayPanelView` 删除。
 `stats-app-presentation.md` §8 只登记了死 View，没登记它们背后这套活着的判据 —— 本节补上。
 
 清不清、恢不恢复是产品判断，本 spec 只如实登记，**但不得把它们当作「已实现的能力」**。

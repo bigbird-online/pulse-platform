@@ -28,7 +28,8 @@ class NativeExecRegression(unittest.TestCase):
             {'type':'response_item','timestamp':'2026-09-13T01:00:01Z','payload':{
                 'type':'custom_tool_call_output','call_id':'c1','output':[
                     {'type':'input_text','text':'Script completed\nOutput:\n'},
-                    {'type':'input_text','text':json.dumps({'exit_code':0,'output':self.header if text is None else text})}]}}]
+                    {'type':'input_text','text':json.dumps({'chunk_id':'fixture','wall_time_seconds':0.1,'exit_code':0,
+                        'output':self.header if text is None else text})}]}}]
         p = self.home/'rollout.jsonl'; p.write_text(''.join(json.dumps(r)+'\n' for r in rows)); return p
     def test_actual_wrapped_cd_exec_and_text_header(self):
         rows = native_launches(self.transcript(), {'node':'ownermac'})
@@ -56,6 +57,51 @@ class NativeExecRegression(unittest.TestCase):
         for text in ['user\n'+self.header, 'codex\n'+self.header, self.header+self.header,
                      self.header.replace('sandbox: read-only\n',''), self.header.replace('session id: '+self.child,'session id: 36203')]:
             self.assertEqual(native_launches(self.transcript(text=text), {'node':'ownermac'}), [])
+    def test_wrapped_exec_requires_native_frame_and_the_command_receipt_slot(self):
+        path = self.transcript()
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        output = rows[-1]['payload']['output']
+        frame, receipt = output
+        for blocks in ([receipt], [frame, {'type': 'input_text', 'text': 'unrelated'}, receipt],
+                       [{'type': 'other', 'text': frame['text']}, receipt]):
+            rows[-1]['payload']['output'] = blocks
+            path.write_text(''.join(json.dumps(r) + '\n' for r in rows))
+            self.assertEqual(native_launches(path, {'node': 'ownermac'}), [])
+
+    def test_running_receipt_requires_the_matching_batch_slot_and_integer_session_id(self):
+        commands = ['printf unrelated', 'codex exec --json task']
+        program = ('const r = await Promise.allSettled(['
+                   + ','.join('tools.exec_command({cmd:' + json.dumps(cmd) + '})' for cmd in commands)
+                   + ']); r.forEach((x,i)=>text(JSON.stringify({i,result:x})));')
+        startup = json.dumps({'type': 'thread.started', 'thread_id': self.child}) + '\n'
+        path = self.transcript(program=program)
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        frame = rows[-1]['payload']['output'][0]
+
+        def block(index, stdout, **status):
+            receipt = {'chunk_id': 'fixture', 'wall_time_seconds': 0.1, 'output': stdout, **status}
+            result = {'i': index, 'result': {'status': 'fulfilled', 'value': receipt}}
+            return {'type': 'input_text', 'text': json.dumps(result)}
+
+        unrelated = block(0, 'unrelated', exit_code=0)
+        valid = block(1, startup, session_id=12345)
+        cases = [
+            ([frame, unrelated, valid], 1),
+            ([frame, valid, unrelated], 0),
+            ([frame, unrelated, block(0, startup, session_id=12345)], 0),
+            ([frame, unrelated, block(True, startup, session_id=12345)], 0),
+            ([frame, unrelated, block(1, startup, session_id='12345')], 0),
+            ([frame, unrelated, block(1, startup, session_id=True)], 0),
+            ([frame, unrelated, block(1, startup, session_id=12345, exit_code=0)], 0),
+            ([frame, unrelated, block(1, startup)], 0),
+            ([frame, unrelated, block(1, '', session_id=12345)], 0),
+        ]
+        for blocks, count in cases:
+            with self.subTest(blocks=blocks):
+                rows[-1]['payload']['output'] = blocks
+                path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+                self.assertEqual(len(native_launches(path, {'node': 'ownermac'})), count)
+
     def test_duplicate_startup_identity_is_not_accepted(self):
         text=self.header.replace('session id: '+self.child,'session id: '+self.child+'\nsession id: '+self.child)
         self.assertEqual(native_launches(self.transcript(text=text), {'node':'ownermac'}), [])

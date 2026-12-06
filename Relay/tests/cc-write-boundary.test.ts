@@ -18,7 +18,7 @@ import {
   ccWriteBoundarySettings, ccWriteDenials, ccWriteRoots, leasePiAgentDir, piSessionDirName, writeRelaxations,
   type PiAgentDirResult, type PiAgentDirSystem, type PiAgentLease,
 } from '../src/cc-write-boundary.js';
-import { addSessionWiGuardSettings } from '../src/session-wi-guard.js';
+import { GUARD_MATCHER, addCcHostHookSettings } from '../src/session-wi-guard.js';
 
 const HOOK = join(__dirname, '..', 'runtime', 'cc-write-boundary.mjs');
 
@@ -202,13 +202,13 @@ describe('CC write boundary settings', () => {
 
   it('merges into the single --settings value beside the WI guard and subscription routing', () => {
     const args = ['-p', '--settings', JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'https://api.anthropic.com' } })];
-    addSessionWiGuardSettings(args, '/node');
+    addCcHostHookSettings(args, { guard: true }, '/node');
     addCcWriteBoundarySettings(args, ['/w'], { workspace: '/w' }, '/node');
     expect(args.filter((arg) => arg === '--settings')).toHaveLength(1);
     const merged = JSON.parse(args[args.indexOf('--settings') + 1]);
     expect(merged.env).toEqual({ ANTHROPIC_BASE_URL: 'https://api.anthropic.com', ...ccSandboxEnv() });
     expect(merged.hooks.PreToolUse.map((group: { matcher: string }) => group.matcher))
-      .toEqual(['Bash|mcp__pulse__pulse_work_item', 'Edit|Write|MultiEdit|NotebookEdit']);
+      .toEqual([GUARD_MATCHER, 'Edit|Write|MultiEdit|NotebookEdit']);
     expect(merged.sandbox.filesystem.allowWrite).toEqual(['/w']);
   });
 

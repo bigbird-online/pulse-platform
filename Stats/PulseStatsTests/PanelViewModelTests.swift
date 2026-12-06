@@ -50,11 +50,6 @@ final class PanelViewModelTests: XCTestCase {
         XCTAssertEqual(model.agents?.first?.agent, "pulse")
     }
 
-    func testMultiSessionAgentIsDetected() throws {
-        let model = RelayViewModel(metrics: try liveMetrics(), hasSnapshot: true)
-        XCTAssertEqual(model.multiSessionAgents.map(\.agent).sorted(), ["ken", "pulse"])
-    }
-
     // MARK: no data means unknown, never zero
 
     func testEmptySnapshotYieldsUnknownsNotZeros() {
@@ -66,8 +61,6 @@ final class PanelViewModelTests: XCTestCase {
         XCTAssertEqual(model.codexMenuBarText, "未知")
         XCTAssertEqual(model.ccLamp, .gray)
         XCTAssertEqual(model.codexLamp, .gray)
-        // Nothing is known, so nothing is claimed to be wrong either.
-        XCTAssertTrue(model.concerns.isEmpty)
     }
 
     func testMissingUsageWithFreshSnapshotDoesNotClaimNoUsage() {
@@ -572,9 +565,8 @@ final class PanelViewModelTests: XCTestCase {
     /// English abbreviations — see auto-memory
     /// `cron-notify-three-tier-plain-language`.
     func testConcernWordingContainsNoInternalJargon() throws {
-        let relay = RelayViewModel(metrics: try liveMetrics(), hasSnapshot: true)
         let harness = HarnessViewModel(metrics: try liveMetrics(), hasSnapshot: true)
-        let texts = (relay.concerns + harness.concerns).flatMap { [$0.title, $0.detail ?? ""] }
+        let texts = harness.concerns.flatMap { [$0.title, $0.detail ?? ""] }
         XCTAssertFalse(texts.isEmpty)
 
         let banned = [
@@ -620,23 +612,6 @@ final class PanelViewModelTests: XCTestCase {
         let model = HarnessViewModel(metrics: metrics, hasSnapshot: true)
         XCTAssertEqual(model.concerns.first?.lamp, .red)
         XCTAssertEqual(model.maxStalledDays, 20)
-    }
-
-    func testCodexConcernAppearsOnlyAboveNinetyPercent() throws {
-        let relay = RelayViewModel(metrics: try liveMetrics(), hasSnapshot: true)
-        let concern = try XCTUnwrap(relay.concerns.first { $0.key == "codex_quota" })
-        XCTAssertEqual(concern.title, "Codex 这周的额度告急")
-        XCTAssertTrue(try XCTUnwrap(concern.detail).contains("98%"))
-    }
-
-    func testNoConcernsWhenEverythingIsFine() {
-        let metrics = SnapshotMetrics([
-            metric(MetricID.codexUsedPercent, .number(12), unit: "percent"),
-            metric(MetricID.ccRateLimited, .boolean(false), unit: "boolean"),
-            metric(MetricID.ccProcesses, .number(2), unit: "count"),
-            metric(MetricID.failures, .number(0), unit: "count"),
-        ])
-        XCTAssertTrue(RelayViewModel(metrics: metrics, hasSnapshot: true).concerns.isEmpty)
     }
 
     // MARK: menu bar width
@@ -727,9 +702,9 @@ final class PanelViewModelTests: XCTestCase {
 
     // MARK: menu bar model (spec v3 §3)
 
-    /// v3 §3 is the one quota contract: menu bar, panel rows and concerns must
-    /// not assign different colours or urgency words to the same reading.
-    func testQuotaBoundariesAgreeAcrossRuleMenuPanelAndConcerns() {
+    /// v3 §3 is the one quota contract: menu bar and panel rows must not
+    /// assign different colours to the same reading.
+    func testQuotaBoundariesAgreeAcrossRuleMenuAndPanel() {
         let cases: [(Double?, StatusLamp)] = [
             (nil, .gray),
             (89, .green),
@@ -751,36 +726,12 @@ final class PanelViewModelTests: XCTestCase {
             )
             let relay = RelayViewModel(metrics: metrics, hasSnapshot: true)
             let menu = menuBarModel(metrics)
-            let ccConcern = relay.concerns.first { $0.key == "cc_quota" }
-            let codexConcern = relay.concerns.first { $0.key == "codex_quota" }
 
             XCTAssertEqual(LampRules.quota(usedPercent: usedPercent), expectedLamp)
             XCTAssertEqual(menu.ccLamp, expectedLamp, "CC menu at \(String(describing: usedPercent))")
             XCTAssertEqual(menu.codexLamp, expectedLamp, "Codex menu at \(String(describing: usedPercent))")
             XCTAssertEqual(relay.ccLamp, expectedLamp, "CC panel at \(String(describing: usedPercent))")
             XCTAssertEqual(relay.codexLamp, expectedLamp, "Codex panel at \(String(describing: usedPercent))")
-
-            if expectedLamp == .amber || expectedLamp == .red {
-                XCTAssertEqual(ccConcern?.lamp, expectedLamp)
-                XCTAssertEqual(codexConcern?.lamp, expectedLamp)
-                let ccExpectedTitle: String
-                let codexExpectedTitle: String
-                if let usedPercent, usedPercent >= 100 {
-                    ccExpectedTitle = "Claude 这周的额度用完了"
-                    codexExpectedTitle = "Codex 这周的额度用完了"
-                } else if expectedLamp == .red {
-                    ccExpectedTitle = "Claude 这周的额度告急"
-                    codexExpectedTitle = "Codex 这周的额度告急"
-                } else {
-                    ccExpectedTitle = "Claude 这周的额度快用完了"
-                    codexExpectedTitle = "Codex 这周的额度快用完了"
-                }
-                XCTAssertEqual(ccConcern?.title, ccExpectedTitle)
-                XCTAssertEqual(codexConcern?.title, codexExpectedTitle)
-            } else {
-                XCTAssertNil(ccConcern)
-                XCTAssertNil(codexConcern)
-            }
         }
     }
 
@@ -792,7 +743,6 @@ final class PanelViewModelTests: XCTestCase {
         let liveRelay = RelayViewModel(metrics: quotaUnknownButLive, hasSnapshot: true)
         XCTAssertEqual(menuBarModel(quotaUnknownButLive).ccLamp, .gray)
         XCTAssertEqual(liveRelay.ccLamp, .gray)
-        XCTAssertEqual(liveRelay.ccLivenessLamp, .green)
 
         let healthyQuotaButRateLimited = SnapshotMetrics([
             metric(MetricID.ccUsedPercent, .number(89), unit: "percent"),
@@ -802,11 +752,6 @@ final class PanelViewModelTests: XCTestCase {
         let limitedRelay = RelayViewModel(metrics: healthyQuotaButRateLimited, hasSnapshot: true)
         XCTAssertEqual(menuBarModel(healthyQuotaButRateLimited).ccLamp, .green)
         XCTAssertEqual(limitedRelay.ccLamp, .green)
-        XCTAssertEqual(limitedRelay.ccLivenessLamp, .red)
-        XCTAssertEqual(
-            limitedRelay.concerns.first { $0.key == "cc_rate_limited" }?.lamp,
-            .red
-        )
     }
 
     /// Spec §3 "两条线各管各的": a maxed-out quota must not make the status
@@ -986,10 +931,15 @@ final class PanelViewModelTests: XCTestCase {
     }
 
     private func boardEntry(_ id: String, agent: String, kind: String = "wi", stuck: Bool = false,
-                            workItem: String? = nil) -> [String: MetricScalar] {
-        ["kind": .string(kind), "id": .string(id), "agent": .string(agent), "line": .string("第 \(id) 件"),
-         "status": .string(stuck ? "10 天没推进" : "3 时前"), "stuck": .boolean(stuck), "main_only": .boolean(kind == "contract"),
-         "work_item_id": .string(workItem ?? id)]
+                            workItem: String? = nil, parent: String? = nil, nested: Bool = false,
+                            main: Bool? = nil) -> [String: MetricScalar] {
+        var row: [String: MetricScalar] = [
+            "kind": .string(kind), "id": .string(id), "agent": .string(agent), "line": .string("第 \(id) 件"),
+            "status": .string(stuck ? "10 天没推进" : "3 时前"), "stuck": .boolean(stuck),
+            "main_only": .boolean(main ?? (kind == "contract")), "work_item_id": .string(workItem ?? id)]
+        if let parent { row[kind == "wi" ? "parent" : "work_item_parent"] = .string(parent) }
+        if kind == "wi" { row["nested"] = .boolean(nested) }
+        return row
     }
 
     private func boardAgent(_ agent: String, summary: String = "") -> [String: MetricScalar] {
@@ -1012,7 +962,7 @@ final class PanelViewModelTests: XCTestCase {
             boardAgent("amanda", summary: "最近 7 时前"), boardEntry("wi_a1", agent: "amanda"), boardEntry("wi_a2", agent: "amanda"),
             boardAgent("ken"), boardEntry("wi_ken", agent: "ken"),
             boardAgent("duke"), boardEntry("wi_duke", agent: "duke"),
-        ]), actWorkItemIDs: ["wi_platform"])
+        ]))
         let groups = try? XCTUnwrap(model.groups)
         XCTAssertEqual(groups?.map(\.title), ["Pulse", "Amanda", "Ken · Duke"])
         XCTAssertEqual(groups?.map(\.countText), ["WI 1", "WI 2", nil])
@@ -1021,10 +971,10 @@ final class PanelViewModelTests: XCTestCase {
         XCTAssertEqual(groups?.first?.stuck, true)
         XCTAssertEqual(model.countText, "WI 5 · 合同 1")
         XCTAssertEqual(model.stuckCount, 1)
-        // 「要你出手」里的 WI 只加标记；同号合同不算同一件事。
+        // 合同的主会话路由不是 WI 的主身标签。
         let pulse = groups?.first?.entries ?? []
-        XCTAssertEqual(pulse.map(\.inAct), [false, true])
         XCTAssertEqual(pulse.first?.mainOnly, true)
+        XCTAssertEqual(pulse.filter(\.isMainBodyWorkItem).count, 0)
     }
 
     /// 行数与总数对不上、行不归属任何 Agent、或读不到时，不能显示成“没有在办”。
@@ -1047,12 +997,108 @@ final class PanelViewModelTests: XCTestCase {
         XCTAssertEqual(noContracts.countText, "WI 1 · 合同 待核验")
     }
 
+    /// 子 WI 只认 exporter 的 parent：紧跟父 WI 的缩进、前加「↳ 」；父 WI 不在紧上方的不缩进并注明父 WI。
+    /// 合同的「工作项」按所指 WI 的父 WI 标注；缺 parent 的旧行当非子 WI。子 WI 照常计入 WI 数。
+    func testWorkBoardMarksChildWorkItemsAndNestsThemUnderTheirParent() throws {
+        var legacy = boardEntry("wi_legacy", agent: "amanda")
+        legacy.removeValue(forKey: "nested")
+        let model = WorkBoardViewModel(metrics: boardMetric([
+            boardHead(wi: 5, contracts: 1),
+            boardAgent("pulse"),
+            boardEntry("op_x", agent: "pulse", kind: "contract", workItem: "wi_c", parent: "wi_p"),
+            boardEntry("wi_p", agent: "pulse"),
+            boardEntry("wi_c", agent: "pulse", stuck: true, parent: "wi_p", nested: true),
+            boardEntry("wi_o", agent: "pulse", parent: "wi_done"),
+            boardAgent("amanda"), legacy, boardEntry("wi_x", agent: "amanda", nested: true),
+        ]))
+        let groups = try XCTUnwrap(model.groups)
+        XCTAssertEqual(model.countText, "WI 5 · 合同 1")
+        let pulse = try XCTUnwrap(groups.first).entries
+        XCTAssertEqual(pulse.map(\.id), ["op_x", "wi_p", "wi_c", "wi_o"])
+        XCTAssertEqual(pulse.map(\.displayLine), ["第 op_x 件", "第 wi_p 件", "↳ 第 wi_c 件", "↳ 第 wi_o 件"])
+        XCTAssertEqual(pulse.map(\.parentNote), [nil, nil, nil, "· 父 wi_done"])
+        XCTAssertEqual(pulse.map(\.fullDisplayLine), ["第 op_x 件", "第 wi_p 件", "↳ 第 wi_c 件", "↳ 第 wi_o 件 · 父 wi_done"])
+        XCTAssertEqual(pulse.map(\.nested), [false, false, true, false])
+        XCTAssertEqual(pulse[0].workItemText, "↳ wi_c")
+        XCTAssertEqual(pulse[2].workItemText, "↳ wi_c")
+        // 点开后的「WI」「标题」两行同样前加「↳ 」；非子 WI 照原样。
+        XCTAssertEqual(pulse.map(\.workItemIDText), ["↳ wi_c", "wi_p", "↳ wi_c", "↳ wi_o"])
+        XCTAssertEqual(pulse[1].workItemTitleText, "")
+        XCTAssertTrue(pulse[2].stuck)
+        // 旧 exporter 没有 parent；没有 parent 的 nested 也不缩进。
+        let amanda = groups.flatMap(\.entries).filter { $0.agent == "amanda" }
+        XCTAssertEqual(amanda.map(\.parent), [nil, nil])
+        XCTAssertEqual(amanda.map(\.nested), [false, false])
+        XCTAssertEqual(amanda.map(\.displayLine), ["第 wi_legacy 件", "第 wi_x 件"])
+    }
+
+    /// 主身子 WI 的父 WI 不带主身标签：父 WI 垫在上方灰显，不计入主身数，也不承接父 WI 自己的请求。
+    func testMainFilterShowsAnUnlabelledParentAsContextAboveItsChild() throws {
+        var head = boardHead(wi: 4, contracts: 0)
+        head["main_total"] = .number(2)
+        let metrics = boardMetric([
+            head, boardAgent("pulse"),
+            boardEntry("wi_p", agent: "pulse", main: false),
+            boardEntry("wi_c1", agent: "pulse", parent: "wi_p", nested: true, main: true),
+            boardEntry("wi_c2", agent: "pulse", parent: "wi_p", nested: true, main: true),
+            boardEntry("wi_q", agent: "pulse", main: false),
+        ])
+        let alert = Alert(eventID: "on-parent", projectionStatus: "event_only", severity: .warning,
+                          capabilityID: "notify.action_package", title: "父 WI 的请求", occurredAt: Date(timeIntervalSince1970: 100),
+                          reason: "pulse｜父 WI 要你决定", tier: .act, workItemID: "wi_p")
+        let model = WorkBoardViewModel(metrics: metrics, actAlerts: [TriagedAlert(alert)], actTotal: 3)
+        let main = try XCTUnwrap(model.mainGroups?.first)
+        XCTAssertEqual(main.entries.map(\.id), ["wi_p", "wi_c1", "wi_c2"])
+        XCTAssertEqual(main.entries.map(\.isContext), [true, false, false])
+        XCTAssertEqual(main.countText, "WI 2")
+        XCTAssertEqual(model.verifiedMainTotal, 2)
+        XCTAssertEqual(model.requests.map(\.id), ["on-parent"])
+        XCTAssertTrue(model.matchesActTotal)
+        // 全部视图里父 WI 只出现一次，不是上下文行。
+        XCTAssertEqual(model.groups?.flatMap(\.entries).filter(\.isContext).count, 0)
+    }
+
+    /// 80 字的长摘要：父 WI 注记单独承载、原样不截；全文（读屏、悬停）仍含注记。
+    func testParentNoteStaysSeparateFromALongSummary() throws {
+        let summary = String(repeating: "长", count: 80)
+        var row = boardEntry("wi_c", agent: "pulse", parent: "wi_20261127_001")
+        row["line"] = .string(summary)
+        row["work_item_title"] = .string("子事项")
+        let entry = try XCTUnwrap(WorkBoardEntry(row: row))
+        XCTAssertEqual(entry.displayLine, "↳ " + summary)
+        XCTAssertEqual(entry.parentNote, "· 父 wi_20261127_001")
+        XCTAssertEqual(entry.fullDisplayLine, "↳ " + summary + " · 父 wi_20261127_001")
+        XCTAssertEqual(entry.workItemTitleText, "↳ 子事项")
+        row["nested"] = .boolean(true)
+        XCTAssertNil(try XCTUnwrap(WorkBoardEntry(row: row)).parentNote)
+    }
+
+    func testChildWorkItemPrefixIsOneHelper() {
+        XCTAssertEqual(StatsFormat.workItem("wi_c", parent: "wi_p"), "↳ wi_c")
+        XCTAssertEqual(StatsFormat.workItem("wi_c", parent: "wi_p", notingParent: true), "↳ wi_c · 父 wi_p")
+        XCTAssertEqual(StatsFormat.workItem("wi_c", parent: nil, notingParent: true), "wi_c")
+        XCTAssertEqual(StatsFormat.workItem("wi_c", parent: ""), "wi_c")
+    }
+
     // MARK: 在飞 WI 行（要你出手的 WI 身份与创建时长）
 
     /// 造一件在飞的活。
     private func inFlightRow(_ id: String, days: Double = 3, owner: String = "pulse") -> [String: MetricScalar] {
         ["work_item_id": .string(id), "title": .string("第 \(id) 件"), "status": .string("in_progress"),
          "days": .number(days), "owner": .string(owner)]
+    }
+
+    /// 请求的关联 WI 是子 WI 时前加「↳ 」：只认同一快照在飞行的 parent，没有就照原样。
+    func testRelatedWorkItemOfARequestMarksAChildFromItsInFlightRow() {
+        var child = inFlightRow("wi_c")
+        child["parent"] = .string("wi_p")
+        let alert = Alert(eventID: "on-child", projectionStatus: "event_only", severity: .warning,
+                          capabilityID: "notify.action_package", title: "子 WI 的请求", occurredAt: Date(timeIntervalSince1970: 100),
+                          reason: "pulse｜要你决定", tier: .act, workItemID: "wi_c")
+        XCTAssertEqual(InFlightWorkItem(row: child)?.parent, "wi_p")
+        XCTAssertEqual(TriagedAlert(alert, workItem: InFlightWorkItem(row: child)).relatedWorkItemText, "↳ wi_c")
+        XCTAssertEqual(TriagedAlert(alert, workItem: InFlightWorkItem(row: inFlightRow("wi_c"))).relatedWorkItemText, "wi_c")
+        XCTAssertEqual(TriagedAlert(alert).relatedWorkItemText, "wi_c")
     }
 }
 
@@ -1315,9 +1361,8 @@ final class TriageViewModelTests: XCTestCase {
         let model = TriageViewModel(snapshot: snapshot(alerts: [], tiers: .zero))
 
         XCTAssertEqual(model.authority.lamp, .gray)
-        XCTAssertEqual(model.authority.title, "WI 账本未核验")
-        XCTAssertFalse(model.authority.title.contains("全局"))
-        XCTAssertFalse(model.authority.detail.contains("validated"))
+        XCTAssertFalse(model.authority.isValidated)
+        XCTAssertEqual(model.authority.detail, "尚未取得 WI 账本核验")
     }
 
     func testGlobalAuthorityPresentationNamesTheValidatedWILedger() {
@@ -1337,9 +1382,8 @@ final class TriageViewModelTests: XCTestCase {
         )
 
         XCTAssertEqual(model.authority.lamp, .green)
-        XCTAssertEqual(model.authority.title, "WI 账本已核验")
-        XCTAssertEqual(model.authority.detail, "WI 账本已完整读取，与本次快照为同一版本。\nrev 4a3acd1c")
-        XCTAssertFalse(model.authority.detail.contains("端"))
+        XCTAssertTrue(model.authority.isValidated)
+        XCTAssertEqual(model.authority.detail, "WI 账本已完整读取，与本次快照为同一版本。")
     }
 
     func testUnsupportedNestedAuthoritySchemaCannotClaimValidatedGlobalTruth() {
@@ -1359,7 +1403,8 @@ final class TriageViewModelTests: XCTestCase {
         )
 
         XCTAssertNotEqual(model.authority.lamp, .green)
-        XCTAssertFalse(model.authority.title.contains("已核验"))
+        XCTAssertFalse(model.authority.isValidated)
+        XCTAssertEqual(model.authority.detail, "WI 账本核验格式不兼容")
     }
 
     private func capability(_ id: String, status: ImplementationStatus) -> Capability {
@@ -1551,12 +1596,36 @@ extension PanelViewModelTests {
     func testOikosExpiredCacheMissingNodeDuplicateAndInvalidStateNeverTurnGreen() {
         XCTAssertFalse(oikosModel(oikosRows(), at: "2026-09-18T00:25:00Z").available)
         XCTAssertFalse(oikosModel(Array(oikosRows().dropLast())).available)
+        // Only a complete, past-expiry report is 已过期; the rest cannot confirm anything.
+        XCTAssertEqual(oikosModel(oikosRows()).evidence, .current)
+        XCTAssertEqual(oikosModel(oikosRows(), at: "2026-09-18T00:25:00Z").evidence, .expired)
+        XCTAssertEqual(oikosModel(oikosRows(), at: "2026-09-17T23:59:00Z").evidence, .timeAnomaly)
+        XCTAssertEqual(oikosModel(Array(oikosRows().dropLast())).evidence, .incomplete)
+        XCTAssertEqual(OikosPlatformViewModel(metrics: SnapshotMetrics([]), now: Date()).evidence, .missing)
         var rows = oikosRows(); rows[0] = rows[1]
         XCTAssertFalse(oikosModel(rows).available)
         rows = oikosRows(); rows[0]["status"] = .string("future-state")
         XCTAssertEqual(oikosModel(rows).lamp, .gray)
         let missing = OikosPlatformViewModel(metrics: SnapshotMetrics([]), now: Date())
         XCTAssertFalse(missing.available); XCTAssertEqual(missing.lamp, .gray)
+    }
+    /// 正常 names the oldest reading it rests on, in 北京时间, with the date only across midnight.
+    @MainActor
+    func testPlatformNormalNamesTheOlderOfRuntimeAndResourceReadings() {
+        let now = OikosNode.date("2026-09-18T00:10:00Z")!
+        func status(runtimeAt: String) -> (value: String, note: String, lamp: StatusLamp) {
+            DashboardStatusContext(authority: GlobalAuthorityViewModel(projection: nil),
+                relay: RelayViewModel(metrics: SnapshotMetrics([]), hasSnapshot: true, at: now),
+                harness: HarnessViewModel(metrics: SnapshotMetrics([]), hasSnapshot: true),
+                health: .ok, incidents: [], observedAt: OikosNode.date("2026-09-18T00:06:00Z")!,
+                runtimeObservations: [OikosNode.date(runtimeAt)!])
+                .currentStatus(now: now, resources: oikosModel(oikosRows(), at: "2026-09-18T00:10:00Z"))
+        }
+        XCTAssertTrue(status(runtimeAt: "2026-09-18T00:05:00Z") == ("正常", "08:00 检查", .green), "resources older")
+        XCTAssertTrue(status(runtimeAt: "2026-09-17T23:58:00Z") == ("正常", "07:58 检查", .green), "runtime older")
+        let midnight = OikosNode.date("2026-09-17T16:10:00Z")!
+        XCTAssertEqual(StatsFormat.shortClockBeijing(OikosNode.date("2026-09-17T15:50:00Z")!, now: midnight), "昨日 23:50")
+        XCTAssertEqual(StatsFormat.shortClockBeijing(OikosNode.date("2026-09-16T15:50:00Z")!, now: midnight), "09-16 23:50")
     }
 }
 
@@ -1649,7 +1718,7 @@ extension PanelViewModelTests {
                 presentation:StatusPresentation(runtimeHealth:health,coverage:.unknown))
             XCTAssertEqual(model.menuQuotaText,"97%")
             XCTAssertEqual(model.menuWIText,"19")
-            XCTAssertTrue(model.menuAccessibilityLabel.contains("Codex 7 天额度已用 97%"))
+            XCTAssertTrue(model.menuAccessibilityLabel.contains("Codex 周配额：97%"))
             XCTAssertTrue(model.menuAccessibilityLabel.contains("已读要你出手 19 项"))
             if health == .critical { XCTAssertEqual(model.menuBadge,"!") }
         }
@@ -1799,7 +1868,7 @@ extension PanelViewModelTests {
         XCTAssertEqual(relay.ccQuotaObservedAt, now.addingTimeInterval(-4 * 86400))
         XCTAssertNil(relay.ccQuotaReason)
         XCTAssertEqual(menu(inside).menuCCText, "4%")
-        XCTAssertTrue(menu(inside).menuAccessibilityLabel.contains("CC 7 天额度已用 4%"))
+        XCTAssertTrue(menu(inside).menuAccessibilityLabel.contains("CC 周配额：4%"))
 
         let cases: [(String, SnapshotMetrics)] = [
             ("previous window", ccQuota(observed: now.addingTimeInterval(-6 * 86400), resets: resets)),
@@ -1814,9 +1883,12 @@ extension PanelViewModelTests {
             XCTAssertNil(gated.ccResetsAt, label)
             XCTAssertNil(gated.ccQuotaObservedAt, label)
             XCTAssertEqual(gated.ccLamp, .gray, label)
-            XCTAssertEqual(gated.ccQuotaReason, "当前 7 天窗口内尚无 CC 额度读数，下一次 CC 回合后更新", label)
+            // A future time and an absent reading are not an elapsed window; each names its own reason.
+            XCTAssertEqual(gated.ccQuotaReason, label == "future observation" ? "CC 配额读取时间在未来，暂不显示"
+                           : label == "absent" ? "Relay 尚未记录 CC 配额，下一次 CC 回合后更新"
+                           : "当前周配额窗口内尚无 CC 读数，下一次 CC 回合后更新", label)
             XCTAssertEqual(menu(metrics).menuCCText, "—", label)
-            XCTAssertTrue(menu(metrics).menuAccessibilityLabel.contains("CC 额度待更新，不以旧数或零替代"), label)
+            XCTAssertTrue(menu(metrics).menuAccessibilityLabel.contains("CC 周配额：未知"), label)
         }
     }
 
@@ -1825,8 +1897,8 @@ extension PanelViewModelTests {
     func testCCQuotaPassesExporterReasonWhenNothingWasObserved() {
         let now = Date(timeIntervalSince1970: 1_790_800_000)
         for (code, text) in [
-            ("quota_source_unavailable", "Relay 尚未记录 CC 额度，下一次 CC 回合后更新"),
-            ("invalid_quota_window", "CC 额度读数无效，暂不显示"),
+            ("quota_source_unavailable", "Relay 尚未记录 CC 配额，下一次 CC 回合后更新"),
+            ("invalid_quota_window", "CC 配额读数无效，暂不显示"),
         ] {
             let metrics = SnapshotMetrics([
                 Metric(id: MetricID.ccUsedPercent, capabilityID: "s1.request_trace_capture", status: .unknown,
@@ -1842,20 +1914,24 @@ extension PanelViewModelTests {
     func testCCQuotaReasonCodesReadAsPlainWords() {
         XCTAssertNil(RelayViewModel.ccQuotaReasonText(nil))
         XCTAssertEqual(RelayViewModel.ccQuotaReasonText("quota_source_unavailable"),
-                       "Relay 尚未记录 CC 额度，下一次 CC 回合后更新")
-        XCTAssertEqual(RelayViewModel.ccQuotaReasonText("invalid_quota_window"), "CC 额度读数无效，暂不显示")
+                       "Relay 尚未记录 CC 配额，下一次 CC 回合后更新")
+        XCTAssertEqual(RelayViewModel.ccQuotaReasonText("invalid_quota_window"), "CC 配额读数无效，暂不显示")
     }
 
     private func codexQuota(observed: Date, resets: Date, percent: Double = 12) -> SnapshotMetrics {
+        SnapshotMetrics(codexQuotaMetrics(observed: observed, resets: resets, percent: percent))
+    }
+
+    private func codexQuotaMetrics(observed: Date, resets: Date, percent: Double = 12) -> [Metric] {
         let scope = "Codex account; codex bucket; 10080-minute window"
-        return SnapshotMetrics([
+        return [
             Metric(id: MetricID.codexUsedPercent, capabilityID: "s1.request_trace_capture", status: .available,
                    value: .number(percent), unit: "percent", window: "provider_week", quality: .validated,
                    scope: scope, observedAt: observed),
             Metric(id: MetricID.codexResetsAt, capabilityID: "s1.request_trace_capture", status: .available,
                    value: .number(resets.timeIntervalSince1970), unit: "unix_seconds", window: "provider_week",
                    quality: .validated, scope: scope, observedAt: observed),
-        ])
+        ]
     }
 
     /// The cost publisher reads Codex quota on its own schedule; like CC, the
@@ -1889,18 +1965,91 @@ extension PanelViewModelTests {
             XCTAssertNil(gated.codexResetsAt, label)
             XCTAssertNil(gated.codexQuotaObservedAt, label)
             XCTAssertEqual(gated.codexLamp, .gray, label)
-            XCTAssertEqual(gated.codexQuotaReason, "当前 7 天窗口内尚无 Codex 额度读数，等待下一次账号查询", label)
+            XCTAssertEqual(gated.codexQuotaReason, label == "future observation" ? "Codex 配额读取时间在未来，暂不显示"
+                           : "当前周配额窗口内尚无 Codex 读数，等待下一次账号查询", label)
             XCTAssertEqual(menu(metrics).menuQuotaText, "—", label)
         }
+    }
+
+    /// Every subscription row reads "周 / 5 小时配额：x% / y%"; a missing window is 未知, never 0%.
+    func testQuotaRowsShareOneWordingWithBothWindows() {
+        let now = Date(timeIntervalSince1970: 1_790_800_000)
+        func five(_ id: String, _ value: Double, age: TimeInterval) -> Metric {
+            Metric(id: id, capabilityID: "s1.request_trace_capture", status: .available, value: .number(value),
+                   unit: "percent", window: "5h", quality: .validated, scope: "5-hour window",
+                   observedAt: now.addingTimeInterval(-age))
+        }
+        let weekly = codexQuotaMetrics(observed: now.addingTimeInterval(-600), resets: now.addingTimeInterval(86400), percent: 100)
+        let relay = RelayViewModel(metrics: SnapshotMetrics(weekly + [five(MetricID.codexFiveHourUsedPercent, 0, age: 600)]),
+                                   hasSnapshot: true, at: now)
+        XCTAssertEqual(relay.codexFiveHourUsedPercent, 0, "a measured 0% is a reading")
+        XCTAssertEqual(relay.codexQuotaSummary, "周 / 5 小时配额：100% / 0%")
+        let stale = RelayViewModel(metrics: SnapshotMetrics(weekly + [five(MetricID.codexFiveHourUsedPercent, 40, age: 5 * 3600)]),
+                                   hasSnapshot: true, at: now)
+        XCTAssertNil(stale.codexFiveHourUsedPercent, "a reading older than its 5-hour window is not shown")
+        XCTAssertEqual(stale.codexQuotaSummary, "周 / 5 小时配额：100% / 未知")
+        let empty = RelayViewModel(metrics: SnapshotMetrics([]), hasSnapshot: true, at: now)
+        XCTAssertEqual(empty.codexQuotaSummary, "周 / 5 小时配额：未知 / 未知")
+        XCTAssertEqual(empty.ccQuotaSummary, "周 / 5 小时配额：未知 / 未知")
+        XCTAssertEqual(empty.grokQuotaSummary, "周 / 5 小时配额：未知 / —")
+    }
+
+    /// A 5-hour window that resets is unknown from that moment, even when the reading is under 5 hours old;
+    /// a current weekly reading beside a missing 5-hour window keeps its own figure and names the 5-hour reason.
+    func testFiveHourWindowStopsAtItsPublishedReset() {
+        let now = Date(timeIntervalSince1970: 1_790_800_000)
+        let observed = now.addingTimeInterval(-3600)
+        func metric(_ id: String, _ value: Double?, unit: String, reason: String? = nil) -> Metric {
+            Metric(id: id, capabilityID: "s1.request_trace_capture", status: value == nil ? .unknown : .available,
+                   value: value.map(MetricValue.number) ?? .null, unit: unit, window: "5h", quality: .validated,
+                   scope: "5-hour window", observedAt: value == nil ? nil : observed, reason: reason)
+        }
+        let weekly = codexQuotaMetrics(observed: observed, resets: now.addingTimeInterval(86400), percent: 40)
+        func relay(resets: Date) -> RelayViewModel {
+            RelayViewModel(metrics: SnapshotMetrics(weekly + [
+                metric(MetricID.codexFiveHourUsedPercent, 70, unit: "percent"),
+                metric(MetricID.codexFiveHourResetsAt, resets.timeIntervalSince1970, unit: "unix_seconds")]),
+                hasSnapshot: true, at: now)
+        }
+        let current = relay(resets: now.addingTimeInterval(1800))
+        XCTAssertEqual(current.codexFiveHourUsedPercent, 70)
+        XCTAssertEqual(current.codexFiveHourResetsAt, now.addingTimeInterval(1800))
+        XCTAssertNil(current.codexFiveHourReason)
+        // Read an hour ago, but the window reset a minute ago: the previous window's share is not shown.
+        let reset = relay(resets: now.addingTimeInterval(-60))
+        XCTAssertNil(reset.codexFiveHourUsedPercent)
+        XCTAssertNil(reset.codexFiveHourResetsAt)
+        XCTAssertEqual(reset.codexQuotaSummary, "周 / 5 小时配额：40% / 未知")
+        XCTAssertEqual(reset.codexFiveHourReason, "5 小时窗口已重置，当前窗口内尚无读数")
+        // Weekly normal, 5-hour window absent from the reading.
+        let missing = RelayViewModel(metrics: SnapshotMetrics(weekly + [
+            metric(MetricID.codexFiveHourUsedPercent, nil, unit: "percent", reason: "five_hour_window_unavailable")]),
+            hasSnapshot: true, at: now)
+        XCTAssertEqual(missing.codexUsedPercent, 40)
+        XCTAssertEqual(missing.codexQuotaSummary, "周 / 5 小时配额：40% / 未知")
+        XCTAssertEqual(missing.codexFiveHourReason, "本次读数没有 5 小时窗口")
+        // A reading timed in the future is invalid, not a reset window.
+        XCTAssertEqual(RelayViewModel(metrics: SnapshotMetrics(weekly + [
+            Metric(id: MetricID.codexFiveHourUsedPercent, capabilityID: "s1.request_trace_capture",
+                   status: .available, value: .number(10), unit: "percent", window: "5h",
+                   quality: .validated, scope: "5h", observedAt: now.addingTimeInterval(600))]),
+            hasSnapshot: true, at: now).codexFiveHourReason, "5 小时配额读取时间在未来，暂不显示")
+        // CC follows the same rule.
+        let cc = RelayViewModel(metrics: SnapshotMetrics([
+            Metric(id: MetricID.ccFiveHourUsedPercent, capabilityID: "s1.request_trace_capture", status: .available,
+                   value: .number(30), unit: "percent", window: "5h", quality: .validated, scope: "5h", observedAt: observed),
+            metric(MetricID.ccFiveHourResetsAt, now.addingTimeInterval(-1).timeIntervalSince1970, unit: "unix_seconds")]),
+            hasSnapshot: true, at: now)
+        XCTAssertNil(cc.ccFiveHourUsedPercent)
     }
 
     func testCodexQuotaReasonCodesReadAsPlainWords() {
         let now = Date(timeIntervalSince1970: 1_790_800_000)
         for (code, text) in [
-            ("quota_source_unavailable", "尚未取得 Codex 额度读数，等待下一次账号查询"),
-            ("quota_window_elapsed", "当前 7 天窗口内尚无 Codex 额度读数，等待下一次账号查询"),
-            ("quota_outside_current_window", "当前 7 天窗口内尚无 Codex 额度读数，等待下一次账号查询"),
-            ("invalid_quota_window", "Codex 额度读数无效，暂不显示"),
+            ("quota_source_unavailable", "尚未取得 Codex 配额读数，等待下一次账号查询"),
+            ("quota_window_elapsed", "当前周配额窗口内尚无 Codex 读数，等待下一次账号查询"),
+            ("quota_outside_current_window", "当前周配额窗口内尚无 Codex 读数，等待下一次账号查询"),
+            ("invalid_quota_window", "Codex 配额读数无效，暂不显示"),
         ] {
             let metrics = SnapshotMetrics([
                 Metric(id: MetricID.codexUsedPercent, capabilityID: "s1.request_trace_capture", status: .unknown,
@@ -1913,7 +2062,7 @@ extension PanelViewModelTests {
         }
         XCTAssertNil(RelayViewModel.codexQuotaReasonText(nil))
         XCTAssertEqual(RelayViewModel(metrics: SnapshotMetrics([]), hasSnapshot: true, at: now).codexQuotaReason,
-                       "尚未取得 Codex 额度读数，等待下一次账号查询")
+                       "尚未取得 Codex 配额读数，等待下一次账号查询")
     }
 
     /// CODEX, CC and WI share one slot width; the optional marker follows them.
@@ -1991,7 +2140,7 @@ extension PanelViewModelTests {
         XCTAssertEqual(relay.grokQuotaObservedAt, observed)
         XCTAssertEqual(relay.grokPlanLabel, "Grok Bot Plan")
         XCTAssertNil(relay.grokQuotaReason)
-        XCTAssertEqual(relay.grokQuotaSummary, "已用 87%")
+        XCTAssertEqual(relay.grokQuotaSummary, "周 / 5 小时配额：87% / —")
         let menu = grokMenu(metrics, at: now)
         XCTAssertFalse(menu.menuAccessibilityLabel.localizedCaseInsensitiveContains("grok"))
         XCTAssertEqual(menu, grokMenu(SnapshotMetrics([]), at: now), "a Grok reading changes nothing on the bar")
@@ -2013,19 +2162,19 @@ extension PanelViewModelTests {
             ("switched", grokUnavailable("account_changed_during_read", observed: failedAt),
              "读取期间切换了账号，等待下一次账号查询", failedAt),
             ("schema", grokUnavailable("quota_schema_changed", observed: failedAt),
-             "额度接口的返回已变化，暂不显示", failedAt),
+             "配额接口的返回已变化，暂不显示", failedAt),
             ("no login", grokUnavailable("cursor_auth_db_unavailable", observed: failedAt),
              "本机没有可用的 Cursor 登录，需先登录", failedAt),
-            ("missing", SnapshotMetrics([]), "尚未取得 GROK 额度读数，等待下一次账号查询", nil),
+            ("missing", SnapshotMetrics([]), "尚未取得 GROK 配额读数，等待下一次账号查询", nil),
             ("exporter missing", grokUnavailable("quota_source_unavailable", observed: nil),
-             "尚未取得 GROK 额度读数，等待下一次账号查询", nil),
+             "尚未取得 GROK 配额读数，等待下一次账号查询", nil),
             ("reset passed", grokQuota(observed: now.addingTimeInterval(-3600), start: start.addingTimeInterval(-7 * 86400),
                                        resets: now),
-             "当前周期内尚无 GROK 额度读数，等待下一次账号查询", nil),
+             "当前周期内尚无 GROK 配额读数，等待下一次账号查询", nil),
             ("previous period", grokQuota(observed: start.addingTimeInterval(-3600), start: start, resets: resets),
-             "当前周期内尚无 GROK 额度读数，等待下一次账号查询", nil),
+             "当前周期内尚无 GROK 配额读数，等待下一次账号查询", nil),
             ("future", grokQuota(observed: now.addingTimeInterval(300), start: start, resets: resets),
-             "当前周期内尚无 GROK 额度读数，等待下一次账号查询", nil),
+             "GROK 配额读取时间在未来，暂不显示", nil),
         ]
         for (label, metrics, reason, observed) in cases {
             let relay = RelayViewModel(metrics: metrics, hasSnapshot: true, at: now)
@@ -2033,7 +2182,7 @@ extension PanelViewModelTests {
             XCTAssertNil(relay.grokResetsAt, label)
             XCTAssertEqual(relay.grokQuotaObservedAt, observed, label)
             XCTAssertEqual(relay.grokQuotaReason, reason, label)
-            XCTAssertEqual(relay.grokQuotaSummary, "待更新", label)
+            XCTAssertEqual(relay.grokQuotaSummary, "周 / 5 小时配额：未知 / —", label)
             XCTAssertFalse(relay.grokQuotaNotApplicable, label)
             XCTAssertEqual(relay.grokLamp, .gray, label)
         }
@@ -2043,14 +2192,14 @@ extension PanelViewModelTests {
     func testGrokPooledAllowanceIsNotApplicableNotAFabricatedQuota() {
         let now = Date(timeIntervalSince1970: 1_792_569_600)
         for (code, reason) in [
-            ("pooled_enterprise_allowance", "该账号使用企业共享额度，没有个人周额度"),
-            ("no_personal_allowance", "该账号没有个人周额度"),
+            ("pooled_enterprise_allowance", "该账号使用企业共享配额，没有个人周配额"),
+            ("no_personal_allowance", "该账号没有个人周配额"),
         ] {
             let metrics = grokUnavailable(code, observed: now, label: "Grok Bot Plan")
             let relay = RelayViewModel(metrics: metrics, hasSnapshot: true, at: now)
             XCTAssertNil(relay.grokUsedPercent, code)
             XCTAssertTrue(relay.grokQuotaNotApplicable, code)
-            XCTAssertEqual(relay.grokQuotaSummary, "不适用", code)
+            XCTAssertEqual(relay.grokQuotaSummary, "周 / 5 小时配额：— / —", code)
             XCTAssertEqual(relay.grokQuotaReason, reason, code)
             XCTAssertEqual(relay.grokPlanLabel, "Grok Bot Plan", code)
         }
@@ -2116,9 +2265,87 @@ extension PanelViewModelTests {
         XCTAssertNil(groups[2].fiveHourResetsAt)
         XCTAssertEqual(relay.agyQuotaObservedAt, observed)
         XCTAssertNil(relay.agyQuotaReason)
-        XCTAssertEqual(relay.agyQuotaSummary, "最低剩 99%")
+        XCTAssertEqual(groups.map(\.shortName), ["Gemini", "Claude/GPT", "Argon"])
+        XCTAssertEqual(groups[0].summary, "周 / 5 小时配额：0% / 1%", "0.89% used rounds down")
+        XCTAssertEqual(groups[2].summary, "周 / 5 小时配额：0% / —", "Argon has no 5-hour window")
+        // A group that has a 5-hour window but no current reading for it is 未知, not —.
+        let gemini = AgyQuotaGroup(name: "Gemini Models", weeklyRemainingPercent: 50, weeklyResetsAt: nil,
+                                   fiveHourRemainingPercent: nil, fiveHourResetsAt: nil)
+        XCTAssertEqual(gemini.summary, "周 / 5 小时配额：50% / 未知")
         XCTAssertEqual(relay.agyLamp, .green)
-        XCTAssertEqual(CostDashboardView.agyBucketText(100, nil), "剩 100% · 未知 重置")
+    }
+
+    /// The 2026-11-26 reading: the Claude/GPT weekly limit is spent and its
+    /// 5-hour bucket is disabled. The group stays; its 5-hour window is not a reading.
+    func testAgyDisabledFiveHourBucketKeepsTheGroupWithoutAReading() {
+        let now = SnapshotDecoder.parseISO8601("2026-11-26T10:33:00Z")!
+        func row(_ group: String, _ window: String, _ fraction: Double, _ reset: String) -> [String: MetricScalar] {
+            ["group": .string(group), "window": .string(window), "remaining_fraction": .number(fraction),
+             "resets_at": .number(SnapshotDecoder.parseISO8601(reset)!.timeIntervalSince1970)]
+        }
+        let rows = [
+            row("Gemini Models", "weekly", 0.938244640827179, "2026-12-03T07:18:16Z"),
+            row("Gemini Models", "5h", 0.752978503704071, "2026-11-26T12:18:16Z"),
+            row("Claude and GPT models", "weekly", 0, "2026-12-02T04:58:15Z"),
+            ["group": .string("Claude and GPT models"), "window": .string("5h"), "disabled": .boolean(true)],
+        ]
+        let relay = RelayViewModel(metrics: agyQuota(observed: now.addingTimeInterval(-60), rows: rows),
+                                   hasSnapshot: true, at: now)
+        let groups = relay.agyQuotaGroups ?? []
+        XCTAssertEqual(groups.map(\.name), ["Gemini Models", "Claude and GPT models"])
+        XCTAssertFalse(groups[0].fiveHourDisabled)
+        XCTAssertEqual(groups[1].weeklyRemainingPercent, 0)
+        XCTAssertNil(groups[1].fiveHourRemainingPercent)
+        XCTAssertTrue(groups[1].fiveHourDisabled)
+        XCTAssertEqual(groups[0].summary, "周 / 5 小时配额：6% / 24%", "24.7% used rounds down")
+        XCTAssertEqual(groups[1].summary, "周 / 5 小时配额：100% / —")
+        XCTAssertEqual(groups[1].lamp, .red)
+        XCTAssertEqual(relay.agyLamp, .green, "Gemini still has room; the spent Claude/GPT group colours only its own row")
+        // A disabled row alone is no reading.
+        let alone = RelayViewModel(metrics: agyQuota(observed: now.addingTimeInterval(-60), rows: [rows[3]]),
+                                   hasSnapshot: true, at: now)
+        XCTAssertNil(alone.agyQuotaGroups)
+    }
+
+    /// The 2026-12-02 reading (agy 1.5.22): the never-used Claude/GPT buckets are
+    /// published full with no reset time. They are a reading (0% used), and the reset reads 未开始.
+    func testAgyUnusedBucketsAreFullWithNoResetTime() {
+        let now = SnapshotDecoder.parseISO8601("2026-12-02T09:55:00Z")!
+        let observed = now.addingTimeInterval(-300)
+        func unused(_ window: String) -> [String: MetricScalar] {
+            ["group": .string("Claude and GPT models"), "window": .string(window), "remaining_fraction": .number(1)]
+        }
+        let gemini: [String: MetricScalar] = ["group": .string("Gemini Models"), "window": .string("weekly"),
+            "remaining_fraction": .number(0.8312),
+            "resets_at": .number(SnapshotDecoder.parseISO8601("2026-12-03T07:18:16Z")!.timeIntervalSince1970)]
+        let relay = RelayViewModel(metrics: agyQuota(observed: observed, rows: [gemini, unused("weekly"), unused("5h")]),
+                                   hasSnapshot: true, at: now)
+        let groups = relay.agyQuotaGroups ?? []
+        XCTAssertEqual(groups.map(\.name), ["Gemini Models", "Claude and GPT models"])
+        XCTAssertEqual(groups[1].weeklyRemainingPercent, 100)
+        XCTAssertEqual(groups[1].fiveHourRemainingPercent, 100)
+        XCTAssertNil(groups[1].weeklyResetsAt)
+        XCTAssertEqual(groups[1].summary, "周 / 5 小时配额：0% / 0%")
+        XCTAssertEqual(groups[1].weeklyResetText, "未开始")
+        XCTAssertEqual(groups[1].fiveHourResetText, "未开始")
+        XCTAssertNotEqual(groups[0].weeklyResetText, "未开始")
+        XCTAssertNil(relay.agyQuotaReason)
+        // Gemini has used 16.88%; the full Claude/GPT group does not hide it.
+        XCTAssertEqual(agyMenu(agyQuota(observed: observed, rows: [gemini, unused("weekly"), unused("5h")]), at: now)
+            .menuAgyText, "16%")
+        XCTAssertEqual(agyMenu(agyQuota(observed: observed, rows: [unused("weekly")]), at: now).menuAgyText, "—",
+                       "a reading without the Gemini group leaves the slot unknown")
+        var unusedGemini = unused("weekly")
+        unusedGemini["group"] = .string("Gemini Models")
+        XCTAssertEqual(agyMenu(agyQuota(observed: observed, rows: [unusedGemini]), at: now).menuAgyText, "0%",
+                       "an unused Gemini bucket is a reading")
+        // Without a reset time only a full bucket is a reading.
+        var partial = unused("weekly")
+        partial["remaining_fraction"] = .number(0.5)
+        XCTAssertNil(RelayViewModel(metrics: agyQuota(observed: observed, rows: [partial]), hasSnapshot: true, at: now)
+            .agyQuotaGroups)
+        // A window with no reading at all stays 未知.
+        XCTAssertEqual(AgyQuotaGroup.resetText(nil, remaining: nil), "未知")
     }
 
     /// A failed read, a stale reading or a reset window shows the reason, never an old figure.
@@ -2127,24 +2354,48 @@ extension PanelViewModelTests {
         let failedAt = now.addingTimeInterval(-60)
         let cases: [(String, SnapshotMetrics, Date, String, Date?)] = [
             ("failed", agyQuota(observed: failedAt, status: .unknown, reason: "agy_command_failed"), now,
-             "agy 额度查询失败，等待下一次查询", failedAt),
+             "Antigravity 配额查询失败，等待下一次查询", failedAt),
             ("timeout", agyQuota(observed: failedAt, status: .unknown, reason: "agy_command_timeout"), now,
-             "agy 额度查询超时，等待下一次查询", failedAt),
+             "Antigravity 配额查询超时，等待下一次查询", failedAt),
             ("schema", agyQuota(observed: failedAt, status: .unknown, reason: "quota_schema_changed"), now,
-             "agy 额度输出格式已变化，暂不显示", failedAt),
-            ("missing", SnapshotMetrics([]), now, "尚未取得 agy 额度读数，等待下一次查询", nil),
+             "Antigravity 配额输出格式已变化，暂不显示", failedAt),
+            ("missing", SnapshotMetrics([]), now, "尚未取得 Antigravity 配额读数，等待下一次查询", nil),
             ("stale", agyQuota(observed: now.addingTimeInterval(-3700)), now,
-             "agy 额度读数已超过 1 小时，不当作当前读数", nil),
+             "Antigravity 配额读数已超过 1 小时，不当作当前读数", nil),
+            // Expired before publication: the publisher withholds it as quota_reading_stale, still 待更新.
+            ("stale at publication", agyQuota(observed: nil, status: .unknown, reason: "quota_reading_stale"), now,
+             "Antigravity 配额读数已超过 1 小时，不当作当前读数", nil),
             ("all reset", agyQuota(observed: now.addingTimeInterval(8 * 86400 - 600)), now.addingTimeInterval(8 * 86400),
-             "额度窗口已重置，等待下一次查询", nil),
+             "配额窗口已重置，等待下一次查询", nil),
+            // Resets beyond 8 days are no reading; 已重置 only when a reset truly passed.
+            ("beyond 8 days", agyQuota(observed: now.addingTimeInterval(-600),
+                                       rows: [["group": .string("Gemini Models"), "window": .string("weekly"),
+                                               "remaining_fraction": .number(0.5),
+                                               "resets_at": .number(now.addingTimeInterval(9 * 86400).timeIntervalSince1970)]]),
+             now, "Antigravity 配额读数无效，暂不显示", nil),
+            ("disabled only", agyQuota(observed: now.addingTimeInterval(-600),
+                                       rows: [["group": .string("Gemini Models"), "window": .string("5h"),
+                                               "disabled": .boolean(true)]]),
+             now, "Antigravity 配额读数无效，暂不显示", nil),
+            // Only a reading truly past one hour is stale; a future or missing read time is unknown.
+            ("future", agyQuota(observed: now.addingTimeInterval(120)), now,
+             "Antigravity 配额读取时间在未来，暂不显示", nil),
+            ("no read time", agyQuota(observed: nil), now, "Antigravity 配额读数缺少读取时间，暂不显示", nil),
+            ("just under an hour", agyQuota(observed: now.addingTimeInterval(-3599),
+                                            rows: [["group": .string("Gemini Models"), "window": .string("weekly"),
+                                                    "remaining_fraction": .number(2), "resets_at": .number(1)]]), now,
+             "Antigravity 配额读数无效，暂不显示", nil),
         ]
         for (label, metrics, at, reason, observed) in cases {
             let relay = RelayViewModel(metrics: metrics, hasSnapshot: true, at: at)
             XCTAssertNil(relay.agyQuotaGroups, label)
             XCTAssertEqual(relay.agyQuotaReason, reason, label)
             XCTAssertEqual(relay.agyQuotaObservedAt, observed, label)
-            XCTAssertEqual(relay.agyQuotaSummary, "待更新", label)
             XCTAssertEqual(relay.agyLamp, .gray, label)
+            XCTAssertEqual(relay.agyQuotaStale, label.hasPrefix("stale"), label)
+            // Only an expired reading is 待更新; a failed, missing or reset one is 未知.
+            XCTAssertEqual(relay.agyUnavailableSummary,
+                           label.hasPrefix("stale") ? "周 / 5 小时配额：待更新 / 待更新" : "周 / 5 小时配额：未知 / 未知", label)
         }
         // A bucket past its reset is dropped; the rest of its group stays.
         let afterFiveHour = SnapshotDecoder.parseISO8601("2026-11-20T15:35:00Z")!
@@ -2160,34 +2411,127 @@ extension PanelViewModelTests {
             presentation: StatusPresentation(runtimeHealth: .ok, coverage: .unknown), now: now)
     }
 
-    /// The AGY slot reads the scarcest current bucket across all groups, as a used share.
-    func testAgyMenuBarSlotReadsLowestRemainingBucket() {
+    /// The AGY slot reads the weekly window of the Gemini group only, as a used share.
+    func testAgyMenuBarSlotReadsTheGeminiWeeklyWindowOnly() {
         let now = SnapshotDecoder.parseISO8601("2026-11-20T10:48:24Z")!
         func row(_ group: String, _ window: String, _ fraction: Double) -> [String: MetricScalar] {
             ["group": .string(group), "window": .string(window), "remaining_fraction": .number(fraction),
              "resets_at": .number(now.addingTimeInterval(3600).timeIntervalSince1970)]
         }
-        let rows = [row("Gemini Models", "weekly", 0.80), row("Gemini Models", "5h", 0.60),
-                    row("Claude and GPT models", "weekly", 0.07), row("Claude and GPT models", "5h", 0.30),
-                    row("Gemini 4 Argon", "weekly", 0.95)]
+        func disabled(_ group: String) -> [String: MetricScalar] {
+            ["group": .string(group), "window": .string("5h"), "disabled": .boolean(true)]
+        }
+        // Claude/GPT spent (0% left), Gemini 49% left: the slot shows Gemini's use.
+        let rows = [row("Gemini Models", "weekly", 0.49), row("Gemini Models", "5h", 0.10),
+                    row("Claude and GPT models", "weekly", 0), disabled("Claude and GPT models")]
         let metrics = agyQuota(observed: now.addingTimeInterval(-600), rows: rows)
         let menu = agyMenu(metrics, at: now)
-        XCTAssertEqual(menu.agyUsedPercent ?? 0, 93, accuracy: 0.0001)
-        XCTAssertEqual(menu.menuAgyText, "93%")
-        XCTAssertEqual(menu.agyLamp, .amber)
+        XCTAssertEqual(menu.agyUsedPercent ?? 0, 51, accuracy: 0.0001)
+        XCTAssertEqual(menu.menuAgyText, "51%", "neither the spent group nor Gemini's 5-hour window decides")
         XCTAssertEqual(menu.agyLamp, RelayViewModel(metrics: metrics, hasSnapshot: true, at: now).agyLamp,
                        "bar and panel agree on the lamp")
-        XCTAssertTrue(menu.menuAccessibilityLabel.contains("agy 额度最紧一组已用 93%"))
-        // The recorded 2026-11-20 reading: Gemini 5h at 98.6% remaining is the scarcest.
+        XCTAssertTrue(menu.menuAccessibilityLabel.contains("Antigravity 周配额：51%"))
+        // Gemini 31% left beside an untouched Claude/GPT group (100% left): the slot shows 69%, not 0%.
+        let unusedClaude: [String: MetricScalar] = ["group": .string("Claude and GPT models"), "window": .string("weekly"),
+                                                    "remaining_fraction": .number(1)]
+        for claude in [row("Claude and GPT models", "weekly", 1), unusedClaude] {
+            let gemini = agyMenu(agyQuota(observed: now.addingTimeInterval(-600),
+                                          rows: [claude, row("Gemini Models", "weekly", 0.31),
+                                                 row("Gemini 4 Argon", "weekly", 1)]), at: now)
+            XCTAssertEqual(gemini.menuAgyText, "69%")
+            XCTAssertEqual(gemini.agyUsedPercent ?? 0, 69, accuracy: 0.0001)
+            XCTAssertTrue(gemini.menuAccessibilityLabel.contains("Antigravity 周配额：69%"))
+        }
+        // Without the Gemini group the slot is unknown, however much room the others have.
+        let noGemini = agyMenu(agyQuota(observed: now.addingTimeInterval(-600),
+                                        rows: [row("Claude and GPT models", "weekly", 1), row("Gemini 4 Argon", "weekly", 0.5)]),
+                               at: now)
+        XCTAssertNil(noGemini.agyUsedPercent)
+        XCTAssertEqual(noGemini.menuAgyText, "—")
+        XCTAssertEqual(noGemini.agyLamp, .gray)
+        XCTAssertTrue(noGemini.menuAccessibilityLabel.contains("Antigravity 周配额：未知"))
+        // The publisher's placeholder for Gemini (weekly window withheld) is no reading either.
+        let withheld: [String: MetricScalar] = ["group": .string("Gemini Models"), "window": .string("weekly"),
+                                                "withheld": .string("quota_window_elapsed")]
+        XCTAssertEqual(agyMenu(agyQuota(observed: now.addingTimeInterval(-600),
+                                        rows: [row("Claude and GPT models", "weekly", 1), withheld]), at: now).menuAgyText, "—")
+        // The recorded 2026-11-20 reading: Gemini has used 0.89%.
         let recorded = agyMenu(agyQuota(observed: now.addingTimeInterval(-600)), at: now)
-        XCTAssertEqual(recorded.menuAgyText, "1%")
+        XCTAssertEqual(recorded.menuAgyText, "0%")
         XCTAssertEqual(recorded.agyLamp, .green)
-        // A fully spent bucket is a reading, not an unknown.
-        XCTAssertEqual(agyMenu(agyQuota(observed: now, rows: [row("Gemini Models", "weekly", 0)]), at: now)
-            .menuAgyText, "100%")
+        // Nearly spent is not spent: 0.4% left reads 99%, in the slot and the spoken label alike.
+        let nearly = agyMenu(agyQuota(observed: now, rows: [row("Gemini Models", "weekly", 0.004),
+                                                            row("Claude and GPT models", "weekly", 0)]), at: now)
+        XCTAssertEqual(nearly.menuAgyText, "99%")
+        XCTAssertTrue(nearly.menuAccessibilityLabel.contains("Antigravity 周配额：99%"))
+        XCTAssertEqual(StatsFormat.usedPercent(99.999), "99%")
+        XCTAssertEqual(StatsFormat.usedPercent(100), "100%")
+        XCTAssertEqual(StatsFormat.usedPercent(100 - 49.00000000000001), "51%")
+        XCTAssertEqual(StatsFormat.usedPercent(0.89), "0%")
+        // Judged on the raw remainder: 1e-17% left is not spent, though 100 − 1e-17 rounds to 100.
+        XCTAssertEqual(StatsFormat.usedPercentOfRemaining(1e-17), "99%")
+        XCTAssertEqual(StatsFormat.usedPercentOfRemaining(0), "100%")
+        XCTAssertEqual(StatsFormat.usedPercentOfRemaining(49.00000000000001), "51%")
+        // Every group spent is a reading, not an unknown.
+        let spent = [row("Gemini Models", "weekly", 0), row("Claude and GPT models", "weekly", 0),
+                     disabled("Gemini Models"), disabled("Claude and GPT models")]
+        XCTAssertEqual(agyMenu(agyQuota(observed: now, rows: spent), at: now).menuAgyText, "100%")
+        // A suspended 5-hour window alone changes nothing.
+        let suspended = [row("Gemini Models", "weekly", 0.49), disabled("Gemini Models")]
+        XCTAssertEqual(agyMenu(agyQuota(observed: now, rows: suspended), at: now).menuAgyText, "51%")
+        // Gemini's weekly window just reset: no reading, so the slot is unknown whether the other groups
+        // are spent or not; the panel keeps Gemini's row as 未知.
+        var reset = row("Gemini Models", "weekly", 0.49)
+        reset["resets_at"] = .number(now.addingTimeInterval(-60).timeIntervalSince1970)
+        for (others, label) in [([row("Claude and GPT models", "weekly", 0)], "others spent"),
+                                ([row("Claude and GPT models", "weekly", 0.49)], "others with room")] {
+            let partial = agyQuota(observed: now.addingTimeInterval(-600), rows: [reset, row("Gemini Models", "5h", 0.2)] + others)
+            let menu = agyMenu(partial, at: now)
+            XCTAssertNil(menu.agyUsedPercent, label)
+            XCTAssertEqual(menu.menuAgyText, "—", label)
+            XCTAssertTrue(menu.menuAccessibilityLabel.contains("Antigravity 周配额：未知"), label)
+            let groups = RelayViewModel(metrics: partial, hasSnapshot: true, at: now).agyQuotaGroups ?? []
+            XCTAssertEqual(groups.map(\.shortName), ["Gemini", "Claude/GPT"], label)
+            XCTAssertEqual(groups[0].summary, "周 / 5 小时配额：未知 / 80%", label)
+        }
+        // Gemini reported only through an unreadable row also stays, as 未知, and the slot is unknown.
+        let junk: [String: MetricScalar] = ["group": .string("Gemini Models"), "window": .string("weekly"),
+                                            "remaining_fraction": .number(2), "resets_at": .number(1)]
+        let unreadable = agyQuota(observed: now.addingTimeInterval(-600), rows: [junk, row("Claude and GPT models", "weekly", 0)])
+        XCTAssertEqual(agyMenu(unreadable, at: now).menuAgyText, "—")
+        XCTAssertEqual(RelayViewModel(metrics: unreadable, hasSnapshot: true, at: now).agyQuotaGroups?.first?.summary,
+                       "周 / 5 小时配额：未知 / 未知")
     }
 
     /// Stale, failed, missing or fully reset agy readings show a dash, never 0% or an old figure.
+    /// Publisher → snapshot → menu and rows, from the table `test_agy_quota.py` renders: a group whose weekly
+    /// window reset (Argon; Gemini with its 5-hour bucket disabled) keeps a 未知 row; the slot follows Gemini alone.
+    @MainActor
+    func testAgyGroupsWithoutACurrentWeeklyReadingKeepTheirRowAndBlankTheSlot() throws {
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("exporter/tests/fixtures/agy-group-cases.json")
+        let table = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let now = try XCTUnwrap(SnapshotDecoder.parseISO8601(try XCTUnwrap(table["now"] as? String)))
+        let observed = try XCTUnwrap(SnapshotDecoder.parseISO8601(try XCTUnwrap(table["observed"] as? String)))
+        func scalar(_ value: Any) -> MetricScalar {
+            switch value {
+            case let text as String: return .string(text)
+            case let number as NSNumber:
+                return CFGetTypeID(number) == CFBooleanGetTypeID() ? .boolean(number.boolValue) : .number(number.doubleValue)
+            default: return .null
+            }
+        }
+        for item in try XCTUnwrap(table["cases"] as? [[String: Any]]) {
+            let name = item["name"] as? String ?? "?"
+            let rows = try XCTUnwrap(item["published"] as? [[String: Any]]).map { $0.mapValues(scalar) }
+            let metrics = agyQuota(observed: observed, rows: rows)
+            XCTAssertEqual(agyMenu(metrics, at: now).menuAgyText, item["menu"] as? String, name)
+            let groups = RelayViewModel(metrics: metrics, hasSnapshot: true, at: now).agyQuotaGroups ?? []
+            XCTAssertEqual(Dictionary(uniqueKeysWithValues: groups.map { ($0.shortName, $0.summary) }),
+                           item["summaries"] as? [String: String], name)
+        }
+    }
+
     func testAgyMenuBarSlotUnknownShowsDashNeverZero() {
         let now = SnapshotDecoder.parseISO8601("2026-11-20T10:48:24Z")!
         let cases: [(String, SnapshotMetrics, Date)] = [
@@ -2202,7 +2546,306 @@ extension PanelViewModelTests {
             XCTAssertNil(menu.agyUsedPercent, label)
             XCTAssertEqual(menu.menuAgyText, "—", label)
             XCTAssertEqual(menu.agyLamp, .gray, label)
-            XCTAssertTrue(menu.menuAccessibilityLabel.contains("agy 额度待更新，不以旧数或零替代"), label)
+            XCTAssertTrue(menu.menuAccessibilityLabel.contains("Antigravity 周配额：未知"), label)
         }
+    }
+}
+
+/// The shared quota window table; `exporter/tests/test_quota_window.py` asserts the same file.
+final class QuotaWindowRuleTests: XCTestCase {
+    private static func raw(_ value: Any?) -> QuotaWindowRule.Raw {
+        guard let value, !(value is NSNull) else { return .missing }
+        if let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() {
+            return number.doubleValue.isFinite ? .number(number.doubleValue) : .other
+        }
+        return .other
+    }
+
+    private static func flag(_ value: Any?) -> QuotaWindowRule.Flag {
+        guard let value, !(value is NSNull) else { return .missing }
+        if let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() {
+            return number.boolValue ? .isTrue : .isFalse
+        }
+        return .other
+    }
+
+    /// Offsets become times relative to now; {"raw": x} passes x as the App would decode it.
+    private static func time(_ value: Any?, now: Date) -> QuotaWindowRule.Raw {
+        if let wrapped = value as? [String: Any] { return raw(wrapped["raw"]) }
+        return raw(value).map { now.timeIntervalSince1970 + $0 }
+    }
+
+    private static func observed(_ value: Any?, now: Date) -> QuotaWindowRule.Observed {
+        if let wrapped = value as? [String: Any] {
+            guard let text = wrapped["raw"] as? String, let date = SnapshotDecoder.parseISO8601(text) else { return .invalid }
+            return .at(date)
+        }
+        guard case let .number(offset) = raw(value) else { return .missing }
+        return .at(now.addingTimeInterval(offset))
+    }
+
+    func testEveryCaseInTheSharedTable() throws {
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("exporter/tests/fixtures/quota-window-cases.json")
+        let table = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let now = try XCTUnwrap(SnapshotDecoder.parseISO8601(try XCTUnwrap(table["now"] as? String)))
+        let cases = try XCTUnwrap(table["cases"] as? [[String: Any]])
+        XCTAssertGreaterThan(cases.count, 40)
+        for item in cases {
+            let name = item["name"] as? String ?? "?"
+            let given = try XCTUnwrap(item["input"] as? [String: Any])
+            let expect = try XCTUnwrap(item["expect"] as? [String: Any])
+            let verdict = QuotaWindowRule.judge(
+                now: now, value: Self.raw(given["value"]), status: given["status"] as? String ?? "available",
+                reason: given["reason"] as? String, observed: Self.observed(given["observed"], now: now),
+                resetsAt: Self.time(given["resets"], now: now), periodStart: Self.time(given["period_start"], now: now),
+                windowSeconds: (given["window_seconds"] as? NSNumber)?.doubleValue,
+                maxAgeSeconds: (given["max_age_seconds"] as? NSNumber)?.doubleValue,
+                scaleTop: given["scale"] as? String == "fraction" ? 1 : 100,
+                disabled: Self.flag(given["disabled"]), applicable: given["applicable"] as? Bool ?? true)
+            XCTAssertEqual(verdict.state.rawValue, expect["state"] as? String, name)
+            XCTAssertEqual(verdict.reason, expect["reason"] as? String, name)
+        }
+    }
+}
+
+/// Adversarial snapshot values through the App's models: never a figure, never a crash.
+final class AdversarialQuotaInputTests: XCTestCase {
+    /// From snapshot JSON to the panel: a quota metric with a malformed read time
+    /// is that window's 未知 (`invalid_quota_time`), not a rejected snapshot;
+    /// any other metric with a malformed time still rejects the whole snapshot.
+    @MainActor
+    func testMalformedQuotaReadTimeOnlyBlanksThatWindow() throws {
+        func snapshot(_ id: String, observedAt: Any) throws -> Data {
+            var base = try JSONSerialization.jsonObject(with: fixtureData("live-v2a")) as! [String: Any]
+            var metrics = base["metrics"] as! [[String: Any]]
+            let index = try XCTUnwrap(metrics.firstIndex { $0["id"] as? String == id })
+            metrics[index]["observed_at"] = observedAt
+            base["metrics"] = metrics
+            return try JSONSerialization.data(withJSONObject: base)
+        }
+        let original = try SnapshotDecoder().decode(try fixtureData("live-v2a"))
+        let now = try XCTUnwrap(SnapshotDecoder.parseISO8601("2026-07-25T07:16:24Z"))
+        XCTAssertNotNil(RelayViewModel(metrics: SnapshotMetrics(original), hasSnapshot: true, at: now).codexUsedPercent)
+        for bad in ["invalid", "2026-07-25 04:11:12", 17] as [Any] {
+            let decoded = try SnapshotDecoder().decode(try snapshot(MetricID.codexUsedPercent, observedAt: bad))
+            let metric = try XCTUnwrap(decoded.metrics.first { $0.id == MetricID.codexUsedPercent })
+            XCTAssertEqual(metric.observed, .invalid, "\(bad)")
+            let relay = RelayViewModel(metrics: SnapshotMetrics(decoded), hasSnapshot: true, at: now)
+            XCTAssertNil(relay.codexUsedPercent, "\(bad)")
+            XCTAssertEqual(relay.codexQuotaReason, "Codex 配额读取时间无效，暂不显示", "\(bad)")
+            // The rest of the snapshot is untouched.
+            XCTAssertEqual(decoded.metrics.count, original.metrics.count)
+            // The cache keeps it invalid rather than missing.
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let cache = FileSnapshotCache(url: directory.appendingPathComponent("snapshot-v2.json"))
+            try cache.save(decoded)
+            let cached = try XCTUnwrap(try cache.load())
+            XCTAssertEqual(cached.metrics.first { $0.id == MetricID.codexUsedPercent }?.observed, .invalid)
+        }
+        // A missing read time stays missing, not invalid.
+        let missing = try SnapshotDecoder().decode(try snapshot(MetricID.codexUsedPercent, observedAt: NSNull()))
+        XCTAssertEqual(RelayViewModel(metrics: SnapshotMetrics(missing), hasSnapshot: true, at: now).codexQuotaReason,
+                       "Codex 配额读数缺少读取时间，暂不显示")
+        // Any other metric with a malformed time still rejects the snapshot.
+        let other = try XCTUnwrap(original.metrics.first { !Metric.quotaWindowIDs.contains($0.id) }).id
+        XCTAssertThrowsError(try SnapshotDecoder().decode(try snapshot(other, observedAt: "invalid")))
+    }
+
+    func testMalformedValuesTimesAndRowsShowNoFigure() {
+        let now = Date(timeIntervalSince1970: 1_790_800_000)
+        let observed = now.addingTimeInterval(-600)
+        let reset = MetricValue.number(now.addingTimeInterval(2 * 86400).timeIntervalSince1970)
+        func metric(_ id: String, _ value: MetricValue, at: Date? = observed) -> Metric {
+            Metric(id: id, capabilityID: "s1.request_trace_capture", status: .available, value: value, unit: "percent",
+                   window: "7d", quality: .validated, scope: "test", observedAt: at)
+        }
+        let values: [MetricValue] = [.number(-1), .number(100.5), .number(1e300), .text("40"), .boolean(true),
+                                     .numbers([40]), .counts(["a": 40]), .rows([["a": .number(40)]])]
+        for value in values {
+            let relay = RelayViewModel(metrics: SnapshotMetrics([
+                metric(MetricID.codexUsedPercent, value), metric(MetricID.codexResetsAt, reset),
+                metric(MetricID.codexFiveHourUsedPercent, value), metric(MetricID.codexFiveHourResetsAt, reset),
+                metric(MetricID.ccUsedPercent, value), metric(MetricID.ccResetsAt, reset),
+                metric(MetricID.ccFiveHourUsedPercent, value), metric(MetricID.grokUsedPercent, value),
+                metric(MetricID.grokResetsAt, reset)]), hasSnapshot: true, at: now)
+            let label = "\(value)"
+            XCTAssertNil(relay.codexUsedPercent, label); XCTAssertNil(relay.codexFiveHourUsedPercent, label)
+            XCTAssertNil(relay.ccUsedPercent, label); XCTAssertNil(relay.ccFiveHourUsedPercent, label)
+            XCTAssertNil(relay.grokUsedPercent, label)
+            XCTAssertEqual(relay.codexQuotaReason, "Codex 配额读数无效，暂不显示", label)
+        }
+        // Bad resets: text, negative, beyond 8 days, infinite.
+        for bad in [MetricValue.text("x"), .number(-5), .number(now.addingTimeInterval(9 * 86400).timeIntervalSince1970),
+                    .number(.infinity), .boolean(true)] {
+            let relay = RelayViewModel(metrics: SnapshotMetrics([metric(MetricID.codexUsedPercent, .number(40)),
+                                                                metric(MetricID.codexResetsAt, bad)]), hasSnapshot: true, at: now)
+            XCTAssertNil(relay.codexUsedPercent, "\(bad)")
+        }
+        // Antigravity: available without rows, duplicate groups (first kept), malformed rows next to a good one.
+        let good: [String: MetricScalar] = ["group": .string("Gemini Models"), "window": .string("weekly"),
+                                            "remaining_fraction": .number(0.5), "resets_at": .number(now.addingTimeInterval(86400).timeIntervalSince1970)]
+        func agy(_ value: MetricValue, at: Date? = observed) -> RelayViewModel {
+            RelayViewModel(metrics: SnapshotMetrics([Metric(id: MetricID.agyQuota, capabilityID: "s1.request_trace_capture",
+                status: .available, value: value, unit: "buckets", window: "current", quality: .validated, scope: "test",
+                observedAt: at)]), hasSnapshot: true, at: now)
+        }
+        XCTAssertEqual(agy(.text("x")).agyQuotaReason, "Antigravity 配额读数无效，暂不显示")
+        XCTAssertNil(agy(.rows([])).agyQuotaGroups)
+        var twice = good; twice["remaining_fraction"] = .number(0.9)
+        var huge = good; huge["group"] = .string("Huge"); huge["remaining_fraction"] = .number(1e300)
+        var text = good; text["group"] = .string("Text"); text["remaining_fraction"] = .string("0.5")
+        var extra = good; extra["group"] = .string("Extra"); extra["used"] = .number(1)
+        var fractionalReset = good; fractionalReset["group"] = .string("Frac")
+        fractionalReset["resets_at"] = .number(now.addingTimeInterval(86400).timeIntervalSince1970 + 0.5)
+        let groups = agy(.rows([good, twice, huge, text, extra, fractionalReset])).agyQuotaGroups
+        // Malformed rows give no figure, but their groups stay listed as 未知 rather than vanish.
+        XCTAssertEqual(groups?.map(\.name), ["Gemini Models", "Huge", "Text", "Extra", "Frac"])
+        XCTAssertEqual(groups?.first?.weeklyRemainingPercent, 50, "a repeated group keeps the first")
+        XCTAssertEqual(groups?.dropFirst().allSatisfy { $0.weeklyRemainingPercent == nil && $0.summary == "周 / 5 小时配额：未知 / 未知" }, true)
+        XCTAssertEqual(agy(.rows([good, huge])).agyWeeklyRemainingPercent, 50,
+                       "the slot reads Gemini; another group's unreadable row does not blank it")
+        XCTAssertNil(agy(.rows([good]), at: now.addingTimeInterval(3600)).agyQuotaGroups)
+    }
+}
+
+/// The shared Oikos resource table; `exporter/tests/test_quota_window.py` asserts the same file.
+final class ResourceEvidenceTableTests: XCTestCase {
+    private static func scalar(_ value: Any?) -> MetricScalar {
+        switch value {
+        case let text as String: return .string(text)
+        case let number as NSNumber:
+            return CFGetTypeID(number) == CFBooleanGetTypeID() ? .boolean(number.boolValue) : .number(number.doubleValue)
+        default: return .null
+        }
+    }
+
+    /// The shape `platform_health.metrics` publishes when it withholds the rows:
+    /// an unknown metric plus the `oikos-platform-health` source naming why.
+    func testPublishedWithheldReportKeepsThePublisherVerdict() throws {
+        let cases: [(String, String?, OikosPlatformViewModel.Evidence)] = [
+            ("stale", "stale", .expired), ("error", "time_anomaly", .timeAnomaly),
+            ("error", "incomplete", .incomplete), ("error", "unavailable", .missing)]
+        for (freshness, code, evidence) in cases {
+            var base = try JSONSerialization.jsonObject(with: fixtureData("ok-full")) as! [String: Any]
+            let now = try XCTUnwrap(SnapshotDecoder.parseISO8601(base["generated_at"] as! String))
+            var metrics = base["metrics"] as! [[String: Any]]
+            metrics.append(["id": "oikos.platform.nodes", "capability_id": "oikos.platform_health",
+                            "status": "unknown", "value": NSNull(), "unit": "nodes", "window": "current",
+                            "sample_count": NSNull(), "quality": "unavailable",
+                            "scope": "Oikos resident nodes and trusted Linux runner pool",
+                            "observed_at": NSNull(), "reason": "Oikos 资源快照不符合版本、时间、完整性契约"])
+            base["metrics"] = metrics
+            var provenance = base["provenance"] as! [String: Any]
+            var sources = provenance["sources"] as! [[String: Any]]
+            sources.append(["id": "oikos-platform-health", "freshness": freshness, "observed_at": NSNull(),
+                            "error_code": code as Any])
+            provenance["sources"] = sources
+            base["provenance"] = provenance
+            let snapshot = try SnapshotDecoder().decode(JSONSerialization.data(withJSONObject: base))
+            let model = OikosPlatformViewModel(snapshot: snapshot, now: now)
+            XCTAssertEqual(model.evidence, evidence, code ?? "nil")
+            XCTAssertFalse(model.available)
+        }
+    }
+
+    /// Snapshot JSON → dashboard: 正常 names the earliest runtime or resource observation, never the snapshot time;
+    /// a runtime reading that is missing or later than the snapshot is 无法确认, never replaced by the snapshot time.
+    @MainActor
+    func testPlatformNormalTimeComesFromObservationsNotSnapshotTime() throws {
+        let table = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("exporter/tests/fixtures/resource-evidence-cases.json"))) as? [String: Any])
+        let template = try XCTUnwrap(table["template"] as? [[String: Any]])
+        // 14:20 北京时间 snapshot; runtime and resources observed earlier in either order.
+        let normal = { (note: String) in ("正常", note, StatusLamp.green) }
+        let cases: [([String?], (String, String, StatusLamp))] = [
+            (["06:18:00"], normal("14:18 检查")), (["06:19:30"], normal("14:19 检查")),
+            (["06:19:30", "06:18:30"], normal("14:18 检查")),
+            ([nil], ("无法确认", "运行证据读不到", .gray)), (["06:22:00"], ("无法确认", "运行报告时间异常", .gray)),
+            (["06:18:00", nil], ("无法确认", "运行证据读不到", .gray)),
+            (["06:18:00", "06:22:00"], ("无法确认", "运行报告时间异常", .gray))]
+        let resource = "06:19:00"
+        for (runtime, expected) in cases {
+            var base = try JSONSerialization.jsonObject(with: fixtureData("ok-full")) as! [String: Any]
+            base["generated_at"] = "2026-11-26T06:20:00Z"
+            base["expires_at"] = "2026-11-26T07:05:00Z"
+            let capabilities = base["capabilities"] as! [[String: Any]]
+            let runtimeTemplate = try XCTUnwrap(capabilities.first { $0["aggregation_role"] as? String == "runtime" })
+            base["capabilities"] = capabilities.filter { $0["aggregation_role"] as? String != "runtime" }
+                + runtime.enumerated().map { index, time in
+                    var copy = runtimeTemplate; var freshness = copy["freshness"] as! [String: Any]
+                    copy["id"] = "runtime.case\(index)"
+                    freshness["observed_at"] = time.map { "2026-11-26T\($0)Z" } ?? NSNull(); copy["freshness"] = freshness
+                    return copy
+                }
+            let rows = template.map { $0.merging(["observed_at": "2026-11-26T\(resource)Z",
+                                                  "expires_at": "2026-11-26T06:40:00Z"]) { $1 } }
+            base["metrics"] = (base["metrics"] as! [[String: Any]]) + [[
+                "id": "oikos.platform.nodes", "capability_id": "oikos.platform_health", "status": "available",
+                "value": rows, "unit": "nodes", "window": "current", "sample_count": NSNull(), "quality": "validated",
+                "scope": "test", "observed_at": "2026-11-26T\(resource)Z", "reason": NSNull()]]
+            let snapshot = try SnapshotDecoder().decode(JSONSerialization.data(withJSONObject: base))
+            let now = try XCTUnwrap(SnapshotDecoder.parseISO8601("2026-11-26T06:21:00Z"))
+            let resources = OikosPlatformViewModel(snapshot: snapshot, now: now)
+            XCTAssertEqual(resources.evidence, .current)
+            let context = DashboardStatusContext(authority: GlobalAuthorityViewModel(projection: nil),
+                relay: RelayViewModel(metrics: SnapshotMetrics([]), hasSnapshot: true, at: now),
+                harness: HarnessViewModel(metrics: SnapshotMetrics([]), hasSnapshot: true),
+                health: snapshot.overall.runtimeHealth, incidents: snapshot.incidents, observedAt: snapshot.generatedAt,
+                runtimeObservations: DashboardStatusContext.runtimeObservations(in: snapshot))
+            XCTAssertEqual(context.runtimeObservations.count, runtime.count)
+            XCTAssertTrue(context.currentStatus(now: now, resources: resources) == expected, "\(runtime)")
+        }
+    }
+
+    func testEveryCaseInTheSharedTable() throws {
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("exporter/tests/fixtures/resource-evidence-cases.json")
+        let table = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let now = try XCTUnwrap(SnapshotDecoder.parseISO8601(try XCTUnwrap(table["now"] as? String)))
+        let template = try XCTUnwrap(table["template"] as? [[String: Any]])
+        let formatter = ISO8601DateFormatter()
+        func at(_ offset: Double) -> String { formatter.string(from: now.addingTimeInterval(offset)) }
+        let expected: [String: OikosPlatformViewModel.Evidence] = [
+            "current": .current, "expired": .expired, "time_anomaly": .timeAnomaly,
+            "incomplete": .incomplete, "missing": .missing]
+        for item in try XCTUnwrap(table["cases"] as? [[String: Any]]) {
+            let name = item["name"] as? String ?? "?"
+            var rows: [[String: Any]] = []
+            if item["rows"] as? String != "none" {
+                let observed = (item["observed"] as? NSNumber)?.doubleValue ?? -60
+                let expires = (item["expires"] as? NSNumber)?.doubleValue ?? 1440
+                let base = template.map { $0.merging(["observed_at": at(observed), "expires_at": at(expires)]) { $1 } }
+                let dropped = Set((item["drop"] as? [Int]) ?? [])
+                rows = base.enumerated().filter { !dropped.contains($0.offset) }.map(\.element)
+                for patch in (item["patch"] as? [[String: Any]]) ?? [] {
+                    let index = try XCTUnwrap(patch["row"] as? Int)
+                    for (key, value) in try XCTUnwrap(patch["set"] as? [String: Any]) {
+                        let offset = (value as? [String: Any])?["offset"] as? NSNumber
+                        rows[index][key] = offset.map { at($0.doubleValue) } ?? value
+                    }
+                }
+                for extra in (item["append"] as? [[String: Any]]) ?? [] {
+                    let copy = try XCTUnwrap(extra["copy"] as? Int)
+                    rows.append(base[copy].merging(try XCTUnwrap(extra["set"] as? [String: Any])) { $1 })
+                }
+            }
+            let metric = Metric(id: "oikos.platform.nodes", capabilityID: "oikos.platform_health",
+                                status: rows.isEmpty ? .unknown : .available,
+                                value: rows.isEmpty ? .null : .rows(rows.map { $0.mapValues(Self.scalar) }),
+                                unit: "nodes", window: "current", quality: .validated, scope: "test", observedAt: now)
+            let model = OikosPlatformViewModel(metrics: SnapshotMetrics([metric]), now: now,
+                                               sourceVerdict: item["source"] as? String)
+            XCTAssertEqual(model.evidence, expected[item["expect"] as? String ?? ""], name)
+        }
+    }
+}
+
+private extension QuotaWindowRule.Raw {
+    func map(_ transform: (Double) -> Double) -> QuotaWindowRule.Raw {
+        if case let .number(value) = self { return .number(transform(value)) }
+        return self
     }
 }

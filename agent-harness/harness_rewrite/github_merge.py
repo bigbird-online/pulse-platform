@@ -73,6 +73,8 @@ PENDING_WAIT = 3 * 3600
 CHECK_SKIP = frozenset({"skipped", "neutral"})
 CHECK_PAGES = 3  # Pages of 100 per list; a longer list cannot be proven complete.
 CHECK_PAGE_SIZE = 100
+# A PR's file list: GitHub lists at most 3000 files, so 30 pages prove any list complete.
+FILE_PAGES = 30
 CHECK_NAMES = 50  # Names kept per group in the WI observation; the rest are counted.
 ACTIONS_APP = "github-actions"
 CALL_TIMEOUT = 120  # Seconds per GitHub request.
@@ -473,7 +475,7 @@ class PullRequestMerge:
         if type(expected) is not int:
             raise GitHubUnavailable("GitHub changed file count unreadable")
         rows: list[Json] = []
-        for page in range(1, CHECK_PAGES + 1):
+        for page in range(1, FILE_PAGES + 1):
             batch = self.api(repo, [
                 f"repos/{repo}/pulls/{number}/files?per_page={CHECK_PAGE_SIZE}&page={page}"
             ]).get("items")
@@ -944,6 +946,26 @@ class PullRequestMerge:
         finally:
             os.close(directory)
 
+    def outside_evidence(self, repo: str, target_base: str, pr: Json) -> Json:
+        """What a hand merge left on GitHub: the merge commit and whether main holds it.
+
+        Read-only; a compare that cannot be read records null, and the caller then reads back again.
+        """
+        merge = pr.get("merge_commit_sha")
+        on_base: bool | None = None
+        if isinstance(merge, str):
+            try:
+                compare = self.api(repo, [f"repos/{repo}/compare/{merge}...{target_base}"])
+                status = compare.get("status")
+                if status in {"identical", "ahead"}:
+                    on_base = True
+                elif status in {"behind", "diverged"}:
+                    on_base = False  # Any other status is unknown evidence, left null.
+            except (GitHubUnavailable, KeyError, TypeError, AttributeError):
+                on_base = None
+        return {"target_base": target_base, "merge_commit": merge if isinstance(merge, str) else None,
+                "merge_commit_on_base": on_base}
+
     def readback(self, effect: Json, *, attempt: int | None = None) -> tuple[str, Json]:
         """Read the PR; `attempt` is the attempt index (default: the latest one)."""
         target = effect["snapshot"]
@@ -957,8 +979,16 @@ class PullRequestMerge:
             if pr.get("merged") is True:
                 index = len(effect["attempts"]) - 1 if attempt is None else attempt
                 if index < 0 or not self.sent(effect, index):
-                    return "failure", {**facts, "reason": "merged_outside_kernel",
-                                       "merged_by": (pr.get("merged_by") or {}).get("login")}
+                    outside = {"merged_by": (pr.get("merged_by") or {}).get("login"),
+                               **self.outside_evidence(repo, target["base"], pr)}
+                    if (observed_head == head and base == target["base"]
+                            and isinstance(outside["merge_commit"], str)
+                            and outside["merge_commit_on_base"] is None):
+                        # Head and target match, only the compare is unreadable now: read back
+                        # again, never resend the merge. A mismatch is already a failure.
+                        return "unknown", {**facts, "reason": "merged_outside_kernel_evidence_unavailable",
+                                           **outside}
+                    return "failure", {**facts, "reason": "merged_outside_kernel", **outside}
                 if observed_head != head:
                     return "failure", {**facts, "reason": "merged_different_head"}
                 merge = pr.get("merge_commit_sha")

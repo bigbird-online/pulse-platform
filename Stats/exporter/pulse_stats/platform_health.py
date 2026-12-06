@@ -36,20 +36,29 @@ def date(value: str) -> datetime:
 
 
 def metrics(raw: str | None, now: datetime) -> tuple[list[dict], dict]:
+    """(metrics, source). The source's ``error_code`` names the publisher's
+    verdict for a report it did not publish as current: ``stale``,
+    ``time_anomaly`` (clock in the future), ``incomplete`` (report read but
+    outside the contract) or ``unavailable`` (no report read)."""
     observed = None
     reason = "Oikos 资源快照暂不可读，不能据此宣布没有事故"
     state = "error"
+    verdict = "unavailable"
     rows = None
     revision = None
     try:
         if raw is None or len(raw.encode()) > MAX_BYTES:
             raise ValueError("unavailable")
+        verdict = "incomplete"
         data = json.loads(raw)
         if data.get("schema") != SCHEMA:
             raise ValueError("unsupported Oikos schema")
         observed = date(data["observed_at"])
         completed, expiry = date(data["completed_at"]), date(data["expires_at"])
-        if not observed <= completed <= now or not 0 < (expiry-observed).total_seconds() <= MAX_AGE_SECONDS:
+        if observed > now or completed > now:
+            verdict = "time_anomaly"
+            raise ValueError("report timed in the future")
+        if not observed <= completed or not 0 < (expiry-observed).total_seconds() <= MAX_AGE_SECONDS:
             raise ValueError("invalid clock or expiry")
         revision = data["source_revision"]
         if not re.fullmatch(r"[0-9a-f]{40}", revision) or not re.fullmatch(r"[0-9a-f]{64}", data["source_digest"]):
@@ -98,7 +107,9 @@ def metrics(raw: str | None, now: datetime) -> tuple[list[dict], dict]:
             reason = f"Oikos 实测：{residents} 个常驻节点与可信 Linux Runner 池；不代表所有业务链路均通过"
     except (ValueError, TypeError, KeyError, AttributeError):
         rows = None
-        reason = "Oikos 资源快照缺失或不符合版本、时间、完整性契约"
+        reason = {"unavailable": "尚未读到 Oikos 资源快照，不能据此宣布没有事故",
+                  "time_anomaly": "Oikos 资源报告时间在未来，等待当前采样"}.get(
+            verdict, "Oikos 资源快照不符合版本、时间、完整性契约")
     value = {"id": METRIC_ID, "capability_id": CAPABILITY_ID,
              "status": "available" if rows is not None else "unknown", "value": rows,
              "unit": "nodes", "window": "current", "sample_count": len(rows) if rows is not None else None,
@@ -107,5 +118,59 @@ def metrics(raw: str | None, now: datetime) -> tuple[list[dict], dict]:
              "reason": reason}
     source = {"id": "oikos-platform-health", "freshness": state,
               "observed_at": observed.isoformat() if observed else None,
-              "error_code": None if state == "fresh" else "stale" if state == "stale" else "unavailable_or_invalid"}
+              "error_code": None if state == "fresh" else "stale" if state == "stale" else verdict}
     return [value], source
+
+
+def _node(row) -> tuple | None:
+    """(id, observed, expires, revision) of a row the App would accept, else None."""
+    try:
+        if not isinstance(row, dict) or row.get("status") not in {"ok", "at_limit", "pending", "incident", "unknown"}:
+            return None
+        if not isinstance(row.get("id"), str) or not isinstance(row.get("label"), str):
+            return None
+        from .quota_window import instant  # the App's RFC 3339 parser twin
+        observed, expires = instant(row.get("observed_at")), instant(row.get("expires_at"))
+        if observed is None or expires is None:
+            return None
+        revision = row["source_revision"]
+        if not expires > observed or (expires - observed).total_seconds() > MAX_AGE_SECONDS \
+                or not isinstance(revision, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", revision):
+            return None
+        for key in ("disk_percent", "memory_available_percent", "swap_percent", "inode_percent"):
+            value = row.get(key)
+            # Anything but a number reads as an absent measurement, as in the App.
+            if type(value) not in (int, float):
+                if row["status"] != "unknown":
+                    return None
+            elif not 0 <= value <= 100 or value != int(value):
+                return None
+        if row["status"] in {"ok", "at_limit"} and row.get("writable") != "ok":
+            return None
+        return row["id"], observed, expires, revision
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+        return None
+
+
+# The publisher's verdict for a report it withheld -> the App's evidence.
+WITHHELD = {"stale": "expired", "time_anomaly": "time_anomaly", "incomplete": "incomplete"}
+
+
+def evidence(rows, verdict: str | None, now: datetime) -> str:
+    """Whether the published resource reading is current, as the App's
+    ``OikosPlatformViewModel.Evidence``: current, expired (the only 待更新),
+    time_anomaly, incomplete or missing. A report the publisher withheld
+    carries no rows; its verdict (the source ``error_code``) says why.
+    """
+    if not isinstance(rows, list) or not rows:
+        return WITHHELD.get(verdict, "missing")
+    nodes = [_node(row) for row in rows]
+    if any(node is None for node in nodes):
+        return "incomplete"
+    ids = {node[0] for node in nodes}
+    if (len(ids) != len(nodes) or not NODES <= ids <= NODES | OPTIONAL_NODES
+            or len({node[1] for node in nodes}) != 1 or len({node[3] for node in nodes}) != 1):
+        return "incomplete"
+    if any(node[1] > now for node in nodes):
+        return "time_anomaly"
+    return "expired" if any(now >= node[2] for node in nodes) else "current"

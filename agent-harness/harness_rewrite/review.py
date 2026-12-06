@@ -89,6 +89,10 @@ def auto_candidate(
     )
     content = {
         **scope,
+        # What approval releases: the verifier judges a "delivered to X" criterion
+        # on the frozen artifact listed here, and complete checks the same list.
+        "post_approval_deliveries": delivery.post_approval_deliveries(
+            state, scope["gates"], scope["terminal"]),
         "automatic_verifier": automatic_verifier,
         "definition_revision": state["definition_revision"],
         "definition": state["definition"],
@@ -468,8 +472,15 @@ def decide(
                     )
         if not item["content"]["artifacts"]:
             raise Rejected("domain_conflict", "No fixed work artifact was submitted")
+        # Deliveries on a branch the verdict skipped, never begun, settle with
+        # the completion: no worker may send them afterwards.
+        skipped = [
+            event("EffectCancelled", effect_id=e["effect_id"], reason="delivery_branch_not_taken")
+            for e in state["effects"].values()
+            if e["status"] == "requested" and delivery.branch_not_taken(state, e)
+        ]
         return Decision(
-            [
+            skipped + [
                 event(
                     "WorkCompleted",
                     candidate_id=data["candidate_id"],
@@ -508,6 +519,8 @@ def delivery_pending(state: Json) -> bool:
     if original_pending(state):
         return True
     if delivery.pending(state, state["active_candidate"]):
+        return True
+    if delivery.obligations_unmet(state, state["active_candidate"]):
         return True
     status = workflow.stages(state)
     return bool(

@@ -1,6 +1,6 @@
 /**
  * Bug fix tests for the rate-limit infinite respawn loop documented in
- * vultr-pulse-space/memo/2026-06-17-ken-rate-limit-infinite-respawn-loop.md.
+ * pulse-space/memo/2026-06/2026-06-17-ken-rate-limit-infinite-respawn-loop.md.
  *
  * Production incident (2026-06-17, Vultr Ken & Reeve bots):
  *

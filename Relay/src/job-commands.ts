@@ -1,4 +1,5 @@
 import type { Scheduler, ScheduledJob } from './types.js';
+import { scheduleText } from './scheduler.js';
 
 /**
  * /jobs -- list scheduled jobs for the current agent
@@ -16,7 +17,7 @@ export function handleListJobs(agentId: string, scheduler: Scheduler): string {
       : '';
     const ownerTag = job.owner === 'system' ? ' [system]' : '';
     lines.push(`${status} \`${job.id}\`${ownerTag}`);
-    lines.push(`   ${job.name} | ${job.schedule.expr} (${job.schedule.tz})${lastRun}`);
+    lines.push(`   ${job.name} | ${scheduleText(job.schedule)} (${job.schedule.tz})${lastRun}`);
   }
   return lines.join('\n');
 }
@@ -95,7 +96,7 @@ export function handleAddJob(
 
   try {
     const created = scheduler.addJob(newJob);
-    return `\u2705 \u4EFB\u52A1\u5DF2\u521B\u5EFA\nID: \`${created.id}\`\n\u540D\u79F0: ${created.name}\nCron: ${created.schedule.expr}\n\u6267\u884C\u65F6\u533A: ${created.schedule.tz}`;
+    return `\u2705 \u4EFB\u52A1\u5DF2\u521B\u5EFA\nID: \`${created.id}\`\n\u540D\u79F0: ${created.name}\nCron: ${scheduleText(created.schedule)}\n\u6267\u884C\u65F6\u533A: ${created.schedule.tz}`;
   } catch (err) {
     return `\u274C \u521B\u5EFA\u5931\u8D25: ${err instanceof Error ? err.message : String(err)}`;
   }

@@ -187,6 +187,21 @@ class WiPricingTests(unittest.TestCase):
         )
         self.assertEqual(_or_model_id("<synthetic>"), "<synthetic>")
 
+    def test_antigravity_model_ids_map_to_one_model_per_family(self) -> None:
+        # agy's thinking levels are one model at one price (Relay/src/agy-models.ts).
+        for level in ("low", "medium", "high", "xhigh"):
+            self.assertEqual(_or_model_id(f"gemini-4-neon-{level}"), "google/gemini-4-neon")
+        self.assertEqual(_or_model_id("gemini-4-hydrogen-xhigh"), "google/gemini-4-hydrogen")
+        self.assertEqual(_or_model_id("gemini-3.8-flash-high"), "google/gemini-3.8-flash")
+        self.assertEqual(_or_model_id("claude-opus-5-5-high"), "anthropic/claude-opus-5.5")
+        self.assertEqual(_or_model_id("claude-sonnet-5-5-low"), "anthropic/claude-sonnet-5.5")
+        self.assertEqual(_or_model_id("gpt-oss-120b-medium"), "openai/gpt-oss-120b")
+        self.assertEqual(_or_model_id("gemini-4-neon"), "google/gemini-4-neon")
+        # "-max" is part of real catalog ids, not an agy level.
+        self.assertEqual(_or_model_id("gpt-5.1-codex-max"), "openai/gpt-5.1-codex-max")
+        # An id already in catalog spelling is never rewritten.
+        self.assertEqual(_or_model_id("google/gemini-4-neon-high"), "google/gemini-4-neon-high")
+
     def test_claude_code_cohort_prices_all_four_token_classes(self) -> None:
         # CC usage events carry inclusive input (uncached + cache read + write).
         requests = [

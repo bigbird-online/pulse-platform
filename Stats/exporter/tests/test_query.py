@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'exporter'))
@@ -40,14 +41,16 @@ def app_snapshot(generated):
             metric('harness.wi.day_created', 2), metric('harness.wi.day_closed', 1),
             metric('harness.wi.iso_week_created', 5), metric('harness.wi.iso_week_closed', 3),
             metric('harness.wi.month_created', 9), metric('harness.wi.month_closed', 7),
-            metric('relay.cc.used_percent', 55, 'percent'), metric('relay.cc.resets_at', 1793599200, 'unix_seconds'),
+            metric('relay.cc.used_percent', 55, 'percent'), metric('relay.cc.resets_at', 1791541200, 'unix_seconds'),
             metric('relay.cc.5h_used_percent', 33, 'percent'), metric('relay.codex.used_percent', 19, 'percent'),
-            metric('relay.codex.resets_at', 1793603597, 'unix_seconds'),
+            metric('relay.codex.resets_at', 1791545597, 'unix_seconds'),
             metric('work.board', [{'id': 'board', 'kind': 'board', 'wi_total': 2},
                                   {'id': 'wi_20261001_001', 'kind': 'wi', 'agent': 'pulse', 'work_item_id': 'wi_20261001_001'},
                                   {'id': 'wi_20261001_002', 'kind': 'wi', 'agent': 'duke', 'work_item_id': 'wi_20261001_002'}],
                    'list'),
-            metric('automation.tasks', [{'id': 'morning-news', 'status': '已送达'}], 'tasks'),
+            metric('automation.tasks', [{'id': 'morning-news', 'status': '已送达'},
+                                        {'id': 's1-daily', 'status': '暂停待恢复', 'category': 'inactive', 'category_title': '未激活',
+                                         'category_origin_title': '报告与复盘', 'history': 'tcloud · s2-weekly · 上期欠交 1 轮'}], 'tasks'),
             metric('oikos.platform.nodes', [{'id': 'C1-ownermac', 'status': 'ok'}], 'nodes'),
         ],
     }
@@ -123,17 +126,114 @@ class QueryTests(unittest.TestCase):
     def test_quotas_board_automation_health_and_wi(self):
         quotas = self.run_query('quotas')['result']
         self.assertEqual(quotas['cc']['5h_used_percent']['value'], 33)
-        self.assertIsNone(quotas['grok']['used_percent'])
+        self.assertEqual((quotas['grok']['used_percent']['value'], quotas['grok']['used_percent']['reason']),
+                         (None, 'quota_source_unavailable'))
         board = self.run_query('board', '--agent', 'duke')['result']
         self.assertEqual([r['id'] for r in board['board']['value']], ['board', 'wi_20261001_002'])
         self.assertEqual(len(board['act']), 1)
-        self.assertEqual(self.run_query('automation')['result']['value'][0]['id'], 'morning-news')
+        tasks = self.run_query('automation')['result']['value']
+        self.assertEqual(tasks[0]['id'], 'morning-news')
+        # Rows pass through whole: the card's layout fields reach the query unchanged.
+        self.assertEqual({k: tasks[1][k] for k in ('category', 'category_origin_title', 'history')},
+                         {'category': 'inactive', 'category_origin_title': '报告与复盘', 'history': 'tcloud · s2-weekly · 上期欠交 1 轮'})
         self.assertEqual(self.run_query('health')['result']['oikos_nodes']['value'][0]['status'], 'ok')
         wi = self.run_query('wi', '--work-item-id', 'wi_20261001_001')['result']
         self.assertEqual(len(wi['board']), 1)
         self.assertEqual(len(wi['alerts']), 1)
         self.assertIsNone(wi['project_page'])
         self.assertEqual(set(wi['cost_by_period']), {'today', 'week', 'month'})
+
+    def test_codex_and_cc_windows_past_their_reset_are_unknown_at_query_time(self):
+        snapshot = app_snapshot(self.now - timedelta(minutes=5))
+        past, later = int((self.now - timedelta(minutes=1)).timestamp()), int((self.now + timedelta(days=3)).timestamp())
+        snapshot['metrics'] = [m for m in snapshot['metrics'] if not m['id'].startswith(('relay.codex.', 'relay.cc.'))] + [
+            metric('relay.codex.used_percent', 19, 'percent'), metric('relay.codex.resets_at', later, 'unix_seconds'),
+            # The 5-hour window reset after the snapshot was taken.
+            metric('relay.codex.5h_used_percent', 80, 'percent'), metric('relay.codex.5h_resets_at', past, 'unix_seconds'),
+            # Weekly current, 5-hour missing: stays unknown with its own reason.
+            metric('relay.cc.used_percent', 55, 'percent'), metric('relay.cc.resets_at', later, 'unix_seconds'),
+            {**metric('relay.cc.5h_used_percent', None, 'percent'), 'status': 'unknown',
+             'reason': 'five_hour_window_unavailable', 'observed_at': None}]
+        self.app.write_text(json.dumps(snapshot))
+        quotas = self.run_query('quotas')['result']
+        self.assertEqual(quotas['codex']['used_percent']['value'], 19)
+        for key in ('5h_used_percent', '5h_resets_at'):
+            self.assertEqual((quotas['codex'][key]['status'], quotas['codex'][key]['value'],
+                              quotas['codex'][key]['reason']), ('unknown', None, 'quota_window_elapsed'), key)
+        self.assertEqual(quotas['cc']['used_percent']['value'], 55)
+        self.assertEqual((quotas['cc']['5h_used_percent']['value'], quotas['cc']['5h_used_percent']['reason']),
+                         (None, 'five_hour_window_unavailable'))
+        # A weekly window past its reset leaves the overview figure unknown too.
+        snapshot['metrics'] = [dict(m, value=past) if m['id'] == 'relay.codex.resets_at' else m for m in snapshot['metrics']]
+        self.app.write_text(json.dumps(snapshot))
+        self.assertIsNone(self.run_query('overview', '--period', 'today')['result']['quota_used_percent']['codex'])
+        self.assertEqual(self.run_query('quotas')['result']['codex']['used_percent']['reason'], 'quota_window_elapsed')
+
+    def test_query_judges_old_and_mistimed_readings_like_the_app(self):
+        """Old snapshots and clock anomalies: the query and the App read the same verdict."""
+        later = int((self.now + timedelta(days=3)).timestamp())
+
+        def reading(observed, **extra):
+            return {**metric('x', 40, 'percent'), 'observed_at': observed.isoformat(), **extra}
+
+        def quotas(codex):
+            snapshot = app_snapshot(self.now - timedelta(minutes=5))
+            snapshot['metrics'] = [m for m in snapshot['metrics'] if not m['id'].startswith('relay.codex.')] + [
+                dict(m, id='relay.codex.' + key) for key, m in codex.items()]
+            self.app.write_text(json.dumps(snapshot))
+            return self.run_query('quotas')['result']['codex'], self.run_query('overview', '--period', 'today')['result']
+
+        cases = (
+            # An old snapshot without a 5-hour reset time: older than 5 hours is not current.
+            ('5h without reset, 6 hours old', {'used_percent': reading(self.now - timedelta(hours=1)),
+                                               'resets_at': metric('r', later, 'unix_seconds'),
+                                               '5h_used_percent': reading(self.now - timedelta(hours=6))},
+             '5h_used_percent', 'quota_window_elapsed'),
+            ('weekly without reset, 8 days old', {'used_percent': reading(self.now - timedelta(days=8))},
+             'used_percent', 'quota_window_elapsed'),
+            ('weekly read in the future', {'used_percent': reading(self.now + timedelta(minutes=5)),
+                                           'resets_at': metric('r', later, 'unix_seconds')},
+             'used_percent', 'quota_from_future'),
+            ('weekly read before its window', {'used_percent': reading(self.now - timedelta(days=5)),
+                                               'resets_at': metric('r', later, 'unix_seconds')},
+             'used_percent', 'quota_outside_current_window'),
+            # A malformed read time blanks only this window, as in the App.
+            ('weekly read time malformed', {'used_percent': {**reading(self.now), 'observed_at': 'invalid'},
+                                            'resets_at': metric('r', later, 'unix_seconds')},
+             'used_percent', 'invalid_quota_time'),
+        )
+        for name, codex, key, reason in cases:
+            with self.subTest(name):
+                section, overview = quotas(codex)
+                self.assertEqual((section[key]['state'], section[key]['value'], section[key]['reason']),
+                                 ('unknown', None, reason))
+                if key == 'used_percent':
+                    self.assertIsNone(overview['quota_used_percent']['codex'])
+        section, overview = quotas({'used_percent': reading(self.now - timedelta(hours=1)),
+                                    'resets_at': metric('r', later, 'unix_seconds')})
+        self.assertEqual((section['used_percent']['state'], section['used_percent']['value']), ('current', 40))
+        self.assertEqual(overview['quota_used_percent']['codex'], 40)
+
+    def test_health_names_the_resource_verdict_like_the_app(self):
+        snapshot = app_snapshot(self.now - timedelta(minutes=5))
+        self.app.write_text(json.dumps(snapshot))
+        self.assertEqual(self.run_query('health')['result']['oikos_evidence'], 'incomplete')
+        # Expired before publication: no rows, the source verdict says stale.
+        snapshot['capabilities'][0]['freshness'] = {'state': 'stale'}
+        snapshot['metrics'] = [m for m in snapshot['metrics'] if m['id'] != 'oikos.platform.nodes'] + [
+            {**metric('oikos.platform.nodes', None, 'nodes'), 'status': 'unknown'}]
+        self.app.write_text(json.dumps(snapshot))
+        self.assertEqual(self.run_query('health')['result']['oikos_evidence'], 'expired')
+        snapshot['capabilities'][0]['freshness'] = {'state': 'error'}
+        self.app.write_text(json.dumps(snapshot))
+        self.assertEqual(self.run_query('health')['result']['oikos_evidence'], 'missing')
+        # The publisher's own source names why the rows were withheld.
+        for code, evidence in (('time_anomaly', 'time_anomaly'), ('incomplete', 'incomplete'),
+                               ('unavailable', 'missing')):
+            snapshot['provenance']['sources'] = [{'id': 'oikos-platform-health', 'freshness': 'unknown',
+                                                  'error_code': code}]
+            self.app.write_text(json.dumps(snapshot))
+            self.assertEqual(self.run_query('health')['result']['oikos_evidence'], evidence, code)
 
     def with_agy(self, observed, rows):
         """A still-valid snapshot (generated 5 minutes ago) carrying an agy reading."""
@@ -163,14 +263,167 @@ class QueryTests(unittest.TestCase):
         self.assertEqual((quota['status'], quota['value'], quota['reason']),
                          ('unknown', None, 'quota_window_elapsed'))
 
+    def test_unused_agy_buckets_without_a_reset_time_stay_current(self):
+        """A never-used bucket is full with no reset time (agy 1.5.22); the query keeps it as a reading."""
+        reset = self.now - timedelta(minutes=1)
+        unused = [{'group': 'Claude and GPT models', 'window': window, 'remaining_fraction': 1.0}
+                  for window in ('weekly', '5h')]
+        self.with_agy(self.now - timedelta(minutes=10), self.agy_rows(('Gemini Models', 'weekly', reset)) + unused)
+        quota = self.run_query('quotas')['result']['agy']['quota']
+        self.assertEqual((quota['status'], quota['state']), ('available', 'current'))
+        self.assertEqual(quota['value'], unused + [
+            {'group': 'Gemini Models', 'window': 'weekly', 'withheld': 'quota_window_elapsed'}])
+        # A reset-less row that is not full is malformed and dropped.
+        self.with_agy(self.now - timedelta(minutes=10), [{**unused[0], 'remaining_fraction': 0.5}])
+        quota = self.run_query('quotas')['result']['agy']['quota']
+        self.assertEqual((quota['status'], quota['value'], quota['reason']), ('unknown', None, 'invalid_quota_window'))
+
+    def test_a_malformed_agy_row_is_dropped_and_other_readings_survive(self):
+        later = self.now + timedelta(days=6)
+        rows = self.agy_rows(('Gemini Models', 'weekly', later))
+        self.with_agy(self.now - timedelta(minutes=10), rows + [
+            {'group': [], 'window': 'weekly', 'remaining_fraction': 0.5, 'resets_at': int(later.timestamp())},
+            {'group': 'Claude and GPT models', 'window': '5h', 'disabled': 1}])
+        quotas = self.run_query('quotas')['result']
+        # The malformed Claude/GPT row still names its group: it stays as a withheld weekly row.
+        self.assertEqual(quotas['agy']['quota']['value'], rows + [
+            {'group': 'Claude and GPT models', 'window': 'weekly', 'withheld': 'invalid_quota_window'}])
+        self.assertEqual(quotas['cc']['used_percent']['value'], 55)
+        # Only malformed rows: an explicit unknown, and the other subscriptions still read.
+        self.with_agy(self.now - timedelta(minutes=10), [{'group': [], 'window': 'weekly', 'remaining_fraction': 0.5,
+                                                          'resets_at': int(later.timestamp())}])
+        quotas = self.run_query('quotas')['result']
+        self.assertEqual((quotas['agy']['quota']['status'], quotas['agy']['quota']['value'],
+                          quotas['agy']['quota']['reason']), ('unknown', None, 'invalid_quota_window'))
+        self.assertEqual(quotas['codex']['used_percent']['value'], 19)
+
+    def test_agy_group_whose_weekly_window_reset_since_the_snapshot_stays_withheld(self):
+        """Published withheld rows pass through; a weekly reset after publication becomes one."""
+        later = self.now + timedelta(days=6)
+        reset = self.now - timedelta(minutes=1)
+        withheld = {'group': 'Gemini 4 Argon', 'window': 'weekly', 'withheld': 'quota_window_elapsed'}
+        self.with_agy(self.now - timedelta(minutes=10), self.agy_rows(
+            ('Claude and GPT models', 'weekly', later), ('Gemini Models', 'weekly', reset)) + [withheld])
+        quota = self.run_query('quotas')['result']['agy']['quota']
+        self.assertEqual(quota['state'], 'current')
+        self.assertEqual(quota['value'], self.agy_rows(('Claude and GPT models', 'weekly', later)) + [
+            {'group': 'Gemini Models', 'window': 'weekly', 'withheld': 'quota_window_elapsed'}, withheld])
+
+    def test_agy_reading_time_decides_stale_or_unknown_like_the_app(self):
+        rows = self.agy_rows(('Gemini Models', 'weekly', self.now + timedelta(days=6)))
+        for name, observed, state, reason in (
+            ('just under an hour', self.now - timedelta(seconds=3599), 'current', None),
+            ('an hour old', self.now - timedelta(hours=1), 'stale', 'quota_reading_stale'),
+            ('read in the future', self.now + timedelta(minutes=2), 'unknown', 'quota_from_future'),
+        ):
+            with self.subTest(name):
+                self.with_agy(observed, rows)
+                quota = self.run_query('quotas')['result']['agy']['quota']
+                self.assertEqual((quota['state'], quota['reason']), (state, reason))
+        snapshot = app_snapshot(self.now - timedelta(minutes=5))
+        snapshot['metrics'].append({**metric('relay.agy.quota', rows, 'buckets'), 'observed_at': None})
+        self.app.write_text(json.dumps(snapshot))
+        quota = self.run_query('quotas')['result']['agy']['quota']
+        self.assertEqual((quota['state'], quota['value'], quota['reason']), ('unknown', None, 'quota_time_missing'))
+
+    def test_adversarial_quota_values_never_show_a_figure(self):
+        """NaN, huge, negative, text and malformed shapes per subscription: unknown, never a crash or a figure."""
+        reset = int((self.now + timedelta(days=2)).timestamp())
+        observed = (self.now - timedelta(minutes=10)).isoformat()
+        for value in (float('nan'), -1, 10 ** 309, '40', [], {}, True, 1e300):
+            for sub in ('codex', 'cc', 'grok'):
+                with self.subTest(sub=sub, value=value):
+                    snapshot = app_snapshot(self.now - timedelta(minutes=5))
+                    snapshot['metrics'] = [m for m in snapshot['metrics'] if not m['id'].startswith(f'relay.{sub}.')] + [
+                        metric(f'relay.{sub}.used_percent', value, 'percent', observed_at=observed),
+                        metric(f'relay.{sub}.resets_at', reset, 'unix_seconds', observed_at=observed)]
+                    self.app.write_text(json.dumps(snapshot, allow_nan=True))
+                    section = self.run_query('quotas')['result'][sub]['used_percent']
+                    self.assertEqual((section['value'], section['reason']), (None, 'invalid_quota_value'))
+                    self.assertIsNone(self.run_query('overview', '--period', 'today')['result']['quota_used_percent'][sub])
+        # "Available" agy without bucket rows is a broken reading, not a value to pass on.
+        self.with_agy(self.now - timedelta(minutes=10), 'x')
+        quota = self.run_query('quotas')['result']['agy']['quota']
+        self.assertEqual((quota['value'], quota['reason']), (None, 'invalid_quota_window'))
+
+    def test_a_huge_or_nonfinite_agy_row_never_ends_the_quota_query(self):
+        later = int((self.now + timedelta(days=6)).timestamp())
+        good = self.agy_rows(('Gemini Models', 'weekly', self.now + timedelta(days=6)))
+        bad = [{'group': 'Claude and GPT models', 'window': 'weekly', 'remaining_fraction': 10 ** 309, 'resets_at': later},
+               {'group': 'Gemini 4 Argon', 'window': 'weekly', 'remaining_fraction': -10 ** 309, 'resets_at': later},
+               {'group': 'Claude and GPT models', 'window': '5h', 'remaining_fraction': 0.5, 'resets_at': 10 ** 309}]
+        self.with_agy(self.now - timedelta(minutes=10), bad + good)
+        quotas = self.run_query('quotas')['result']
+        # The unreadable groups stay as withheld weekly rows, never as readings.
+        self.assertEqual(quotas['agy']['quota']['value'], good + [
+            {'group': group, 'window': 'weekly', 'withheld': 'invalid_quota_window'}
+            for group in ('Claude and GPT models', 'Gemini 4 Argon')])
+        self.assertEqual(quotas['codex']['used_percent']['value'], 19)
+
+    def test_one_subscription_failing_leaves_the_others(self):
+        real = query._judge_section
+
+        def broken(name, section, now):
+            if name == 'codex':
+                raise RuntimeError('malformed')
+            return real(name, section, now)
+
+        with mock.patch.object(query, '_judge_section', broken):
+            quotas = self.run_query('quotas')['result']
+            overview = self.run_query('overview', '--period', 'today')['result']
+        self.assertEqual((quotas['codex']['used_percent']['value'], quotas['codex']['used_percent']['reason']),
+                         (None, 'quota_query_failed'))
+        self.assertEqual(quotas['cc']['used_percent']['value'], 55)
+        self.assertEqual(overview['quota_used_percent'], {'cc': 55, 'codex': None, 'grok': None})
+        with mock.patch.object(query, '_agy_quota_now', side_effect=OverflowError):
+            quotas = self.run_query('quotas')['result']
+        self.assertEqual(quotas['agy']['quota']['reason'], 'quota_query_failed')
+        self.assertEqual(quotas['cc']['used_percent']['value'], 55)
+
+    def test_agy_quota_keeps_a_disabled_bucket_while_its_weekly_window_is_current(self):
+        later = self.now + timedelta(days=6)
+        disabled = {'group': 'Claude and GPT models', 'window': '5h', 'disabled': True}
+        self.with_agy(self.now - timedelta(minutes=10),
+                      self.agy_rows(('Claude and GPT models', 'weekly', later)) + [disabled])
+        quota = self.run_query('quotas')['result']['agy']['quota']
+        self.assertEqual(quota['status'], 'available')
+        self.assertIn(disabled, quota['value'])
+        # A disabled bucket alone is no current reading, and no reset passed.
+        self.with_agy(self.now - timedelta(minutes=10), [disabled])
+        quota = self.run_query('quotas')['result']['agy']['quota']
+        self.assertEqual((quota['status'], quota['reason']), ('unknown', 'invalid_quota_window'))
+
+    def test_agy_quota_says_reset_only_when_a_reset_passed(self):
+        for name, at, reason in (('beyond 8 days', self.now + timedelta(days=9), 'invalid_quota_window'),
+                                 ('already passed', self.now - timedelta(minutes=1), 'quota_window_elapsed')):
+            with self.subTest(name):
+                self.with_agy(self.now - timedelta(minutes=10), self.agy_rows(('Gemini Models', 'weekly', at)))
+                quota = self.run_query('quotas')['result']['agy']['quota']
+                self.assertEqual((quota['status'], quota['state'], quota['reason']), ('unknown', 'unknown', reason))
+
     def test_agy_quota_reading_past_its_hour_is_unknown(self):
         self.with_agy(self.now - timedelta(minutes=61), self.agy_rows(
             ('Gemini Models', 'weekly', self.now + timedelta(days=6))))
         document = self.run_query('quotas')
         self.assertFalse(document['sources']['app_snapshot']['stale'])
         quota = document['result']['agy']['quota']
-        self.assertEqual((quota['status'], quota['value'], quota['reason'], quota['observed_at']),
-                         ('unknown', None, 'quota_reading_stale', None))
+        self.assertEqual((quota['status'], quota['state'], quota['value'], quota['reason'], quota['observed_at']),
+                         ('unknown', 'stale', None, 'quota_reading_stale', None))
+
+    def test_agy_quota_expired_before_publication_stays_stale(self):
+        """The publisher withholds an expired reading as quota_reading_stale: still 待更新, not 未知."""
+        snapshot = app_snapshot(self.now - timedelta(minutes=5))
+        snapshot['metrics'].append({**metric('relay.agy.quota', None, 'buckets'), 'status': 'unknown',
+                                    'reason': 'quota_reading_stale', 'observed_at': None})
+        self.app.write_text(json.dumps(snapshot))
+        quota = self.run_query('quotas')['result']['agy']['quota']
+        self.assertEqual((quota['status'], quota['state'], quota['value'], quota['reason']),
+                         ('unknown', 'stale', None, 'quota_reading_stale'))
+        # A failed read keeps its own reason and is unknown.
+        snapshot['metrics'][-1]['reason'] = 'agy_command_failed'
+        self.app.write_text(json.dumps(snapshot))
+        quota = self.run_query('quotas')['result']['agy']['quota']
+        self.assertEqual((quota['state'], quota['reason']), ('unknown', 'agy_command_failed'))
 
     def test_wi_with_cost_rows_reports_each_period(self):
         view = next(v for v in self.cost['views'] if v['period'] == 'month')
@@ -295,6 +548,66 @@ def stub(*views):
 def cost_args(**filters):
     return type('A', (), {'period': 'month', 'group': None, 'agent': None, 'work_item_id': None,
                           'runtime': None, **filters})()
+
+
+class CompletenessParityTests(unittest.TestCase):
+    """The query and the App judge one publication's completeness alike (CostDashboardTests reads the same table)."""
+
+    def test_totals_rows_groups_filters_and_families_match_the_app(self):
+        table = json.loads((ROOT / 'exporter/tests/fixtures/cost-completeness-cases.json').read_text())
+        for case in table['cases']:
+            with self.subTest(case['name']):
+                view = {**case['view'], 'query': {**case['view']['query'], 'from_date': '2026-10-01',
+                                                  'to_date': '2026-10-08'}}
+                publication = {'generated_at': GENERATED, 'views': [view], 'work_items': case['work_items']}
+                if case['collection_backlog'] is not None:
+                    publication['collection_backlog'] = case['collection_backlog']
+                published = json.dumps(publication, sort_keys=True)
+
+                class Src:
+                    def cost(self):
+                        return publication
+
+                    def app(self):
+                        return None
+
+                    def facts(self):
+                        return None
+
+                    def compactions(self):
+                        return None
+                priced = view['summary']['cost']['priced_machine_cash_usd']
+                result = query.q_cost(Src(), cost_args())
+                self.assertEqual(result['summary']['amount_usd'], priced)
+                self.assertIs(result['summary']['amount_complete'], case['summary_complete'])
+                self.assertEqual([r['amount_complete'] for r in result['rows']], case['rows_complete'])
+                # Amounts and every reason, the attribution one included, are kept beside the verdict.
+                self.assertEqual([r['amount_usd'] for r in result['rows']],
+                                 [query.amount(g['cost'])[0] for g in view['groups']])
+                self.assertEqual([r['cost_reasons'] for r in result['rows']], [g['cost']['reasons'] for g in view['groups']])
+                grouped = query.q_cost(Src(), cost_args(group='agent'))
+                self.assertIs(grouped['groups'][0]['amount_complete'], case['agent_complete'])
+                filtered = query.q_cost(Src(), cost_args(agent='amanda'))
+                self.assertEqual(filtered['summary']['amount_usd'], priced)
+                self.assertIs(filtered['summary']['amount_complete'], case['filtered_complete'])
+                self.assertIs(filtered['platform']['summary']['amount_complete'], case['summary_complete'])
+                family = case['family']
+                if family is not None:
+                    # The parent WI's total with its children and its PR cost follow the same verdict.
+                    for answer in (result, filtered):
+                        [total] = answer['work_item_families']
+                        self.assertEqual((total['cost_usd'], total['cost_complete']), ('10', family['complete']))
+                        [prs] = answer['pull_requests']['work_items']
+                        self.assertEqual((prs['cost_usd'], prs['cost_complete']),
+                                         ('10', family['pull_request_cost_complete']))
+                    month = query.q_wi(Src(), type('A', (), {'work_item_id': family['wi']})())['cost_by_period']['month']
+                    self.assertEqual(month['family_total']['cost_usd'], '10')
+                    self.assertIs(month['family_total']['cost_complete'], family['complete'])
+                    self.assertIs(month['total']['amount_complete'], case['rows_complete'][0])
+                    [prs] = month['pull_requests']['work_items']
+                    self.assertIs(prs['cost_complete'], family['pull_request_cost_complete'])
+                # The publication itself is left as published.
+                self.assertEqual(json.dumps(publication, sort_keys=True), published)
 
 
 class AggregateTests(unittest.TestCase):

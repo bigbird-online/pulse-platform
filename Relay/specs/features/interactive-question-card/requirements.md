@@ -23,7 +23,7 @@ changelog:
 > - MVS 切片：`features/interactive-question-card/MVS.md`（需按 A' 方案改写）
 > - 调研报告：`features/interactive-question-card/research-relay-permission-passthrough.md`
 > - Path A 复盘：`features/interactive-question-card/retrospective-2026-06-10.md`
-> - 探针决策：`vultr-pulse-space/memo/decision-2026-05-23-askuserquestion-feishu.md`
+> - 探针决策：`pulse-space/memo/2026-05/decision-2026-05-23-askuserquestion-feishu.md`
 > - 上游依赖：`features/cc-process-pool/`（进程池）、`features/feishu-channel/`（飞书通道）
 > - 需求来源：语道（2026-06-09 例会）—— 飞书用户应能审批 CC/Codex 工具调用、回答 CC 提问
 

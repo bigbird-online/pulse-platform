@@ -76,6 +76,7 @@ export function conversationLaunch(input: {
 
   return {
     tenantId: input.poolKey,
+    conversationEntry: channel,
     runtime,
     conversationRuntimePreference: pinned ? [pinned]
       : intent === 'pi-command' ? ['pi'] : input.runtimePreference ?? agent.conversationRuntimePreference,
